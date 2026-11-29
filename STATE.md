@@ -51,35 +51,22 @@ entry + the owning spec + `docs/MODEL.md`.
 
 ## Next (in order = TASKS.md M3 ID order)
 
-1. **T-315 secondary indices + key-aligned cursor — NOT started.** Rule-10 re-read first:
-   `docs/MODEL.md` (§3 node-as-a-table, §5 read model), SPEC-01 §6/§12, ARCH §5.2,
-   SPEC-02 §8, TASKS.md T-315 row. Two halves: (a) IndexDef views (by_state,
-   attr_presence, set_presence) behind `lattice_tx::read::select_nodes` — today's
-   selectors are scans; prove "index == scan" and "drop + rebuild == identical"
-   (SGT-12.1/12.2); (b) the `shared_key` key-aligned cursor — vectors sharing a node key
-   aligned on `(node_id, k)` and returned as records (kernel `Selector` has no SharedKey;
-   T-314's single-column cursor is its one-column case). **Do NOT start (b) before the
-   owner confirms SQ-13's parameters.**
-2. T-316 full CLI → T-317 / T-318 kernel semantics completion → T-319 listeners →
-   T-320 WPT socket-level pass.
-
-## T-314 notes (for whoever reviews or continues)
-
-- **Model:** reads run on the sequencer thread between committed units (consistent by
-  construction, not lock-free — ED-26). Cursors read parts ⊕ staging; pushdown by
-  liveness / selection / run directory / zone maps; one decode per node per cursor.
-  `at_epoch` rebuilds a throwaway state from snapshot + parts + journal prefix.
-- **API:** `lattice_tx::{Read, ReadReply, Selector, CursorFilter, Budget}` +
-  `Kernel::read(session, &Read)`; `KernelOptions { limits, cursor_idle_ttl_us, clock }`
-  (the clock is injected: ephemeral session state only). `Kernel::create/open` now take
-  `KernelOptions` (tests: `common::options()`, `options_with(clock)`).
-- **Tests:** `crates/lattice-tx/tests/kernel_read_path.rs` (12 tests: parity in every
-  layer state, WPT-8.1..8.4, SGT-6.2, zone pushdown, node read, history, cursor ttl,
-  selectors, scopes/read-your-writes). The 1M-cell test takes ~9 s / ~470 MB.
-- **Bugs the read tests caught and fixed in the read path:** paged cursor re-emitted its
-  first page forever; staged-only nodes bypassed selection; I64-stored part cells not
-  re-typed; upper-bound typo in the value filter.
-- **Gaps recorded (BACKLOG):** ED-26, ED-27, ED-28, SQ-11, SQ-12, SQ-13, ED-20 extended.
+1. **T-315 — IN PROGRESS (opened 2026-11-28, no code yet).** Rule-10 re-read first:
+   `docs/MODEL.md` §3–§5, `docs/SHARDING.md` §7.2 (R-3 paper in §8), SPEC-01 §6/§12,
+   SPEC-02 §8 + §12.12, TASKS.md T-315 row. Two halves:
+   (a) IndexDef views (by_state, attr_presence, set_presence) behind
+       `lattice_tx::read::select_nodes` — today's selectors are scans; prove "index ==
+       scan" and "drop + rebuild == identical" (SGT-12.1/12.2).
+   (b) The `shared_key` key-aligned cursor over SEVERAL nodes sharing a KeyType and
+       several vector attributes at once — shape in `docs/SHARDING.md` §8 (R-3): rows
+       `{node, k, cells: [(attribute, Some(cell) | absent)]}` in `(node_id, k)` order;
+       scope `KeyType | Subtree | Node`; default attributes = every vector attribute
+       effective for those nodes. Build on `ColumnReader` (parts ⊕ staging, one decode
+       per node per cursor) — one reader per attribute, merged per node on `k`.
+       Acceptance: SGT-6.1 in aligned form (aligned at identical k; absent where a
+       vector has no cell) + parity with the single-attribute cursor.
+2. T-316 full CLI → T-317 / T-318 kernel semantics completion (incl. DEC-06 and the
+   schema ops DEC-07/08, journal time SPEC-03 §9.12) → T-319 listeners → T-320 WPT pass.
 
 ## T-313 notes (for whoever reviews or continues)
 

@@ -216,3 +216,39 @@ milestone is planned. (An earlier version of this section called it a blocker; t
 conflated v1 scope with M6 scope.)
 
 #
+
+## 8. Options papers
+
+### R-3 — Vertical sharding on attribute sets + one shared key (2026-11-28)
+
+**Question.** Is the unit of vertical sharding the **attribute set** (per KeyType) rather
+than the node instance?
+
+**Options.**
+
+| | Unit | What it gives | What it costs |
+|---|---|---|---|
+| A | the node instance | simplest; every node whole on one shard | vertical sharding impossible; only graph / horizontal sharding |
+| B | the attribute set (per KeyType) | a node is the join of its attribute sets on the node's key; structure + scalar sets stay on the node's *home shard*, table sets can be placed on other shard groups, aligned by `shared_key` | reads that need vectors from several shards become cross-shard joins |
+| C | the single attribute | finest control | most joins; loses the validated homogeneity of sets |
+
+**Recommendation: B.** The attribute set is already a first-class, validated,
+homogeneous schema entity (SPEC-01 §7), and "move an attribute set" is what Vitess does
+with a table. Order of introduction: vector sets first (they carry the volume), scalar
+sets never split in the first phase (a split scalar set turns every `NODE_READ` into a
+cross-shard join).
+
+**Prior art to compare against:** Bigtable / Cassandra column families (the family is
+the placement unit), Vitess vtables (the table is the unit), column-group partitioning
+in Oracle and SQL Server.
+
+**Consequence for T-315.** The key-aligned cursor must take **several nodes that share a
+KeyType and several vector attributes at once**, and return, per node and `k`, the cells
+of all of them with absent places:
+
+    Read::SharedCursor { key_type, attrs: Option<Vec<Key>>   // None = every vector attribute of those nodes
+                       , scope: KeyType | Subtree(NodeId) | Node(NodeId), filter }
+    -> rows { node, k, cells: [ (attribute, Some(cell) | absent) ] } in (node_id, k) order
+
+The single-attribute cursor of T-314 is its one-column case.
+
