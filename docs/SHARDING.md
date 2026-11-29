@@ -5,9 +5,11 @@
 > targets (BACKLOG SQ-43) ever demand it. Inputs: the owner's proposals and research
 > dialog (`research/sharding.md`), the architect's survey below, and `docs/MODEL.md`.
 >
-> The survey is from the architect's knowledge of the systems' published designs; two
-> live fetches failed while writing (rate limit, transport error). Verify the citations
-> before using this document outside the repo.
+> Sources: the general definitions and cautions (§2a) are from Wikipedia, "Shard
+> (database architecture)", text supplied by the owner on 2026-11-28. The per-system
+> survey (§2) is from the architect's knowledge of those systems' published designs; the
+> Vitess documentation page could not be reached, so its row is from memory. Verify the
+> per-system citations before using this document outside the repo.
 
 ## 1. The proposals, restated
 
@@ -31,7 +33,7 @@
 | Bigtable / HBase | tablets = key ranges | automatic by size | adjacent ranges | META table, 2 levels | client-driven | Recursive splitting, flat metadata |
 | CockroachDB | ranges = key ranges, one Raft group each | automatic | adjacent | meta1 → meta2 → data | distributed txn | Merge only by key adjacency — meaningless for ancestry |
 | MongoDB | chunks (ranges of the shard key) per collection | automatic (balancer) | yes | config servers | no multi-doc txn across shards originally | Hash or range key; **zone sharding** = placement by domain / data residency |
-| Vitess | keyspaces ⊃ shards ⊃ vtables (a table = a node type for us) | resharding workflow | yes | VSchema + vindexes; topology in etcd | V3 **vertical sharding** = moving tables to another keyspace/shard | The one common system that uses "vertical sharding" for **whole tables**, not columns |
+| Vitess (row from memory — page unreachable) | keyspaces ⊃ shards ⊃ vtables (a table = a node type for us) | resharding workflow | yes | VSchema + vindexes | **vertical sharding** = moving tables to another keyspace/shard | The one common system that uses "vertical sharding" for **whole tables**, not columns |
 | PostgreSQL Citus | shards = hash buckets per distributed table; reference tables replicated everywhere | manual / rebalancer | — | router + workers | 2PC | Co-located vs reference tables; **columnar** for OLAP |
 | TimescaleDB | chunks = **time ranges of a hypertable** (a chunk is a plain table) | automatic policy | yes | constraint exclusion | none | A "chunk" is our sibling segment: one logical series, many physical pieces |
 | Apache Kafka | partitions per topic; replicas per partition | only by adding partitions (changes key mapping) | — | metadata (KRaft) | — | A partition is a log; a topic is a logical sequence. Append goes to the partition, not the topic |
@@ -39,7 +41,38 @@
 | Neo4j Fabric | **graphs** assigned to shards / DBs, each with its own replica set | no | no | user-managed composition | none (client-side federation) | Direct prior art for "graph-level shard": domain sharding only, no subtree splitting |
 | FoundationDB | shards of a sorted key range, moved continuously | automatic | adjacent | a resolver chain | txn | Determinism as the correctness argument; shards verified by replay |
 
-**Summary of the prior art.** Everyone splits a *sorted key range* recursively and merges
+### 2a. Definitions and cautions (Wikipedia)
+
+- A **shard is a horizontal partition** of data, held on a separate server instance.
+  Horizontal partitioning keeps rows apart *within one instance*; sharding spreads the
+  partitions *across instances* — a shared-nothing architecture whose goal is to minimize
+  cross-shard access.
+- **Some data is present in every shard** (supporting data such as dimension tables);
+  other data lives in exactly one shard, which is the single source for its subset. How
+  the replicated data stays synchronized is called "a complex architectural choice",
+  from read-only and batched to dynamically replicated.
+- Sharding "by some real-world segmentation of the data" lets shard membership be inferred
+  easily — the article's own example is domain-based.
+- In practice sharding is complex; the stated desire is to support it **automatically**,
+  including identifying what should be sharded.
+- Listed costs: harder schema changes in a sharded environment, coordinated backups,
+  fail-over servers holding copies, and one shard's failure affecting the whole dataset.
+- Research on cross-shard atomicity (Cerberus, VLDB 2021) braids consensus across shards so
+  a transaction can touch several partitions without a global lock.
+- Further implementations listed there: ClickHouse, Couchbase, Elasticsearch, Oracle
+  Sharding (12c Release 2), MySQL Cluster and Fabric, ScyllaDB (per-core sharding inside a
+  server as well as across nodes), ShardingSphere, Spanner "across multiple Paxos state
+  machines".
+
+**What this confirms for us.** Our catalog and grants are the article's "data present in
+every shard": they are database-wide records that every shard group journals (§5.3 rule 3).
+Its "real-world segmentation" is our domain sharding. Its call for automatic sharding is
+our sibling segments. And its first listed cost — schema changes — is why a schema
+transaction must reach every shard group as one unit.
+
+### 2b. Summary of the prior art
+
+Everyone splits a *sorted key range* recursively and merges
 *adjacent* ranges. Hierarchy is used for co-location (Spanner) or routing (CockroachDB),
 not for merge. Graph databases place whole graphs and stop there. Nobody merges by
 ancestry. And "vertical sharding" in the literature means moving a *table* — which in our
