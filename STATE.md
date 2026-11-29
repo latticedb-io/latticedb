@@ -39,9 +39,13 @@ The owner gave a blanket go-ahead on the decision queue (2026-11-28). Rows 1–8
 §9.10–9.11, SPEC-02 §12.10–12.11. Implemented and tested: SQ-17, SQ-23, SQ-24 (defects);
 logging (ARCHITECTURE §12.1). Decided but NOT yet implemented: DEC-06 (`required`,
 `default`, `write_scope`, `payload_type` → T-317/T-318).
-Still open: SQ-01/02 (schema ops), SQ-09/27 (time), SQ-13 (shared_key params), SQ-43 (scale
-targets) → SQ-12 (memory model), SQ-26 (checkpoint policy), SQ-25 (zstd), SQ-22 (subjects),
-SQ-21 (AUTHZ journal record), SQ-31 (CLI), SQ-07, SQ-32–33, SQ-04/05/10, and all M4/M5 rows.
+Decided since (owner's go-ahead on items 1–4): SQ-01 (DEC-07), SQ-02 (DEC-08),
+SQ-09/27 (SPEC-03 §9.12 — `ADVANCE_TIME` + timer actions), SQ-13 (SPEC-02 §12.12 —
+`shared_key` spans several nodes). SQ-43 has PROPOSED numbers awaiting the owner.
+Sharding: research + plan in `docs/SHARDING.md` (M6 planned, not scheduled; new
+SQ-44…SQ-52; readiness seams listed in its §6 — none is a feature).
+Still open: SQ-43 numbers, SQ-12 (memory model), SQ-26, SQ-25, SQ-22, SQ-21 (AUTHZ
+record), SQ-31, SQ-07, SQ-32–33, SQ-04/05/10, and the M4/M5 rows.
 The next session reads the queue top-down and keeps deciding; every DEC goes into its SQ
 entry + the owning spec + `docs/MODEL.md`.
 

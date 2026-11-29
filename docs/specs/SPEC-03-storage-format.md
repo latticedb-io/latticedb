@@ -279,3 +279,9 @@ heal them; corruption inside the journal itself is never auto-healed silently.
        indexes of FIRST APPEARANCE in the committed schema-op history: append-only, never
        reused, rebuildable from the op-log — so snapshots (codes per node) and parts
        (attr ids) restore exactly (§3, §4). Supersedes nothing; pins what T-313 implements.
+   12. **Logical time is journaled — DEC (2026-11-28, architect pair — owner's go-ahead on queue items 1–4).** One more record kind,
+       `ADVANCE_TIME {to_us}` (monotone; never backwards). Timer-fired transitions enter
+       the same write path as `ACTION` records with actor `timer`. Replay reproduces
+       `logical_us`, so lag gates, deadlines and `epoch_gte` read the same time after a
+       restart (SQ-09, SQ-27). The Host advances journal time from its monotonic clock on a
+       configured interval.

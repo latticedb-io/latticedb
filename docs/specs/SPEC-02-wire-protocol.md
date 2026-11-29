@@ -387,3 +387,10 @@ are never exposed here.
 11. **Cursor codes — DEC (2026-11-28, architect pair — proposed on the decision queue (BACKLOG), owner's go-ahead).** An unknown or idle-expired cursor is `NOT_FOUND` with an
     "expired" hint; a malformed cursor request is `INVALID_KEY`. No code outside the §7
     registry is emitted.
+12. **`shared_key` cursor — DEC (2026-11-28, architect pair — owner's go-ahead on queue items 1–4, SQ-13).** It is the key-aligned cursor over vectors
+    that share a KeyType: parameters `key_type` (selects every node whose type declares it),
+    an optional attribute list (default: the vector attributes effective for those nodes),
+    a node scope (`node` | `subtree` | every node of the key type), a filter, and `order`
+    (`asc` by `(node_id, k)` only in v1). It returns, per `k`, the cells of all selected
+    vectors. Several nodes sharing a KeyType — including a chain of sibling segments — are
+    combined in `(node_id, k)` order.

@@ -105,6 +105,22 @@ corrected 2026-11-28 from the crate manifests and test imports — Supervisor ve
 | T-406 | Arrow payload completion | SPEC-02 §2; D-10.6 | zero-copy JVM read test (WPT-8.3 via SDK) | T-308, T-311 | pending |
 | T-407 | Audit export seed | SPEC-02 §11 | segment export → reimport verify (SFT-6.3) | T-401 | pending |
 
+## M6 — sharding and replication (planned, not scheduled — `docs/SHARDING.md`)
+
+| ID | Task | Spec refs | Acceptance | Deps | Status |
+|---|---|---|---|---|---|
+| T-601 | Replica sets per shard group: journal followers, failover, read replicas | `docs/SHARDING.md` §5.2; BL-01 | per-shard replay identity; failover loses no committed LSN | M5, SQ-49 | planned |
+| T-602 | Segment chains: sibling segments for long vectors inside one shard | §5.2; SPEC-01 §6, §18.1 | chain reads return the sequence in order; split is journaled | SQ-13, SQ-44, SQ-45 | planned |
+| T-603 | Shard groups: a Database across several journals; graph placement | §5.2; SQ-07 | cross-group reads; placement metadata | SQ-07, SQ-47, SQ-50, SQ-51 | planned |
+| T-604 | Horizontal sharding across groups; append routing; whole-segment migration | §5.2 | no loss/dup across groups; migration with live traffic | T-602, T-603 | planned |
+| T-605 | Vertical sharding: attribute groups on different groups | §5.2 | aligned cross-group reads | T-603, SQ-48 | planned |
+| T-606 | Subtree cuts that sever dependencies: ingress facts, remote effects | §5.3 | per-shard determinism oracle; cross-shard action outcomes | SQ-46 | planned |
+
+**Readiness seams for M1–M5** (no sharding features — `docs/SHARDING.md` §6): the
+`shared_key` cursor takes several nodes sharing a KeyType (SQ-13); every new record kind
+is attributable to nodes or is database-wide by design; an LSN is never stored as a
+database-wide identity; SQ-07 is decided with shard groups in mind.
+
 ## M5 — hardening (Supervisor-gated)
 
 | ID | Task | Spec refs | Acceptance | Deps | Status |

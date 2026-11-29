@@ -29,6 +29,15 @@ already shaped by the frozen contract:
 
 Any v2 replication design starts from this seam; no V1 work is authorized.
 
+**BL-02 · Sharding and replication (M6, planned) · owner + architect pair, 2026-11-28**
+
+`docs/SHARDING.md` holds the analysis, the prior art and the phased plan (M6.0–M6.5).
+Summary: a shard is a cut in the composition forest; a long vector is split into sibling
+nodes of the same type (never a second key axis); horizontal sharding = sibling
+segments, vertical = attribute groups sharing a key, domain = graph → shard group; a
+derived OLAP graph is a materialized view (a v1 non-goal — DEC when M6 opens). Not
+started; opens only when SQ-43 says so.
+
 ---
 
 ## Spec questions (owner decisions pending — no silent drift)
@@ -47,18 +56,18 @@ Any v2 replication design starts from this seam; no V1 work is authorized.
 | 6 | SQ-18 | T-317 | `required` / `default` undefined | DECIDED in principle — DEC-06; implement T-317 |
 | 7 | SQ-20 | T-317 | `payload_type` not enforced | DECIDED in principle — DEC-06; implement T-317 |
 | 8 | SQ-19 | T-318 | `write_scope` vocabulary | DECIDED in principle — DEC-06; implement T-318 |
-| 9 | SQ-01 | T-317 | no RemoveAttribute / DeprecateAttribute op | add both |
-| 10 | SQ-02 | T-317 | no AlterNodeType (attach a set to a live type) | add `AlterNodeType` |
-| 11 | SQ-09, SQ-27 | T-317/318 | no journal record for time; timer path has no task | `ADVANCE_TIME` record + a task row |
+| 9 | SQ-01 | T-317 | no RemoveAttribute / DeprecateAttribute op | DECIDED — DEC-07; implement T-317 |
+| 10 | SQ-02 | T-317 | no AlterNodeType (attach a set to a live type) | DECIDED — DEC-08; implement T-317 |
+| 11 | SQ-09, SQ-27 | T-317/318 | no journal record for time; timer path has no task | DECIDED — SPEC-03 §9.12; implement T-317 + T-319 |
 | 12 | SQ-16 | T-314 review | unit of the global epoch marker | DECIDED — SPEC-02 §12.10 |
 | 13 | SQ-42 | T-313 review | lineage of codes / ids not in the specs | DECIDED — SPEC-03 §9.11 |
 | 14 | SQ-28 | T-313 review | cascade delete vs outside edges and refs | DECIDED — SPEC-02 §12.10 |
 | 15 | SQ-29 | T-319 | one explicit txn per database, optimistic commit | DECIDED — SPEC-02 §12.10 |
 | 16 | SQ-30 | T-319 | watch buffer drops oldest vs "never drops" | per-subscriber credit-bounded queues |
-| 17 | SQ-13 | T-315 | `shared_key` cursor parameters | key_type · columns? · scope |
+| 17 | SQ-13 | T-315 | `shared_key` cursor parameters | DECIDED — SPEC-02 §12.12 |
 | 18 | SQ-33 | T-315 | Arrow schemas, `order`, `window` undefined | decide with T-315 |
 | 19 | SQ-12 | T-315, SQ-43 | engine holds every cell in memory | decided by SQ-43 targets |
-| 20 | SQ-43 | SQ-12, M5 | no scale / performance targets | set them |
+| 20 | SQ-43 | SQ-12, M5 | no scale / performance targets | PROPOSED numbers below — owner to confirm |
 | 21 | SQ-26 | T-316 | when checkpoints and merges run | explicit + one size trigger, synchronous |
 | 22 | SQ-25 | T-316 | zstd ON in spec, OFF in build | ON, as the spec says |
 | 23 | SQ-22 | T-316, T-319 | who creates subjects and verifiers | CLI commands + pinned secrets file |
@@ -78,10 +87,14 @@ Any v2 replication design starts from this seam; no V1 work is authorized.
 | 37 | SQ-39 | T-407 | backup and audit export formats | checkpoint + copy; pinned export |
 | 38 | SQ-40 | T-311 | Kotlin SDK surface | typed mirror of the kernel API |
 | 39 | SQ-41 | T-504 | index-module seam undefined | define the trait |
+| 40 | SQ-44, SQ-45 | T-315, M6.1 | segment chains: order and append routing | explicit sequence attribute; tail routing |
+| 41 | SQ-13 | T-315 | `shared_key` must span several nodes sharing a KeyType | DECIDED — SPEC-02 §12.12 |
+| 42 | SQ-47, SQ-50, SQ-51, SQ-49 | M6 | LSN scope, placement metadata, id allocation, replication protocol | see entries |
+| 43 | SQ-46, SQ-48, SQ-52 | M6.5 | cross-shard effects; derived graphs; milestone | see entries |
 
 
 **SQ-01 · RemoveAttribute op missing from the §16 registry · found T-209 ·
-owner decision required.** SPEC-01 §16's closed op registry (28 ops) has
+owner decision required.** **DECIDED 2026-11-28 (DEC-07):** both ops added; T-317. SPEC-01 §16's closed op registry (28 ops) has
 RemoveEnumValue / RemoveRecordField / RemoveState / RemoveRule — but NO
 RemoveAttribute (and no DeprecateAttribute). Yet the R13 text explicitly
 contemplates "remove attribute referenced by any rule/transition/index/set" as
@@ -93,7 +106,7 @@ consistent with P11 compactness but in tension with the R13 text. Options:
 Owner call required; any choice = DEC entry.
 
 **SQ-02 · No AlterNodeType / SetAttach op — set-list evolution requires type
-replacement · found T-209 · owner decision required.** The §16 registry has
+replacement · found T-209 · owner decision required.** **DECIDED 2026-11-28 (DEC-08):** `AlterNodeType`; T-317. The §16 registry has
 CreateNodeType + DeprecateNodeType but no op to alter a live type's
 attribute_sets (attach a new set to an existing type). SPEC-01 §7's active
 meta-schema promise ("tenant mutates the catalog whenever needed") currently
@@ -181,7 +194,7 @@ the untested kernel spec IDs found by the coverage audit (TASKS.md) are closed b
 T-317, T-318.
 
 **SQ-09 · Logical time has no journal record — timers cannot survive a restart ·
-found T-313 re-read · owner decision required.** P8 / ARCH §5.4: time enters only
+found T-313 re-read · owner decision required.** **DECIDED 2026-11-28 (SPEC-03 §9.12):** `ADVANCE_TIME` record + timer-fired `ACTION`s; Host clock on a configured interval; T-317/T-319. P8 / ARCH §5.4: time enters only
 through the timer wheel; "deadlines and lags are journal facts; re-derivable at replay".
 But SPEC-03 §6's closed record-type list has no time-advance record, `Machine::logical_us`
 is never persisted, and timers are armed at `logical_us` on state entry. Consequences: after
@@ -217,7 +230,7 @@ in-memory store as the engine's working set and states it in ARCHITECTURE; (b) t
 reads through the column store (a real re-architecture; needed for OLAP-lite sizes).
 
 **SQ-13 · `shared_key` cursor: meaning and parameters · found T-314, corrected by the
-owner 2026-11-28 · parameters need owner confirmation.** SPEC-02 §8 lists `shared_key`
+owner 2026-11-28 · parameters need owner confirmation.** **DECIDED 2026-11-28 (SPEC-02 §12.12):** key_type · columns? · scope · filter · order(asc). SPEC-02 §8 lists `shared_key`
 among the cursor index kinds without defining it. Two implementations GUESSED, both
 wrong: T-308's TLV decoder (`SharedKey { key: String }` — a node-set selector) and T-314
 ("nodes whose scalar attribute equals a value" — removed from the kernel). The model
@@ -411,8 +424,38 @@ implemented "index of first appearance in the schema-op history" (ED-14). Confir
 it in SPEC-03 §3.
 
 **SQ-43 · Scale and performance targets · found on the model re-read 2026-11-28 · owner
-decision required.** No targets exist for nodes per Database, cells per node, or
+decision required.** **PROPOSED v1 single-shard targets (owner to confirm):** 10 M nodes and 10⁹ cells per Database; 10⁶ cells in one vector before a segment split would matter; node read and single-command write p99 < 10 ms on the `laptop` profile; ≥ 10 k committed commands/s on one sequencer; cursor throughput ≥ 1 M cells/s. If these hold, M6 waits. No targets exist for nodes per Database, cells per node, or
 latency. They decide SQ-12 (memory model), the M5 gates, and whether mmap matters.
+
+**SQ-44 · Segment chains: how a split sequence names its order · 2026-11-28 · owner
+decision required (before T-315 finishes `shared_key`).** Recommendation: an explicit
+sequence attribute on the segment type (sequence id + index), never creation order — a
+re-run instance would break it.
+
+**SQ-45 · Split policy and append routing · 2026-11-28 · owner decision required.**
+Recommendation: size policy from config; appends go to the chain's tail; the kernel
+creates the next segment as an engine-authored vertex (the spawn-effect pattern).
+
+**SQ-46 · Cross-shard effects and derivations · 2026-11-28 · M6.5.** Phase 1 cuts only
+where no dependency edge crosses. Later: remote effects (spawn, cancel-siblings, guards)
+and ingress facts with versions; partial aggregates per shard.
+
+**SQ-47 · LSN scope across shard groups · 2026-11-28.** One journal per shard group means
+the LSN stops being database-wide; time travel and history become per group.
+
+**SQ-48 · Derived OLAP graphs are materialized views · 2026-11-28.** Domain sharding's
+OLTP → OLAP path is a v1 non-goal (MANIFEST §4); it needs a DEC when M6 opens.
+
+**SQ-49 · Replication protocol · 2026-11-28.** Journal-shipping primary/backup on the BL-01
+seam, or a Raft group per shard group (the research dialog's design).
+
+**SQ-50 · Placement metadata: where the cut tree and the shard → group map live ·
+2026-11-28.**
+
+**SQ-51 · Node-id allocation across shards · 2026-11-28.** Ids stay unique per Database;
+disjoint ranges per shard group, or a global allocator.
+
+**SQ-52 · Milestone commitment · 2026-11-28.** M6 as planned, gated on SQ-43.
 
 ---
 

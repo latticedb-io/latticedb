@@ -62,6 +62,7 @@ no ANN/BM25 in core, no multi-master distribution. Full list: `MANIFEST.md` §4.
 | [`docs/specs/SPEC-02-wire-protocol.md`](docs/specs/SPEC-02-wire-protocol.md) | Native wire protocol: framing, handshake, sessions, cursors, watches (frozen v1.0) |
 | [`docs/specs/SPEC-03-storage-format.md`](docs/specs/SPEC-03-storage-format.md) | Storage: snapshot, journal, parts, codecs, determinism oracle (frozen v1.0) |
 | [`docs/specs/SPEC-04-mcp-surface.md`](docs/specs/SPEC-04-mcp-surface.md) | MCP tool surface for AI agents (frozen v1.0) |
+| [`docs/SHARDING.md`](docs/SHARDING.md) | Sharding and replication (M6, planned): proposals, prior art, phases, readiness seams |
 | [`docs/MODEL.md`](docs/MODEL.md) | The one reading of the contract — every statement labelled stated / derived / open; required reading before any task |
 | [`research/`](research/) | Supporting surveys: column stores, schema evolution, identity/auth |
 | [`TASKS.md`](TASKS.md) | The task ledger — the only source of implementable work |
@@ -77,6 +78,7 @@ no ANN/BM25 in core, no multi-master distribution. Full list: `MANIFEST.md` §4.
 | **M3** | Working database core: kernel assembly behind the library-mode API, full CLI, native wire listeners (UDS/TCP); concurrent writers |
 | **M4** | External surfaces (protocol clients only): gRPC admin plane, Kotlin SDK, MCP gateway, REST/WS gateway, SPA read views, pooler, Arrow bulk reads |
 | **M5** | Hardening (Supervisor-gated): compaction, fuzz expansion, audit export |
+| **M6** | Sharding and replication (planned): [`docs/SHARDING.md`](docs/SHARDING.md) |
 
 ## Repository layout
 

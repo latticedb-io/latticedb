@@ -472,3 +472,10 @@ exception.
   before the node leaves its initial state"; `default` is returned by reads when the cell
   is absent and is never stored; `write_scope` names one of the five kernel scopes; an
   action payload must conform to its transition's `payload_type`. Implementation: T-317/318.
+- **DEC-07 (2026-11-28, architect pair — owner's go-ahead on queue items 1–4):** the op registry grows by two: `DeprecateAttribute {attr_key}` and
+  `RemoveAttribute {attr_key}` — the drain discipline for attributes, as for every other
+  entity. Removal is rejected `R13_IN_USE` while any rule, transition, index or set
+  references the attribute or any live cell holds it (SQ-01). The registry is 30 ops.
+- **DEC-08 (2026-11-28, architect pair — owner's go-ahead on queue items 1–4):** `AlterNodeType {type_key, add_sets, remove_sets}` — attach sets to a
+  live type; removing a set whose attributes have live cells is `R13_IN_USE` (SQ-02). 31 ops.
+  Implementation of both: T-317.

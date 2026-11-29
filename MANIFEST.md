@@ -231,6 +231,10 @@ compliance time-travel (epoch reads + audit).
   PROXY v2, first-party pooler prototype, Arrow bulk reads.
 - **M5 — Hardening.** Kernel completion, audit export, compaction under load, fuzz suite,
   index-module seam validated (ANN/BM25 post-beta).
+- **M6 — Sharding and replication (planned, not scheduled).** Replica sets per shard
+  group; sibling segments for long vectors; graph / domain shards; horizontal, vertical
+  and subtree-cut sharding. Opens only when scale targets demand it. Design:
+  `docs/SHARDING.md`.
 
 ## 9. Open questions
 
@@ -297,6 +301,12 @@ compliance time-travel (epoch reads + audit).
   level cannot silence, and a strict no-secrets law. The design — ARCHITECTURE §12.1 —
   follows PostgreSQL 16 `jsonlog` + pgAudit, CockroachDB's structured logs and
   ClickHouse's own logger. The host `observability.log_level` stays the one level knob.
+- **Sharding (2026-11-28, owner):** a research and plan, not a v1 feature — v1 stays
+  single-shard. Shards are cuts in the composition forest (a whole graph is the cut
+  above its root); a long vector is split into sibling nodes of the same type, never a
+  second key axis; horizontal sharding = sibling segments, vertical = attribute groups
+  sharing a key, domain = graph → shard group. Phased as M6.0–M6.5 in `docs/SHARDING.md`;
+  the only work before M6 is the readiness-seam list in its §6.
 - **Frozen invariants:** timer-only time · timer wheel owns deadlines/lags · domain terms
   are labels, not entities · business layer owns ergonomics.
 - **Naming & assets (2026-11-26):** company **Emergenta** (bare, no suffixes), product

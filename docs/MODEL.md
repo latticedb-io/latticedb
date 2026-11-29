@@ -194,6 +194,17 @@ decision with its status. Rows marked DECIDED are law from their decision date o
 where the implementation is still scheduled (DEC-06: `required` / `default` /
 `write_scope` / `payload_type` — T-317, T-318).
 
+## 10a. Sharding vocabulary (M6, planned — `docs/SHARDING.md`)
+
+Not in v1; words only, so they are not guessed later. **Shard** = a cut in the
+composition forest (a whole graph is the cut above its root). **Shard group** = one
+journal + sequencer + replica set. **Segment** = one node of a chain of sibling nodes of
+the same type that share a KeyType; a logical sequence split because a node has one key
+axis and never a second. **Horizontal sharding** = segments on several shard groups.
+**Vertical sharding** = attribute groups (attribute sets, or co-keyed node types) on
+several shard groups. **Domain sharding** = a graph placed on a shard group by role
+(OLTP graph vs a derived OLAP graph).
+
 ## 11. Guess audit — so it is not repeated
 
 Concepts implemented or described from their NAME instead of from the contract:
