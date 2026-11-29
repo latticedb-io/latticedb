@@ -134,10 +134,11 @@ derived views (never journaled) … Drop/recreate is safe anytime; rebuild sourc
 In the kernel [D]: a declared IndexDef is materialized as a node set, refreshed by the
 one mutation path for the nodes a unit touched, rebuilt in full at open (after the cells
 are loaded) and after every schema txn — so a view rebuilt from the journal equals the
-live one by construction. It is not persisted in v1 (ED-32, the ED-10 precedent): there
-are no index bytes to corrupt. A `by_state` / `attr_presence` / `set_presence` selector
-is answered from the view of a declared IndexDef when there is one and by scan otherwise
-— the scan is the definition, the view its materialization, and both are one answer.
+live one by construction. It is not persisted in v1 (ED-32, the ED-10 precedent; DEC-09):
+there are no index bytes to corrupt, and each rebuild of the live views is one
+`kernel.index_rebuilt` event. A `by_state` / `attr_presence` / `set_presence` selector is
+answered from the view of a declared IndexDef when there is one and by scan otherwise —
+the scan is the definition, the view its materialization, and both are one answer.
 
 **The `shared_key` cursor returns key-aligned cells [D].** It is the `merge-join-on-key`
 kernel applied to the vectors that share a key: it aligns those vectors on
@@ -176,10 +177,10 @@ attribute, per node; `top-k` = the greatest/least `k` cells; `aggregate` = over 
 attribute's cells; `merge-join-on-key` also aligns vectors of DIFFERENT nodes on equal
 `k` (nodes sharing a KeyType).
 
-**Decided:** the `shared_key` cursor's parameters (SQ-13 → SPEC-02 §12.12). **[O]:**
-the Arrow field types and `order` / `window` of `CURSOR_OPEN` (SQ-33 — the kernel shapes
-a wire schema is derived from are pinned by T-315); where a persisted index image would
-live, which SGT-12.2 presupposes (SQ-53).
+**Decided:** the `shared_key` cursor's parameters (SQ-13 → SPEC-02 §12.12); that no index
+image is persisted in v1 (SQ-53 → DEC-09, SPEC-01 §19). **[O]:** the Arrow field types and
+`order` / `window` of `CURSOR_OPEN` (SQ-33 — the kernel shapes a wire schema is derived
+from are pinned by T-315).
 
 ## 6. Write classes and state [S]
 
@@ -191,6 +192,13 @@ live, which SGT-12.2 presupposes (SQ-53).
 - A transition: `from → to`, requirement rules, actor classes, effects (spawn,
   select_branch, cancel_siblings), timing. Actors {human, agent} make it an invokable
   action; {system, timer, guard} are engine-internal. Terminal states are absorbing.
+- **A GUARD is evaluated whenever an input of its truth changes [S]** (DEC-10, SPEC-01
+  §19): when the edge is asserted, when the source moves, and when a cell that σ's
+  predicate or τ's requirements read is written — on the source or on the target. So an
+  edge asserted while its condition already holds is evaluated at once, a guard blocked
+  at arming fires when the block clears, and lag counts from arming. A MIRROR copies when
+  the edge is asserted and when the source moves. `BLOCKERS` and the firing path are the
+  same level-triggered rule — never one pending and the other silent.
 - Validation happens at the sequencing point and is node-local; propagation is confluent
   (ARCH §5.1, P15).
 

@@ -294,7 +294,7 @@ safe anytime; rebuild source = journal.
 | ID | Purpose | Principal target | Expected outcome | Level |
 |---|---|---|---|---|
 | SGT-12.1 | by_state correctness | 100 nodes, mixed states, index query | result set equals manual filter exactly; index drop+rebuild reproduces identical result | integration |
-| SGT-12.2 | rebuild safety | corrupt index bytes | query still correct after auto-rebuild; CRC violation logged | integration |
+| SGT-12.2 | rebuild safety | the index is a derived view, never persisted: dropped and recreated, reopened after a restart, rebuilt on request | every selector answers identically before and after; each rebuild of the live views is logged (`kernel.index_rebuilt`; at open the count rides on `kernel.opened`) — DEC-09 | integration |
 
 ## 13. Predicate forms (whitelist) and NamedRules
 
@@ -479,3 +479,30 @@ exception.
 - **DEC-08 (2026-11-28, architect pair — owner's go-ahead on queue items 1–4):** `AlterNodeType {type_key, add_sets, remove_sets}` — attach sets to a
   live type; removing a set whose attributes have live cells is `R13_IN_USE` (SQ-02). 31 ops.
   Implementation of both: T-317.
+- **DEC-09 (2026-11-29, architect pair — researched on the T-315 pass (BACKLOG SQ-53), owner's go-ahead):** an IndexDef view is derived state and is never persisted in v1 — the ED-10
+  precedent for compiled masks: rebuilt in full at open and after every schema txn, so
+  "rebuild source = journal" holds by construction and there are no index bytes to corrupt.
+  SGT-12.2 therefore tests what it protects in the form v1 can honour (the row is reworded
+  in §12): no answer depends on an index being intact — dropped and recreated, reopened,
+  rebuilt on request all answer identically, and each rebuild is logged. Its corrupt-INPUT
+  half is the storage format's own self-healing (SPEC-03 §8: SFT-3.2, SFT-8.1), after which
+  the views are rebuilt from the healed inputs at open. A persisted index image, with the
+  CRC handling the original row describes, is reintroduced only by a later DEC naming its
+  home in SPEC-03 — when open stops being O(cells), or when a measured open at the SQ-43
+  scale shows the view rebuild dominating.
+- **DEC-10 (2026-11-29, architect pair — researched on the T-315 pass (BACKLOG ED-34), owner's go-ahead):** a GUARD is evaluated whenever an input of its truth changes, exactly as
+  a transition's requirement gate is: when the edge is asserted, when the source moves,
+  and when a cell that σ's predicate or τ's requirements read is written — on the source
+  or on the target. A MIRROR copies when the edge is asserted and when the source moves.
+  So an edge asserted while its condition already holds is evaluated at once (a guard on a
+  source already in σ is armed immediately; a mirror whose states already differ copies
+  immediately), and an armed guard blocked at arming — by unmet requirements, or by the
+  target sitting outside τ's from-state — fires the moment the block clears. `lag_ms` is
+  measured from arming (§9). Rationale: §10's "when the source reaches σ" does not say
+  whether a source already in σ counts, but derived recomputation is order-insensitive
+  (ARCHITECTURE §5.1, P15) — under the other reading two independent writes give different
+  outcomes in different orders, a guard on a source in a terminal σ could never fire, and
+  `BLOCKERS` (level-triggered) would disagree with the firing path. Implementation:
+  `ADD_EDGE` of a GUARD or MIRROR puts the source on the propagation worklist; a dirty node
+  re-evaluates the guards it touches on both sides (T-315 follow-up). The lag / deadline
+  arming path (T-317) builds on this rule.

@@ -84,7 +84,7 @@ corrected 2026-11-28 from the crate manifests and test imports — Supervisor ve
 | T-310 | Concurrent subtree-locked writers + sequencer | ARCH §8 | confluence under parallel load; WPT-5.1 parallel variant | T-307 | done (in-memory fact path replaced by the durable kernel in T-313; its 5 tests ported) |
 | T-313 | **Kernel assembly**: library-mode database — create/open/recover/checkpoint/close; write path validate → U-lock → sequencer → durable journal → apply → propagation → quiesce → watches; full fact set (structure incl. edges, attributes incl. row append, actions, schema txns, grants); multi-command txns | ARCH §5.1, §5.3, §8; SPEC-02 §5; SPEC-03 §1 (D2), §3, §6; SPEC-01 §9, §16 | WPT-5.2, WPT-7.1, WPT-7.3, WPT-7.4 (kernel forms); SGT-1.1, SGT-3.3, SGT-9.2, SGT-9.5 (kernel / journal forms); SFT-1.1 (kernel form: live = replay, 3 fresh copies); SFT-3.1; SFT-6.4 | T-104–T-110, T-202–T-208, T-310 | review (Supervisor, deferred to V1 gate) — tests: `lattice-tx` kernel_write_path, kernel_recovery, records_golden, parallel_confluence |
 | T-314 | **Kernel read path**: snapshot (epoch-consistent, at_epoch), node read, cursors over arrays/parts, blockers, history | ARCH §5.2; SPEC-02 §8; SPEC-01 §6 | WPT-8.1–8.4 (kernel forms); SGT-6.2; SFT-4.3 (kernel form) | T-313, T-206 | review (Supervisor, deferred to V1 gate) — tests: `lattice-tx` kernel_read_path |
-| T-315 | **Secondary indices + key-aligned cursor**: IndexDef views (by_state, attr_presence, set_presence) — rebuildable from the journal; index-backed cursor selectors replace T-314's scans; the `shared_key` key-aligned cursor (vectors sharing a node key fetched as records — `docs/MODEL.md` §5; parameters SQ-13) | SPEC-01 §6, §12; ARCH §5.2; SPEC-02 §8, §12.12 | SGT-12.1, SGT-12.2, SGT-6.1 (aligned form) | T-314, SQ-13 (decided: SPEC-02 §12.12) | review (Supervisor, deferred to V1 gate) — tests: `lattice-tx` kernel_indices, shared_key_cursor. SGT-12.2: rebuild half delivered; corrupt-bytes half open (SQ-53 — no index bytes exist in v1, ED-32) |
+| T-315 | **Secondary indices + key-aligned cursor**: IndexDef views (by_state, attr_presence, set_presence) — rebuildable from the journal; index-backed cursor selectors replace T-314's scans; the `shared_key` key-aligned cursor (vectors sharing a node key fetched as records — `docs/MODEL.md` §5; parameters SQ-13) | SPEC-01 §6, §12; ARCH §5.2; SPEC-02 §8, §12.12 | SGT-12.1, SGT-12.2, SGT-6.1 (aligned form) | T-314, SQ-13 (decided: SPEC-02 §12.12) | review (Supervisor, deferred to V1 gate) — tests: `lattice-tx` kernel_indices, shared_key_cursor, guard_arming |
 | T-316 | **Full CLI** (`latticedb-cli`, library mode): admin ops + the SPEC-02 §7–§10 command registry + schema plan/apply + bundles | ARCH §2, §13; SPEC-02 §7–§10; SPEC-01 §16–§17; SPEC-03 §7 | CLI-driven end-to-end on the real binary: SGT-17.1–17.3; SGT-16.3; WPT-7.1, WPT-7.3, WPT-7.4; WPT-8.2; restart/replay identity | T-313, T-314, T-315 | pending |
 | T-317 | **Kernel semantics completion I — attributes & key axis**: enum/record lifecycle, sparse axis, monotone guard, predicate whitelist, tightening, replay across epochs | SPEC-01 §1, §3–§7, §13, §16 | SGT-4.1–4.3, 5.2, 5.4, 6.1, 6.3, 6.4, 7.1, 7.3, 13.1, 16.4, 16.5 | T-313, T-314 | pending |
 | T-318 | **Kernel semantics completion II — authorization, aggregation, graph edges**: R11 scope checks + grants, children_state aggregation, cross-graph dependency edges | SPEC-01 §13–§15; SPEC-02 §7 | SGT-13.4, 14.1–14.3, 15.1, 15.2; WPT-7.5 | T-317 | pending |
@@ -154,10 +154,9 @@ database-wide identity; SQ-07 is decided with shard groups in mind.
   SPEC-02 WPT-7.5 (T-307 ran "core forms" against a fake engine).
   **Closed by T-313 at kernel level:** SGT-1.1, 3.3, 9.2, 9.5; WPT-5.1 (parallel
   variant), 5.2, 7.1, 7.3, 7.4.
-  **Closed by T-315 at kernel level:** SGT-12.1; SGT-6.1 (the aligned READ form — the
-  write-side form stays with T-317). **Half open:** SGT-12.2 — its rebuild half is
-  delivered (drop + rebuild, reopen); its corrupt-bytes half presupposes persisted
-  index bytes, and SPEC-03 has no home for them (SQ-53, ED-32).
+  **Closed by T-315 at kernel level:** SGT-12.1; SGT-12.2 (in its DEC-09 form — the
+  original "corrupt index bytes" has no object in v1); SGT-6.1 (the aligned READ form —
+  the write-side form stays with T-317).
 - **Untested, need the listener — closed by T-319/T-320:**
   WPT-1.1, 5.3, 5.5, 5.6, 10.1, 10.2.
 - **Untested, admin plane — closed by T-401:** WPT-1.2, 11.1, 11.2.

@@ -270,6 +270,9 @@ struct Loaded {
     epoch: u64,
     txns_replayed: usize,
     torn_tail_dropped: u64,
+    /// IndexDef view rebuilds while loading: at open, plus one for every
+    /// replayed schema txn before the checkpoint.
+    index_rebuilds: u64,
 }
 
 /// MANIFEST → snapshot → parts → journal replay (ARCHITECTURE §5.3). With
@@ -310,6 +313,7 @@ fn load(dir: &Path, upto_lsn: Option<u64>) -> Result<Loaded, TxError> {
     if let Some(e) = failure {
         return Err(e);
     }
+    let index_rebuilds = state.indices().rebuilds();
     // GUARD params are outside the snapshot format (BACKLOG ED-15): the
     // pre-checkpoint journal rebuilds them for every edge still alive.
     for (edge, (sigma, tau)) in std::mem::take(&mut recovery.guards) {
@@ -325,6 +329,7 @@ fn load(dir: &Path, upto_lsn: Option<u64>) -> Result<Loaded, TxError> {
         epoch: recovery.epoch,
         txns_replayed: recovery.txns_replayed,
         torn_tail_dropped: info.torn_tail_dropped,
+        index_rebuilds,
     })
 }
 
@@ -435,7 +440,8 @@ impl Kernel {
             generation = report.generation,
             last_lsn = report.last_lsn,
             txns_replayed = report.txns_replayed,
-            torn_tail_dropped = report.torn_tail_dropped
+            torn_tail_dropped = report.torn_tail_dropped,
+            index_rebuilds = loaded.index_rebuilds
         );
         Ok((kernel, report))
     }
@@ -753,15 +759,33 @@ impl Kernel {
         // deterministic — no separate id space to persist.
         let txn_id = self.journal.next_lsn();
         let lsns = self.journal.write_txn(txn_id, &frames)?;
+        let rebuilds = self.state.indices().rebuilds();
         let applied = apply_unit(&mut self.state, &records, &lsns.records);
         if let Err(e) = applied {
             return Err(self.poison(e));
+        }
+        if self.state.indices().rebuilds() > rebuilds {
+            self.log_index_rebuild("schema_txn");
         }
         if let Err(e) = self.publish(lsns.last) {
             return Err(self.poison(e));
         }
         self.state.write_seq += 1;
         Ok(lsns)
+    }
+
+    /// Every rebuild of the live views is one event (SGT-12.2): an IndexDef
+    /// is derived state, and a consumer can see it being re-derived — at
+    /// open the count rides on `kernel.opened`.
+    fn log_index_rebuild(&self, reason: &'static str) {
+        tracing::info!(
+            target: "latticedb::kernel",
+            event = "kernel.index_rebuilt",
+            database_id = self.database_id,
+            reason,
+            views = self.state.indices().views().len(),
+            entries = self.state.indices().entries()
+        );
     }
 
     fn publish(&mut self, lsn: u64) -> Result<(), TxError> {
@@ -1448,7 +1472,10 @@ impl Kernel {
     pub fn rebuild_indices(&mut self) -> Result<(), KernelError> {
         self.check_healthy()?;
         match self.state.rebuild_indices() {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.log_index_rebuild("explicit");
+                Ok(())
+            }
             Err(e) => Err(self.fatal(e)),
         }
     }

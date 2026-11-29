@@ -176,20 +176,11 @@ impl Propagator {
         // The transitions reading this attr re-gate for this node (live
         // index recomputation — node-local per SPEC §9).
         let _ = self.machine.enabled_actions(node)?;
-        // GUARD predicates reading this attr may arm/fire on outgoing edges.
-        let targets: Vec<NodeId> = self
-            .machine
-            .arrays
-            .dep_out_ids(node)
-            .iter()
-            .filter_map(|eid| self.machine.arrays.edge(*eid).map(|r| (r.kind, r.dst)))
-            .filter(|(kind, _)| *kind == crate::dispatch::kinds::GUARD)
-            .map(|(_, dst)| dst)
-            .collect();
-        for target in targets {
-            self.fire_guard_if_armed(node, target)?;
-        }
-        Ok(())
+        // A GUARD is evaluated whenever an input of its truth changes
+        // (SPEC-01 §19 DEC-10): a σ-predicate reading this cell (the node as
+        // source), or a requirement of τ reading it (the node as target).
+        self.fire_outgoing_guards(node)?;
+        self.fire_incoming_guards(node)
     }
 
     fn on_state(&mut self, node: NodeId) -> Result<(), PropagateError> {
@@ -206,18 +197,47 @@ impl Propagator {
         for target in mirror_targets {
             self.mirror_state(node, target)?;
         }
-        // GUARD: source reached sigma → fire tau on the target.
-        let guard_targets: Vec<NodeId> = self
+        // GUARD, both sides of the motion: the node's own state is (or is no
+        // longer) a σ, and it may have moved into — or out of — the from-state
+        // of a τ an armed guard would fire on it.
+        self.fire_outgoing_guards(node)?;
+        self.fire_incoming_guards(node)
+    }
+
+    /// GUARD, source side: the node's state is σ (or a σ-predicate reading a
+    /// cell it just wrote holds) → fire τ on each guarded target.
+    fn fire_outgoing_guards(&mut self, source: NodeId) -> Result<(), PropagateError> {
+        let targets: Vec<NodeId> = self
             .machine
             .arrays
-            .dep_out_ids(node)
+            .dep_out_ids(source)
             .iter()
             .filter_map(|eid| self.machine.arrays.edge(*eid).map(|r| (r.kind, r.dst)))
             .filter(|(kind, _)| *kind == crate::dispatch::kinds::GUARD)
             .map(|(_, dst)| dst)
             .collect();
-        for target in guard_targets {
-            self.fire_guard_if_armed(node, target)?;
+        for target in targets {
+            self.fire_guard_if_armed(source, target)?;
+        }
+        Ok(())
+    }
+
+    /// GUARD, target side: the node moved, or a cell τ's requirements read was
+    /// written — every armed guard pointing at it is evaluated again, so a
+    /// guard blocked at arming by unmet requirements (or by its from-state)
+    /// fires the moment they no longer block it (SPEC-01 §19 DEC-10).
+    fn fire_incoming_guards(&mut self, target: NodeId) -> Result<(), PropagateError> {
+        let sources: Vec<NodeId> = self
+            .machine
+            .arrays
+            .dep_in_ids(target)
+            .iter()
+            .filter_map(|eid| self.machine.arrays.edge(*eid).map(|r| (r.kind, r.src)))
+            .filter(|(kind, _)| *kind == crate::dispatch::kinds::GUARD)
+            .map(|(_, src)| src)
+            .collect();
+        for source in sources {
+            self.fire_guard_if_armed(source, target)?;
         }
         Ok(())
     }

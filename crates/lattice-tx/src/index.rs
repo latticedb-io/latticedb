@@ -156,6 +156,11 @@ impl IndexStore {
         self.rebuilds
     }
 
+    /// Node entries across every view — the size of what a rebuild produced.
+    pub fn entries(&self) -> usize {
+        self.views.values().map(IndexView::len).sum()
+    }
+
     /// Every view as deterministic text: `index <def key> <view line>`, by
     /// IndexDef key. Part of the replay oracle's state digest.
     pub fn render(&self) -> String {

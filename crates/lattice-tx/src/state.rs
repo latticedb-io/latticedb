@@ -1305,6 +1305,13 @@ impl EngineState {
                         made.0
                     )));
                 }
+                // An edge asserted while its condition already holds is
+                // evaluated at once (SPEC-01 §19 DEC-10): the source's
+                // outgoing GUARD and MIRROR edges see the worklist exactly as
+                // they would on a state motion of the source.
+                if *kind == kinds::GUARD || *kind == kinds::MIRROR {
+                    self.prop.mark_state(src);
+                }
                 self.pending.push(Event::simple(EventKind::Struct, src));
             }
             RecordData::DelEdge { edge } => {

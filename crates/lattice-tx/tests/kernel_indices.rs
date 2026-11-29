@@ -836,8 +836,8 @@ fn index_views_follow_every_mutation_path() {
     // A GUARD-derived motion: arm the guard while `second` is still
     // `running` (σ = `failed` not reached), then let it fail — the edge
     // fires `auto_done` on the running `first`, and no ACTION record names
-    // `first`. (Armed after the fact the edge waits for the source's next
-    // motion — BACKLOG ED-34; not this test's subject.)
+    // `first`. (The other order — armed on a source already in σ — fires at
+    // the link; DEC-10, `guard_arming.rs`.)
     action(&mut kernel, second, "start");
     kernel
         .execute(
@@ -872,7 +872,9 @@ fn index_views_follow_every_mutation_path() {
     assert_rebuild_is_identity(&mut kernel);
 
     // A MIRROR-derived motion: `echo` copies the state of the task it
-    // mirrors — a state change the unit's records never name for `echo`.
+    // mirrors — a state change the unit's records never name for `echo`. The
+    // edge is asserted while the states already differ, so the first copy is
+    // the link itself (DEC-10); the second comes with `third`'s motion.
     let echo = roster.add("project", create(&mut kernel, "project", None, vec![]));
     let third = roster.add(
         "task",
@@ -893,9 +895,27 @@ fn index_views_follow_every_mutation_path() {
         )
         .expect("mirror edge");
     assert_eq!(
-        manual_by_state(&kernel, "project", "open"),
-        BTreeSet::from([project.0, echo.0])
+        kernel.state().machine().state_key_of(echo).unwrap(),
+        key("running"),
+        "copied at the link"
     );
+    assert_eq!(
+        manual_by_state(&kernel, "project", "open"),
+        BTreeSet::from([project.0])
+    );
+    assert_eq!(
+        select(
+            &kernel,
+            Selector::ByState {
+                node_type: key("project"),
+                state: key("running")
+            }
+        ),
+        BTreeSet::from([echo.0]),
+        "and the view saw the copy at the link"
+    );
+    assert_views_equal_the_manual_filters(&kernel, &roster);
+    assert_rebuild_is_identity(&mut kernel);
     action(&mut kernel, third, "fail");
     assert_eq!(
         kernel.state().machine().state_key_of(echo).unwrap(),
@@ -1396,4 +1416,130 @@ fn a_random_log_with_indices_replays_identically() {
         assert_rebuild_is_identity(&mut reopened);
         reopened.close().expect("close");
     }
+}
+
+// -- SGT-12.2 (DEC-09) -------------------------------------------------------------
+
+/// SGT-12.2: an IndexDef view is derived state and never the authority.
+/// Dropped and recreated, reopened after a restart, rebuilt on request —
+/// every selector answers identically before and after, and each rebuild of
+/// the live views is one `kernel.index_rebuilt` event (at open the count
+/// rides on `kernel.opened`).
+#[test]
+fn sgt_12_2_an_index_is_a_derived_view_and_every_rebuild_is_logged() {
+    const DB: u32 = 3_152;
+    install_capture_subscriber();
+    let dir = test_dir("sgt_12_2");
+    let mut kernel = Kernel::create(&dir, DB, options()).expect("create database");
+    let mut ops = schema_ops();
+    ops.extend(index_ops());
+    schema(&mut kernel, ops);
+    let project = create(&mut kernel, "project", None, vec![]);
+    let mut tasks = Vec::new();
+    for i in 0..6 {
+        let task = create(
+            &mut kernel,
+            "task",
+            Some(project.0),
+            title(&format!("t{i}")),
+        );
+        if i % 2 == 0 {
+            action(&mut kernel, task, "start");
+        }
+        tasks.push(task);
+    }
+    let selectors = [
+        Selector::ByState {
+            node_type: key("task"),
+            state: key("open"),
+        },
+        Selector::ByState {
+            node_type: key("task"),
+            state: key("running"),
+        },
+        Selector::AttrPresence { attr: key("title") },
+        Selector::SetPresence {
+            set: key("task_table"),
+        },
+    ];
+    let answers = |kernel: &Kernel| -> Vec<BTreeSet<u32>> {
+        selectors
+            .iter()
+            .map(|s| select(kernel, s.clone()))
+            .collect()
+    };
+    let marker = format!("\"database_id\":{DB}");
+    let lines = |event: &str| -> Vec<String> {
+        captured_lines(&marker)
+            .into_iter()
+            .filter(|l| l.contains(&format!("\"event\":\"{event}\"")))
+            .collect()
+    };
+
+    let want = answers(&kernel);
+    assert_eq!(want[0].len(), 3, "three tasks sit `open`, three `running`");
+    assert_eq!(want[3].len(), 6, "every task type references task_table");
+    // The schema txn that declared the indices built them: one event.
+    let rebuilt = lines("kernel.index_rebuilt");
+    assert_eq!(rebuilt.len(), 1, "{rebuilt:#?}");
+    assert!(
+        rebuilt[0].contains("\"reason\":\"schema_txn\""),
+        "{}",
+        rebuilt[0]
+    );
+
+    // Dropped and recreated — one more event, identical answers.
+    schema(
+        &mut kernel,
+        vec![
+            SchemaOp::DropIndex {
+                index_key: key("idx_task_state"),
+            },
+            by_state("idx_task_state", "task"),
+        ],
+    );
+    assert_eq!(answers(&kernel), want);
+    let rebuilt = lines("kernel.index_rebuilt");
+    assert_eq!(rebuilt.len(), 2, "{rebuilt:#?}");
+    assert!(
+        rebuilt[1].contains("\"reason\":\"schema_txn\""),
+        "{}",
+        rebuilt[1]
+    );
+    assert!(rebuilt[1].contains("\"views\":8"), "{}", rebuilt[1]);
+
+    // Rebuilt on request — one more event, identical answers.
+    kernel.rebuild_indices().expect("rebuild");
+    assert_eq!(answers(&kernel), want);
+    let rebuilt = lines("kernel.index_rebuilt");
+    assert_eq!(rebuilt.len(), 3, "{rebuilt:#?}");
+    assert!(
+        rebuilt[2].contains("\"reason\":\"explicit\""),
+        "{}",
+        rebuilt[2]
+    );
+
+    // Reopened: the views are rebuilt from the journal, not trusted — the
+    // count is on the open event (open, plus the replayed pre-checkpoint
+    // schema txns).
+    kernel.close().expect("close");
+    let (mut kernel, _) = Kernel::open(&dir, options()).expect("reopen");
+    assert_eq!(answers(&kernel), want);
+    let opened = lines("kernel.opened");
+    assert_eq!(opened.len(), 1, "{opened:#?}");
+    assert!(opened[0].contains("\"index_rebuilds\":3"), "{}", opened[0]);
+
+    kernel.checkpoint().expect("checkpoint");
+    kernel.close().expect("close");
+    let (mut kernel, _) = Kernel::open(&dir, options()).expect("reopen from parts");
+    assert_eq!(answers(&kernel), want);
+    let opened = lines("kernel.opened");
+    assert_eq!(opened.len(), 2, "{opened:#?}");
+    assert!(
+        opened[1].contains("\"index_rebuilds\":1"),
+        "the checkpoint holds the schema txns now: {}",
+        opened[1]
+    );
+    assert_rebuild_is_identity(&mut kernel);
+    kernel.close().expect("close");
 }

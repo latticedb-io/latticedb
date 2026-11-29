@@ -38,6 +38,20 @@ segments, vertical = attribute groups sharing a key, domain = graph → shard gr
 derived OLAP graph is a materialized view (M6 scope — the v1 non-goal on materialized rollups ends with M5). Not
 started; opens only when SQ-43 says so.
 
+**BL-03 · A persisted image of the IndexDef views · architect pair, 2026-11-29 (SQ-53 → DEC-09)**
+
+Not in v1: the views are derived state, rebuilt in full at open and after every schema
+txn (DEC-09), and open already loads every cell (SQ-12), so an image buys no open speed
+while costing bytes and a CRC surface. **Revisit trigger:** open stops being O(cells) —
+SQ-12 option (b), or ED-26's epoch views — or a measured open at the SQ-43 scale shows the
+view rebuild dominating (0.61 s per 1 M nodes for 4 views today, release build). Then: a
+DEC naming the image's home in SPEC-03 (a CRC-scoped blob in the snapshot, or
+`indices.v<N>` beside it), the corrupt-image → rebuild-and-log path of the original
+SGT-12.2, built with T-506. The precedent for the order is the systems that rebuild a
+derived structure from their log first and persist a position only when replay becomes
+expensive (RocksDB's memtable from the WAL; Kafka Streams' state stores from the changelog
+plus a `.checkpoint` — from memory).
+
 ---
 
 ## Spec questions (owner decisions pending — no silent drift)
@@ -91,7 +105,7 @@ started; opens only when SQ-43 says so.
 | 41 | SQ-13 | T-315 | `shared_key` must span several nodes sharing a KeyType | DECIDED — SPEC-02 §12.12 |
 | 42 | SQ-47, SQ-50, SQ-51, SQ-49 | M6 | LSN scope, placement metadata, id allocation, replication protocol | RESEARCH R-5, R-6 — first-pass recommendation in §7.2 |
 | 43 | SQ-46, SQ-48, SQ-52 | M6.5 | cross-shard effects; derived graphs; milestone | RESEARCH R-3, R-4 — first-pass recommendation in §7.2; cuts on the composition axis only (DECIDED) |
-| 44 | SQ-53 | T-315 review, T-506 | SGT-12.2 corrupts "index bytes" — SPEC-03 has no index artifact | RESEARCHED 2026-11-29 — DEC rewording SGT-12.2 to the derived-view fact; no persisted image in v1, trigger to revisit in the entry |
+| 44 | SQ-53 | T-315 review | SGT-12.2 corrupts "index bytes" — SPEC-03 has no index artifact | DECIDED — DEC-09: SGT-12.2 reworded to the derived-view fact; no index image in v1 (revisit trigger: BL-03) |
 | 45 | SQ-54 | T-319, T-312 | the kernels `aggregate`, `latest-per-node`, `top-k` have no task and no request surface | RESEARCHED 2026-11-29 — new M3 task before T-319 + a DEC adding the kernel parameter; recommendation in the entry |
 
 
@@ -521,7 +535,11 @@ disjoint ranges per shard group, or a global allocator.
 **SQ-52 · Milestone commitment · 2026-11-28.** M6 as planned, gated on SQ-43.
 
 **SQ-53 · "Index bytes" have no home — SGT-12.2 cannot be staged as written · found on
-the T-315 re-read 2026-11-29 · owner decision required.** SPEC-01 §12 SGT-12.2 ("corrupt
+the T-315 re-read 2026-11-29 · owner decision required.** **DECIDED 2026-11-29 (DEC-09, SPEC-01 §19):** an IndexDef view is derived state, never
+persisted in v1; SGT-12.2 is reworded to the derived-view fact (every selector answers
+identically across drop + recreate, reopen and an explicit rebuild; each rebuild of the
+live views is a `kernel.index_rebuilt` event). A persisted image returns only by a later
+DEC naming its home, when the trigger in BL-03 fires. SPEC-01 §12 SGT-12.2 ("corrupt
 index bytes → query still correct after auto-rebuild; CRC violation logged") presupposes
 a persisted, CRC'd image of an IndexDef view. SPEC-03 §1's file set has no such artifact
 (MANIFEST, snapshot, journal, parts); §3 says "snapshot = structure + catalog"; MANIFEST
@@ -844,7 +862,7 @@ rest of the cursor v1 limits (ED-26/27/28 are all "revisit with the listener"); 
 overflows, T-501 with the CLI's measured page sizes (T-316) as the gate.
 
 **ED-34 · A GUARD edge linked while its source already sits in σ does not fire · found
-T-315 · T-317/T-318 (kernel semantics completion).** Propagation evaluates a GUARD on
+T-315 · FIXED in the T-315 follow-up (DEC-10); the lag path is T-317's.** Propagation evaluates a GUARD on
 `State(source)` (and on cell writes the guard's predicate reads); `ADD_EDGE` puts no
 dirty item on the worklist. So a guard armed after its condition already holds waits for
 the source's next motion — SPEC-01 §10 says "when the source reaches σ" and does not say
