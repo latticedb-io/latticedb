@@ -299,6 +299,12 @@ impl Kernel {
         kernel.manifest.snapshot_id = 1;
         kernel.write_snapshot(1)?;
         kernel.swap_manifest()?;
+        tracing::info!(
+            target: "latticedb::kernel",
+            event = "kernel.created",
+            database_id,
+            path = %dir.display()
+        );
         Ok(kernel)
     }
 
@@ -338,6 +344,24 @@ impl Kernel {
             next_cursor_id: 1,
         };
         kernel.seed_columns(loaded.parts)?;
+        // SPEC-03 §6: a torn tail is "dropped with warning".
+        if report.torn_tail_dropped > 0 {
+            tracing::warn!(
+                target: "latticedb::storage",
+                event = "storage.torn_tail_dropped",
+                database_id = loaded.database_id,
+                bytes = report.torn_tail_dropped
+            );
+        }
+        tracing::info!(
+            target: "latticedb::kernel",
+            event = "kernel.opened",
+            database_id = loaded.database_id,
+            generation = report.generation,
+            last_lsn = report.last_lsn,
+            txns_replayed = report.txns_replayed,
+            torn_tail_dropped = report.torn_tail_dropped
+        );
         Ok((kernel, report))
     }
 
@@ -382,6 +406,16 @@ impl Kernel {
             created_lsn: last_lsn,
         };
         self.swap_manifest()?;
+        tracing::info!(
+            target: "latticedb::kernel",
+            event = "kernel.checkpoint",
+            database_id = self.database_id,
+            generation,
+            snapshot_id,
+            parts = self.manifest.parts.len(),
+            cells,
+            created_lsn = last_lsn
+        );
         // Every staged cell now lives in a part; the old parts are superseded.
         self.state.clear_staging();
         self.parts.clear();
@@ -663,6 +697,12 @@ impl Kernel {
     /// A post-sequencing failure: record it and hand it back.
     fn poison(&mut self, e: TxError) -> TxError {
         if self.poisoned.is_none() {
+            tracing::error!(
+                target: "latticedb::kernel",
+                event = "kernel.poisoned",
+                database_id = self.database_id,
+                reason = %e
+            );
             self.poisoned = Some(e.to_string());
         }
         e

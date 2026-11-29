@@ -62,7 +62,7 @@ Any v2 replication design starts from this seam; no V1 work is authorized.
 | 21 | SQ-26 | T-316 | when checkpoints and merges run | explicit + one size trigger, synchronous |
 | 22 | SQ-25 | T-316 | zstd ON in spec, OFF in build | ON, as the spec says |
 | 23 | SQ-22 | T-316, T-319 | who creates subjects and verifiers | CLI commands + pinned secrets file |
-| 24 | SQ-21 | T-318, T-319 | allow/deny journaling; no logging facility | `AUTHZ` record + `tracing` |
+| 24 | SQ-21 | T-318 | logging facility DELIVERED (ARCH §12.1); allow/deny journal record still open | `AUTHZ` record |
 | 25 | SQ-31 | T-316 | CLI command set and output | see entry |
 | 26 | SQ-07 | T-316, T-319 | Host → Database has no task | V1: multi-Database |
 | 27 | SQ-32 | T-319 | tag and record registries only in code | write into the specs by DEC |
@@ -276,13 +276,14 @@ owner confirmation.** A transition may declare `payload_type: record_key`; the c
 checks the record exists, dispatch never checks the payload against it. Recommendation:
 reject a non-conforming payload with `SCHEMA` at the check step.
 
-**SQ-21 · Authorization decisions must be journaled, and there is no log facility · found
-on the model re-read 2026-11-28 · owner decision required.** P9 / SPEC-01 §14: "every
-allow/deny decision lands in the journal". SPEC-03 §6 has `GRANT` / `REVOKE` records but
-no record type for a decision. The contract also requires a security log, `PART_REBUILT`
-and torn-tail warnings, configurable log levels — and the workspace has no logging crate.
-Recommendation: one DEC adding an `AUTHZ` journal record; `tracing` + a structured log
-sink; the security log = the auth events of that stream, filtered.
+**SQ-21 · Authorization decisions must be journaled · logging facility delivered 2026-11-28 ·
+owner decision still required for the record.** P9 / SPEC-01 §14: "every allow/deny decision
+lands in the journal". SPEC-03 §6 has `GRANT` / `REVOKE` records but no record type for a
+decision. Recommendation: one DEC adding an `AUTHZ` journal record (subject, scope,
+target, decision, LSN). — The rest of this entry is DONE: the logging facility
+(`tracing`, structured JSON events, channels, `security` audit channel with an `info`
+floor, no-secrets law) is designed in ARCHITECTURE §12.1 and implemented (`latticedb::logging`,
+events on `kernel` / `storage` / `security`); post-v1 items are ED-31.
 
 **SQ-22 · Subjects and credentials: who creates them, where · found on the model re-read
 2026-11-28 · owner decision required.** SCRAM needs verifiers in a "host-managed secrets
@@ -623,4 +624,17 @@ type with two table sets. Fixed; the fixture gained a second table set (`scores`
 string (`CursorKind::SharedKey { key: String }`). Per `docs/MODEL.md` §5 it is the record
 cursor over vectors sharing a node key. T-319 re-points the wire cursor kinds onto the
 kernel read API; until then the wire codec's `shared_key` is wrong by construction.
+
+**ED-31 · Logging: post-v1 items and a config gap · T-313/314 (logging work), 2026-11-28 ·
+T-316 / post-v1.** Delivered: `tracing` + one Host subscriber (`latticedb::logging`), JSON
+lines, RFC 3339 UTC, live level (`observability.log_level`), `security` floor, stderr or
+file with hourly/daily rotation. Not yet: (a) destination and format are not host-config
+parameters — `LoggingConfig` is built by the caller; register `observability.log_dest`
+and `observability.log_format` with the config registry at T-316 (the 40-parameter
+completeness test must grow with them); (b) retention of rotated files and size-based
+rotation; (c) OpenTelemetry export; (d) instrument the remaining channels (`session`,
+`slow`, `admin`) as their tasks land. Testing note: `tracing` caches callsite interest
+process-wide — a test that captures events with `with_default` must call
+`tracing::callsite::rebuild_interest_cache()` after installing its subscriber, or a
+callsite first hit on another thread stays disabled (the capture helpers do).
 

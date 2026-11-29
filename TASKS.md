@@ -244,3 +244,14 @@ as the k = 0 cell of its attribute.
 
 Work continues on what is already decided while the queue is worked through.
 
+## Logging (2026-11-28) — delivered alongside the gap audit
+
+ARCHITECTURE §12.1 (DEC in MANIFEST §10) defines logging; it is implemented:
+`latticedb::logging` owns the one process subscriber (`tracing`, JSON lines by default,
+RFC 3339 UTC, `observability.log_level` applied live, `latticedb::security` audit channel
+with an `info` floor, stderr or rotating file). Events exist where the contract asks for
+them today: `kernel.created/opened/checkpoint/poisoned`, `storage.torn_tail_dropped`,
+`security.auth_failed/auth_succeeded/cooldown_active/auth_refused_cooldown`. Tests:
+`latticedb` `logging.rs`, `lattice-tx` `kernel_recovery.rs` (torn tail),
+`lattice-wire` `security_log.rs` (audit channel + no-secrets law). Remaining: ED-31.
+

@@ -271,6 +271,44 @@ journal facts; re-derivable at replay; wall-clock never enters predicates.
 - Watch bus doubles as the audit feed: every state motion, action, and authorization
   decision is an epoch-ordered event.
 
+### 12.1 Logging (DEC 2026-11-28 — the practice of PostgreSQL 16+, CockroachDB, ClickHouse)
+
+**Structured events, not free text.** Every log line is one event with a stable dotted
+`event` name and named fields (`event`, `message`, plus context such as `database_id`,
+`lsn`, `generation`, `session_id`, `request_id`). JSON lines are the default format
+(`jsonlog` in PostgreSQL 16, CockroachDB's structured logs); a text format exists for
+development. Consumers filter on `event`, never on message text.
+
+**Channels** — tracing targets, each with its own level and a stable prefix:
+
+| Channel (`latticedb::…`) | Carries | Examples |
+|---|---|---|
+| `kernel` | database lifecycle | `kernel.created`, `kernel.opened` (generation, last LSN, txns replayed), `kernel.checkpoint`, `kernel.poisoned` |
+| `storage` | durability events | `storage.torn_tail_dropped`, later `storage.part_rebuilt`, `storage.manifest_swapped` |
+| `session` | session lifecycle (T-319) | `session.opened`, `session.closed`, `session.expired` |
+| `security` | **audit channel** | `security.auth_failed`, `security.auth_succeeded`, `security.cooldown_active`, `security.cancel_foreign_secret` |
+| `slow` | above `observability.slow_cursor_trace_ms` | `slow.cursor_fetch` |
+| `admin` | control-plane actions (T-401) | `admin.reload_config`, `admin.compact` |
+
+**Laws.**
+- The `security` channel has a level floor of `info`: a lower global level never silences
+  it (an audit channel that can be turned off is not one — the pgAudit / AUDIT-channel rule).
+- **No secret ever reaches a log line**: passwords, SCRAM proofs, verifiers and nonces,
+  session secrets, resume tokens. Events carry the subject name, the source address, the
+  method and the outcome — nothing that could authenticate anyone.
+- Log timestamps are wall-clock (RFC 3339, UTC). Wall-clock never enters the database
+  (P8): logs are host output, like stdout.
+- Logging is side-effect-free for storage: no stored byte depends on whether a log line
+  was emitted (determinism oracle unaffected). `lattice-core` stays dependency-free and
+  logs nothing; kernel crates emit events through `tracing`, the Host owns the one
+  subscriber.
+
+**Configuration.** `observability.log_level` (existing, hot-reloadable) is the global
+level; the Host applies it to every channel except the `security` floor. Destination and
+format (`stderr` — the default, twelve-factor — or a file with hourly / daily rotation)
+are Host parameters registered in the config with the CLI task (T-316). Retention of
+rotated files, size-based rotation, and OpenTelemetry export are post-v1 (ED-31).
+
 ## 13. Milestone mapping
 
 | Milestone | Components | Exit criteria |

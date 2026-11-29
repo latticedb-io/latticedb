@@ -949,3 +949,64 @@ fn watch_events_follow_journal_order_and_enabled_flips() {
             .all(|e| e.lsn == lsn_action)
     );
 }
+
+/// ARCHITECTURE §12.1: durability events are structured log lines. A torn tail
+/// dropped at open is a WARNING on the storage channel (SPEC-03 §6), and the
+/// open itself is reported with what it recovered.
+#[test]
+fn a_torn_tail_is_logged_as_a_structured_storage_event() {
+    use std::io::Write as _;
+    let dir = test_dir("logging");
+    let mut kernel = fresh(&dir);
+    let project = create(&mut kernel, "project", None, vec![]);
+    set(&mut kernel, project, "amount", Value::I64(1));
+    kernel.close().expect("close");
+    let segment = std::fs::read_dir(dir.join("journal"))
+        .expect("journal dir")
+        .next()
+        .expect("one segment")
+        .expect("entry")
+        .path();
+    let torn = [0x05u8, 0, 0, 0, 0xde, 0xad, 0xbe, 0xef, 0x01];
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&segment)
+        .expect("open segment")
+        .write_all(&torn)
+        .expect("append torn frame");
+
+    let mut opened = None;
+    let log = capture_events(|| {
+        opened = Some(Kernel::open(&dir, options()).expect("reopen").0);
+    });
+    let reopened = opened.expect("opened");
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "exactly the torn-tail warning and the open: {log}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|l| l.starts_with('{') && l.contains("\"timestamp\"")),
+        "JSON lines: {log}"
+    );
+    assert!(
+        lines[0].contains("\"event\":\"storage.torn_tail_dropped\"")
+            && lines[0].contains("\"target\":\"latticedb::storage\"")
+            && lines[0].contains("\"bytes\":9")
+            && lines[0].contains("\"level\":\"WARN\""),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("\"event\":\"kernel.opened\"")
+            && lines[1].contains("\"target\":\"latticedb::kernel\"")
+            && lines[1].contains("\"torn_tail_dropped\":9")
+            && lines[1].contains("\"database_id\":1"),
+        "{}",
+        lines[1]
+    );
+    let _ = reopened.close();
+}

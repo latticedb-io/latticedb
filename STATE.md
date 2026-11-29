@@ -43,6 +43,9 @@ changes the contract, and strike it from the queue.
 Defects that need no decision (fix next, before T-315): SQ-23 journal frame cap not
 enforced on write; SQ-24 `DropGraph` with live nodes; SQ-17 record field position.
 
+**Logging is delivered** (ARCHITECTURE §12.1; `latticedb::logging`; tests in three
+crates). Post-v1 items and the config gap: ED-31.
+
 ## Next (in order = TASKS.md M3 ID order)
 
 1. **T-315 secondary indices + key-aligned cursor — NOT started.** Rule-10 re-read first:

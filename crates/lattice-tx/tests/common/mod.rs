@@ -424,3 +424,39 @@ pub fn digest(state: &EngineState) -> String {
 pub fn fresh_schema() -> SchemaState {
     SchemaState::new(Catalog::fresh())
 }
+
+/// Capture the `tracing` events emitted on this thread as JSON lines — the
+/// process subscriber (if any) is not touched.
+pub fn capture_events(run: impl FnOnce()) -> String {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::layer::SubscriberExt;
+    struct Sink(Arc<Mutex<String>>);
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let mut out = self
+                .0
+                .lock()
+                .map_err(|_| std::io::Error::other("capture poisoned"))?;
+            out.push_str(&String::from_utf8_lossy(buf));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buffer = Arc::new(Mutex::new(String::new()));
+    let sink = Arc::clone(&buffer);
+    let layer = tracing_subscriber::fmt::layer()
+        .json()
+        .flatten_event(true)
+        .with_target(true)
+        .with_writer(move || Sink(Arc::clone(&sink)));
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+        // Callsite interest is cached PROCESS-wide: a callsite first hit on a
+        // thread without a subscriber stays disabled unless rebuilt here.
+        tracing::callsite::rebuild_interest_cache();
+        run();
+    });
+    buffer.lock().map(|out| out.clone()).unwrap_or_default()
+}

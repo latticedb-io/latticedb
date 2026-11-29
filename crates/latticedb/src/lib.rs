@@ -5,4 +5,6 @@
 
 pub mod bundles;
 pub mod config;
+/// Process logging (ARCHITECTURE §12.1) — the Host owns the subscriber.
+pub mod logging;
 pub mod smoke;

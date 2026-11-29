@@ -306,12 +306,30 @@ impl AuthEngine {
     fn record_failure(&mut self, source: &str) {
         let counter = self.failures.entry(Self::source_key(source)).or_insert(0);
         *counter += 1;
+        // Audit channel (ARCHITECTURE §12.1): outcome, method and source only —
+        // never a proof, a verifier or anything that could authenticate.
+        tracing::warn!(
+            target: "latticedb::security",
+            event = "security.auth_failed",
+            source,
+            consecutive_failures = *counter
+        );
         if *counter >= self.failure_threshold {
             self.cooldowns.insert(Self::source_key(source), ());
+            tracing::warn!(
+                target: "latticedb::security",
+                event = "security.cooldown_active",
+                source
+            );
         }
     }
 
     fn record_success(&mut self, source: &str) {
+        tracing::info!(
+            target: "latticedb::security",
+            event = "security.auth_succeeded",
+            source
+        );
         self.failures.remove(&Self::source_key(source));
         self.cooldowns.remove(&Self::source_key(source));
     }
@@ -328,6 +346,11 @@ impl AuthEngine {
         nonce_fn: Option<crate::scram::NonceFn>,
     ) -> Result<(String, ScramServer), AuthError> {
         if self.cooldown_active(source) {
+            tracing::warn!(
+                target: "latticedb::security",
+                event = "security.auth_refused_cooldown",
+                source
+            );
             return Err(AuthError::CooldownActive);
         }
         // Policy first-match: resolve the method for this connection shape.

@@ -292,6 +292,11 @@ compliance time-travel (epoch reads + audit).
   under the sequencer, no CLI — and library mode is a first-class reach distance
   (SPEC-02 §1, WPT-1.1), so the CLI proves the very command semantics the wire later
   carries. Surfaces stay designed-in from day one (P12); only the build order changes.
+- **Logging (2026-11-28, owner):** structured events (`tracing`), JSON lines by default,
+  channel per concern, a `security` audit channel with an `info` floor that the global
+  level cannot silence, and a strict no-secrets law. The design — ARCHITECTURE §12.1 —
+  follows PostgreSQL 16 `jsonlog` + pgAudit, CockroachDB's structured logs and
+  ClickHouse's own logger. The host `observability.log_level` stays the one level knob.
 - **Frozen invariants:** timer-only time · timer wheel owns deadlines/lags · domain terms
   are labels, not entities · business layer owns ergonomics.
 - **Naming & assets (2026-11-26):** company **Emergenta** (bare, no suffixes), product
