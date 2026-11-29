@@ -50,8 +50,13 @@ decision log or MANIFEST §10) approved by the architect pair. **No silent spec 
    by the determinism oracle (SPEC-03 §1 D1–D4, SFT-1.1) before merge.
 7. **Status ledger.** Update TASKS.md statuses in real time; keep notes terse. Volatile
    session state goes to `STATE.md` (create on first use), durable rules here.
-8. **Language.** Code, docs, comments, commit messages: English. Commit style: concise
-   imperative, reference task ID (`T-107: part run directory + zone maps`).
+8. **Language (owner-mandated, strict).** English only — ALWAYS, in EVERY output: replies
+   to the owner, code, docs, comments, commit messages, questions, summaries, TODO lists.
+   NEVER use any other language, even when the owner writes in one: a message in Russian
+   is read and answered in English. This rule is binding on the whole project, every
+   agent, every session; it does not expire and is not scoped to a conversation.
+   Commit style: concise imperative, reference task ID (`T-107: part run directory + zone
+   maps`).
 9. **Tag discipline (owner-mandated).** Every milestone completion gets an annotated
    tag `m<N>-<slug>` (e.g. `m0-bootstrap`, `m1-graph-core`) pushed to origin as part of
    that milestone's Definition of Done; task-level checkpoints may use `t<NNN>-<slug>`
