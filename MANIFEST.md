@@ -306,7 +306,8 @@ compliance time-travel (epoch reads + audit).
   above its root); a long vector is split into sibling nodes of the same type, never a
   second key axis; horizontal sharding = sibling segments, vertical = attribute groups
   sharing a key, domain = graph → shard group. Phased as M6.0–M6.5 in `docs/SHARDING.md`;
-  the only work before M6 is the readiness-seam list in its §6.
+  the only work before M6 is the readiness-seam list in its §6. M6 is post-v1: the v1 non-goal on
+  materialized rollups ends with M5 and does not restrict it.
 - **Frozen invariants:** timer-only time · timer wheel owns deadlines/lags · domain terms
   are labels, not entities · business layer owns ergonomics.
 - **Naming & assets (2026-11-26):** company **Emergenta** (bare, no suffixes), product

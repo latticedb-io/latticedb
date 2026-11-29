@@ -133,12 +133,11 @@ as the user-facing way to declare the split.
 ### 3.5 Domain sharding (OLTP graph ↔ OLAP graph) — agreed as direction; two contract points
 
 An OLAP graph that records another graph's attributes as long vectors is a **derived
-graph**: a materialized view whose shape is a graph. Our architecture already has the
+graph**: a materialized view whose shape is a graph. It is M6 scope:
+the v1 non-goal on materialized rollups ends with M5 and does not apply. Our architecture already has the
 pipe: the journal is the only authority, watches are the change feed, and BL-01 defines
-replicas as journal followers. Two contract points, both needing a DEC when M6 opens:
+replicas as journal followers. One contract point, needing a DEC when M6 opens:
 
-- "No materialized rollups / continuous aggregates in v1" (MANIFEST §4) — a derived graph
-  is exactly that kind of thing, so it must be added deliberately, not drift in.
 - "No cross-Database references" (P6). One database whose graphs live on different shards
   means the **Database becomes a logical name over several shard groups**, each with its
   own journal and sequencer. Today a Database has exactly one of each. This is the
@@ -177,7 +176,7 @@ replicas is the cheaper answer.
 | M6.1 Segment chains | sibling segments for long vectors inside one shard; `shared_key` reads across a chain | SQ-13, SQ-44, SQ-45 |
 | M6.2 Shard groups | a Database spans several shard groups; graph → group placement (domain and graph shards); placement metadata | SQ-07, SQ-47, SQ-50, SQ-51 |
 | M6.3 Horizontal sharding | segment chains spread over groups; append routing to the tail; migration of whole segments | M6.1, M6.2 |
-| M6.4 Vertical sharding | attribute groups (and co-keyed node types) on different groups; aligned cross-group reads | M6.2, SQ-48 |
+| M6.4 Vertical sharding | attribute groups (and co-keyed node types) on different groups; aligned cross-group reads | M6.2 |
 | M6.5 Subtree cuts | cuts that sever dependency edges: ingress facts, remote effects (spawn, cancel-siblings, guards), partial aggregates | SQ-46 |
 
 ### 5.3 Rules to keep a shard deterministic
@@ -211,7 +210,6 @@ expensive to retrofit:
 
 ### 7.0 The OLAP graph and the v1 non-goal — no conflict
 
-"No materialized rollups / continuous aggregates in v1" (MANIFEST §4) is a **v1**
 non-goal, and v1 ends with M5. Sharding — the derived OLAP graph included — is M6+, so
 nothing in v1 conflicts with it and nothing is "lifted": it becomes M6 scope when that
 milestone is planned. (An earlier version of this section called it a blocker; that

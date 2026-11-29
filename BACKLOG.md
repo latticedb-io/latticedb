@@ -35,7 +35,7 @@ Any v2 replication design starts from this seam; no V1 work is authorized.
 Summary: a shard is a cut in the composition forest; a long vector is split into sibling
 nodes of the same type (never a second key axis); horizontal sharding = sibling
 segments, vertical = attribute groups sharing a key, domain = graph → shard group; a
-derived OLAP graph is a materialized view (a v1 non-goal — DEC when M6 opens). Not
+derived OLAP graph is a materialized view (M6 scope — the v1 non-goal on materialized rollups ends with M5). Not
 started; opens only when SQ-43 says so.
 
 ---
@@ -443,8 +443,10 @@ and ingress facts with versions; partial aggregates per shard.
 **SQ-47 · LSN scope across shard groups · 2026-11-28.** One journal per shard group means
 the LSN stops being database-wide; time travel and history become per group.
 
-**SQ-48 · Derived OLAP graphs are materialized views · 2026-11-28.** Domain sharding's
-OLTP → OLAP path is a v1 non-goal (MANIFEST §4); it needs a DEC when M6 opens.
+**SQ-48 · Derived OLAP graphs · 2026-11-28 · research R-4.** Domain sharding's
+OLTP → OLAP path is M6 scope — the v1 non-goal on materialized rollups ends
+with M5 and does not apply; nothing is lifted. Open (research R-4): how the derived
+graph is fed and where it lives.
 
 **SQ-49 · Replication protocol · 2026-11-28.** Journal-shipping primary/backup on the BL-01
 seam, or a Raft group per shard group (the research dialog's design).
