@@ -1571,7 +1571,6 @@ fn grants_do_not_rebuild_the_index_views() {
     let project = create(&mut kernel, "project", None, vec![]);
     let task = roster_task(&mut kernel, project);
     let views_before = views(&kernel);
-    let rebuilds = kernel.index_rebuilds();
     let marker = format!("\"database_id\":{DB}");
     let rebuild_events = || {
         captured_lines(&marker)
@@ -1579,7 +1578,6 @@ fn grants_do_not_rebuild_the_index_views() {
             .filter(|l| l.contains("\"event\":\"kernel.index_rebuilt\""))
             .count()
     };
-    let events_before = rebuild_events();
 
     schema(
         &mut kernel,
@@ -1588,7 +1586,7 @@ fn grants_do_not_rebuild_the_index_views() {
             scopes: vec![lattice_schema::entities::Scope::ReadSubtree],
         }]
         .into_iter()
-        .map(|role| SchemaOp::CreateRole(role))
+        .map(SchemaOp::CreateRole)
         .collect(),
     );
     let after_role = (kernel.index_rebuilds(), rebuild_events());
