@@ -41,7 +41,7 @@ logging (ARCHITECTURE §12.1). Decided but NOT yet implemented: DEC-06 (`require
 `default`, `write_scope`, `payload_type` → T-317/T-318).
 Decided since (owner's go-ahead on items 1–4): SQ-01 (DEC-07), SQ-02 (DEC-08),
 SQ-09/27 (SPEC-03 §9.12 — `ADVANCE_TIME` + timer actions), SQ-13 (SPEC-02 §12.12 —
-`shared_key` spans several nodes). SQ-43 has PROPOSED numbers awaiting the owner.
+`shared_key` spans several nodes). SQ-43 DECIDED (owner): the numbers stand, as config with defaults. Cuts are allowed on the composition axis only (SQ-46, decided). Six RESEARCH tasks before M6 — R-1..R-6 in `docs/SHARDING.md` §7.2 — each must end as an options paper + recommendation; the owner wants researched recommendations, not open questions.
 Sharding: research + plan in `docs/SHARDING.md` (M6 planned, not scheduled; new
 SQ-44…SQ-52; readiness seams listed in its §6 — none is a feature).
 Still open: SQ-43 numbers, SQ-12 (memory model), SQ-26, SQ-25, SQ-22, SQ-21 (AUTHZ

@@ -67,7 +67,7 @@ started; opens only when SQ-43 says so.
 | 17 | SQ-13 | T-315 | `shared_key` cursor parameters | DECIDED — SPEC-02 §12.12 |
 | 18 | SQ-33 | T-315 | Arrow schemas, `order`, `window` undefined | decide with T-315 |
 | 19 | SQ-12 | T-315, SQ-43 | engine holds every cell in memory | decided by SQ-43 targets |
-| 20 | SQ-43 | SQ-12, M5 | no scale / performance targets | PROPOSED numbers below — owner to confirm |
+| 20 | SQ-43 | SQ-12, M5 | no scale / performance targets | DECIDED 2026-11-28 — config with defaults, nothing hardcoded |
 | 21 | SQ-26 | T-316 | when checkpoints and merges run | explicit + one size trigger, synchronous |
 | 22 | SQ-25 | T-316 | zstd ON in spec, OFF in build | ON, as the spec says |
 | 23 | SQ-22 | T-316, T-319 | who creates subjects and verifiers | CLI commands + pinned secrets file |
@@ -87,10 +87,10 @@ started; opens only when SQ-43 says so.
 | 37 | SQ-39 | T-407 | backup and audit export formats | checkpoint + copy; pinned export |
 | 38 | SQ-40 | T-311 | Kotlin SDK surface | typed mirror of the kernel API |
 | 39 | SQ-41 | T-504 | index-module seam undefined | define the trait |
-| 40 | SQ-44, SQ-45 | T-315, M6.1 | segment chains: order and append routing | explicit sequence attribute; tail routing |
+| 40 | SQ-44, SQ-45 | T-315, M6.1 | segment chains: order and append routing | RESEARCH R-1, R-2 — first-pass recommendation in `docs/SHARDING.md` §7.2 |
 | 41 | SQ-13 | T-315 | `shared_key` must span several nodes sharing a KeyType | DECIDED — SPEC-02 §12.12 |
-| 42 | SQ-47, SQ-50, SQ-51, SQ-49 | M6 | LSN scope, placement metadata, id allocation, replication protocol | see entries |
-| 43 | SQ-46, SQ-48, SQ-52 | M6.5 | cross-shard effects; derived graphs; milestone | see entries |
+| 42 | SQ-47, SQ-50, SQ-51, SQ-49 | M6 | LSN scope, placement metadata, id allocation, replication protocol | RESEARCH R-5, R-6 — first-pass recommendation in §7.2 |
+| 43 | SQ-46, SQ-48, SQ-52 | M6.5 | cross-shard effects; derived graphs; milestone | RESEARCH R-3, R-4 — first-pass recommendation in §7.2; cuts on the composition axis only (DECIDED) |
 
 
 **SQ-01 · RemoveAttribute op missing from the §16 registry · found T-209 ·
@@ -424,7 +424,7 @@ implemented "index of first appearance in the schema-op history" (ED-14). Confir
 it in SPEC-03 §3.
 
 **SQ-43 · Scale and performance targets · found on the model re-read 2026-11-28 · owner
-decision required.** **PROPOSED v1 single-shard targets (owner to confirm):** 10 M nodes and 10⁹ cells per Database; 10⁶ cells in one vector before a segment split would matter; node read and single-command write p99 < 10 ms on the `laptop` profile; ≥ 10 k committed commands/s on one sequencer; cursor throughput ≥ 1 M cells/s. If these hold, M6 waits. No targets exist for nodes per Database, cells per node, or
+decision required.** **DECIDED 2026-11-28 (owner):** the numbers stand as database configuration with defaults — nothing hardcoded. **PROPOSED v1 single-shard targets (owner to confirm):** 10 M nodes and 10⁹ cells per Database; 10⁶ cells in one vector before a segment split would matter; node read and single-command write p99 < 10 ms on the `laptop` profile; ≥ 10 k committed commands/s on one sequencer; cursor throughput ≥ 1 M cells/s. If these hold, M6 waits. No targets exist for nodes per Database, cells per node, or
 latency. They decide SQ-12 (memory model), the M5 gates, and whether mmap matters.
 
 **SQ-44 · Segment chains: how a split sequence names its order · 2026-11-28 · owner
