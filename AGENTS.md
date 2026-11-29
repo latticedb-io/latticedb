@@ -55,6 +55,16 @@ decision log or MANIFEST §10) approved by the architect pair. **No silent spec 
    NEVER use any other language, even when the owner writes in one: a message in Russian
    is read and answered in English. This rule is binding on the whole project, every
    agent, every session; it does not expire and is not scoped to a conversation.
+   **Why the procedure below is needed (2026-11-29: four violations in a row, session
+   restarted):** the language of a reply follows the most recent conversational language in
+   the context, not the rule text. Three triggers carried it: a turn that OPENED with a
+   Russian message (the violation surfaced at the end-of-turn summary), the agent's own
+   Russian reply quoted back by the owner, and a conversation whose topic was Russian.
+   Each violation fed the next; apologies were not a control.
+   **Procedure — before sending EVERY reply:** if the owner's message, anything quoted in
+   it, or the agent's own previous reply contains a word that is not English, write the
+   reply in English anyway; then re-read its first and last sentence — any non-English
+   word, rewrite the whole reply in English. An apology for a violation is itself a reply.
    Commit style: concise imperative, reference task ID (`T-107: part run directory + zone
    maps`).
 9. **Tag discipline (owner-mandated).** Every milestone completion gets an annotated
