@@ -13,8 +13,12 @@
 //! - `at_epoch` is a time-travel read (WPT-8.2): the view is rebuilt from
 //!   the retained snapshot + parts + journal prefix up to that LSN in a
 //!   throwaway state. The live state is untouched.
-//! - Selectors pick a NODE SET by scan in v1; index-backed selection and the
-//!   drop/rebuild equivalence land with T-315.
+//! - A `by_state` / `attr_presence` / `set_presence` selector is answered
+//!   from the view of a declared IndexDef when there is one, and by scan
+//!   otherwise (SPEC-01 §12; [`crate::index`]). Both give the same nodes.
+//! - The `shared_key` cursor (SPEC-02 §12.12) is not a node-set selector: it
+//!   is the key-aligned cursor over the vectors that share a node key
+//!   (`docs/MODEL.md` §5) — one reader per attribute, merged per node on `k`.
 //!
 //! Codes: the closed registry (SPEC-02 §7) has no cursor codes. An expired
 //! or unknown cursor is `NOT_FOUND` with a telling hint, a malformed cursor
@@ -22,20 +26,21 @@
 
 use crate::TxError;
 use crate::error::{KernelError, codes};
+use crate::index::{IndexView, effective_sets};
 use crate::state::{EngineState, Staging};
+use lattice_core::arrays::GraphArrays;
 use lattice_core::ids::{AttrId, EdgeId, NodeId};
 use lattice_core::value::Value;
 use lattice_engine::blockers::Blocker;
-use lattice_schema::entities::{AttrType, ElemType, ScalarType};
+use lattice_schema::entities::{AttrType, ElemType, IndexKind, ScalarType};
 use lattice_schema::key::Key;
 use lattice_storage::part::Part;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Which nodes a cursor covers. Every selector picks a NODE SET. The
-/// `shared_key` cursor of SPEC-02 §8 is deliberately absent: it is not a
-/// node-set selector but key-aligned cursor over vectors that share a node's
-/// key (`docs/MODEL.md` §5, BACKLOG SQ-13) — it lands with T-315 once the
-/// owner confirms its parameters.
+/// `shared_key` cursor of SPEC-02 §8 is not here: it is not a node-set
+/// selector but the key-aligned cursor over vectors that share a node's key
+/// (`docs/MODEL.md` §5, BACKLOG SQ-13) — see [`Read::SharedCursorOpen`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Selector {
     All,
@@ -52,6 +57,31 @@ pub enum Selector {
     AttrPresence {
         attr: Key,
     },
+    /// Nodes whose type's effective attribute sets include the set (own or
+    /// inherited, SPEC-01 §11) — "all nodes with name/description/author".
+    SetPresence {
+        set: Key,
+    },
+}
+
+/// Where a selector's nodes came from. `Index` means a declared IndexDef
+/// answered it; `Scan` means no view is declared for it; `EveryLive` is the
+/// unfiltered set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selection {
+    EveryLive,
+    Index(BTreeSet<u32>),
+    Scan(BTreeSet<u32>),
+}
+
+impl Selection {
+    /// `None` = every live node.
+    pub fn nodes(self) -> Option<BTreeSet<u32>> {
+        match self {
+            Self::EveryLive => None,
+            Self::Index(set) | Self::Scan(set) => Some(set),
+        }
+    }
 }
 
 /// Cursor filters. `k` narrows the key axis; `value` is an inclusive range
@@ -82,6 +112,17 @@ pub enum Read {
         attr: Key,
         selector: Selector,
         filter: CursorFilter,
+    },
+    /// `CURSOR_OPEN {index: shared_key, params}` — the key-aligned cursor
+    /// over the vectors that share a node key (SPEC-02 §12.12;
+    /// `docs/MODEL.md` §5). `key_type` selects every live node whose type
+    /// declares it; `scope` narrows; `attrs` is the attribute list (`None` =
+    /// every vector attribute effective for the selected nodes' types).
+    SharedCursorOpen {
+        key_type: Key,
+        attrs: Option<Vec<Key>>,
+        scope: KeyScope,
+        filter: AlignedFilter,
     },
     CursorFetch {
         cursor: u64,
@@ -114,7 +155,10 @@ pub enum ReadReply {
     Snapshot(GraphView),
     Node(NodeView),
     Cursor(u64),
+    /// One page of a column cursor.
     Batch(Batch),
+    /// One page of a `shared_key` cursor.
+    AlignedBatch(AlignedBatch),
     Closed,
     Blockers(Vec<BlockerEntry>),
     History(Vec<HistoryEvent>),
@@ -189,8 +233,93 @@ impl ColumnSchema {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Batch {
     pub schema: ColumnSchema,
-    /// `(node, k)`-ascending.
+    /// Ascending by `(node, k)` inside a graph. A column held in several
+    /// graphs is walked graph by graph, so across graphs the order is
+    /// `(graph, node, k)` — unlike a key-aligned batch, which is one
+    /// `(node_id, k)` sequence (BACKLOG ED-33).
     pub rows: Vec<CellRow>,
+    /// More rows are waiting behind this batch.
+    pub remaining: bool,
+}
+
+/// Which nodes a `shared_key` cursor covers (SPEC-02 §12.12). `key_type`
+/// selects every live node whose type declares it; the scope narrows that
+/// set — it never widens it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyScope {
+    /// Every node of the key type.
+    KeyType,
+    /// The nodes of the key type inside the composition subtree rooted at
+    /// `root` (the root included when it is one of them).
+    Subtree(NodeId),
+    /// One node.
+    Node(NodeId),
+}
+
+/// The filter of a key-aligned cursor: the kernel cursor filter per column.
+/// `k` is an inclusive range on the key axis every selected vector shares;
+/// `values` holds an optional inclusive range per attribute. A row matches
+/// when its `k` is in range and, for every filtered attribute, its cell is
+/// present and in range. With one attribute this is exactly
+/// [`CursorFilter`] — the single-attribute cursor is the one-column case.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AlignedFilter {
+    pub k: Option<(u64, u64)>,
+    pub values: BTreeMap<Key, (Value, Value)>,
+}
+
+/// What one key-aligned batch holds — identical for every batch of a cursor
+/// (WPT-8.3: "Arrow schema stable across batches").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlignedSchema {
+    pub key_type: Key,
+    /// One per selected attribute, in the cursor's column order: the
+    /// caller's order for an explicit attribute list, attribute-key order
+    /// for the default.
+    pub columns: Vec<ColumnSchema>,
+}
+
+impl AlignedSchema {
+    /// Stable identity of the schema across batches.
+    pub fn fingerprint(&self) -> String {
+        format!(
+            "{}|{}",
+            self.key_type,
+            self.columns
+                .iter()
+                .map(ColumnSchema::fingerprint)
+                .collect::<Vec<_>>()
+                .join("|")
+        )
+    }
+}
+
+/// A cell of an aligned row: the value at `(node, k)` and the LSN that
+/// wrote it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlignedCell {
+    pub lsn: u64,
+    pub value: Value,
+}
+
+/// One aligned row: the cells of several of a node's vectors AT THE SAME
+/// `k`, in the schema's column order. `None` where a vector has no cell
+/// there (`docs/MODEL.md` §3, "aligned cells") — never a default, never a
+/// NULL that was stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlignedRow {
+    pub node: u32,
+    pub k: u64,
+    pub cells: Vec<Option<AlignedCell>>,
+}
+
+/// One page of a `shared_key` cursor: rows in `(node_id, k)` order — one
+/// ascending sequence over every node of the cursor, whatever graphs they
+/// live in (SPEC-02 §12.12: "combined in `(node_id, k)` order").
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlignedBatch {
+    pub schema: AlignedSchema,
+    pub rows: Vec<AlignedRow>,
     /// More rows are waiting behind this batch.
     pub remaining: bool,
 }
@@ -257,6 +386,18 @@ pub fn select_nodes(
     state: &EngineState,
     selector: &Selector,
 ) -> Result<Option<BTreeSet<u32>>, KernelError> {
+    Ok(select_nodes_from(state, selector)?.nodes())
+}
+
+/// Nodes a selector picks, and where they came from. `by_state`,
+/// `attr_presence` and `set_presence` are served from the view of a declared
+/// IndexDef when there is one (SPEC-01 §12) and by scan otherwise; the two
+/// paths are one answer — the scan is the definition, the view its
+/// materialization. The structural selectors always walk the arrays.
+pub fn select_nodes_from(
+    state: &EngineState,
+    selector: &Selector,
+) -> Result<Selection, KernelError> {
     let arrays = state.arrays();
     let machine = state.machine();
     let all = |pred: &dyn Fn(u32) -> bool| -> BTreeSet<u32> {
@@ -265,7 +406,7 @@ pub fn select_nodes(
             .collect()
     };
     Ok(match selector {
-        Selector::All => None,
+        Selector::All => Selection::EveryLive,
         Selector::Subtree(root) => {
             if !arrays.is_alive(*root) {
                 return Err(KernelError::new(
@@ -280,32 +421,84 @@ pub fn select_nodes(
                 set.insert(n.0);
                 stack.extend(arrays.children_of(n));
             }
-            Some(set)
+            Selection::Scan(set)
         }
         Selector::Graph(g) => {
             let id = graph_id(state, g)?;
-            Some(all(&|n| arrays.graph_of(NodeId(n)) == id))
+            Selection::Scan(all(&|n| arrays.graph_of(NodeId(n)) == id))
         }
-        Selector::TypeScan { node_type } | Selector::ByState { node_type, .. } => {
+        Selector::TypeScan { node_type } => {
             let code = type_code(state, node_type)?;
-            if let Selector::ByState { state: want, .. } = selector {
-                let code_state = state_code(state, node_type, want)?;
-                Some(all(&|n| {
+            Selection::Scan(all(&|n| arrays.type_of(NodeId(n)) == code))
+        }
+        Selector::ByState {
+            node_type,
+            state: want,
+        } => {
+            let code = type_code(state, node_type)?;
+            let code_state = state_code(state, node_type, want)?;
+            let view = state
+                .indices()
+                .view(&IndexKind::ByState {
+                    type_key: node_type.clone(),
+                })
+                .and_then(|view| view.in_state(code_state));
+            match view {
+                Some(nodes) => Selection::Index(nodes.clone()),
+                None => Selection::Scan(all(&|n| {
                     arrays.type_of(NodeId(n)) == code && arrays.state_of(NodeId(n)) == code_state
-                }))
-            } else {
-                Some(all(&|n| arrays.type_of(NodeId(n)) == code))
+                })),
             }
         }
         Selector::AttrPresence { attr } => {
             let id = attr_id(state, attr)?;
-            let mut set = BTreeSet::new();
-            for ((node, a, _), _) in machine.cells() {
-                if a == id && arrays.is_alive(node) {
-                    set.insert(node.0);
+            let view = state
+                .indices()
+                .view(&IndexKind::AttrPresence { attr: attr.clone() })
+                .and_then(IndexView::nodes);
+            match view {
+                Some(nodes) => Selection::Index(nodes.clone()),
+                None => Selection::Scan(
+                    machine
+                        .cells()
+                        .filter(|((node, a, _), _)| *a == id && arrays.is_alive(*node))
+                        .map(|((node, _, _), _)| node.0)
+                        .collect(),
+                ),
+            }
+        }
+        Selector::SetPresence { set } => {
+            if !state.catalog().attr_sets.contains_key(set) {
+                return Err(KernelError::new(
+                    codes::NOT_FOUND,
+                    KernelError::name_hint(
+                        "attribute set",
+                        state
+                            .catalog()
+                            .attr_sets
+                            .keys()
+                            .map(|k| k.as_str().to_string()),
+                    ),
+                    format!("attribute set `{set}` is not declared"),
+                ));
+            }
+            let view = state
+                .indices()
+                .view(&IndexKind::SetPresence {
+                    set_key: set.clone(),
+                })
+                .and_then(IndexView::nodes);
+            match view {
+                Some(nodes) => Selection::Index(nodes.clone()),
+                None => {
+                    let sets = effective_sets(machine, state.catalog())
+                        .map_err(|e| KernelError::new(codes::INTERNAL, "", e.to_string()))?;
+                    Selection::Scan(all(&|n| {
+                        sets.get(&arrays.type_of(NodeId(n)))
+                            .is_some_and(|s| s.contains(set))
+                    }))
                 }
             }
-            Some(set)
         }
     })
 }
@@ -738,7 +931,11 @@ pub type RunCells = Vec<(u64, u64, Value)>;
 type StagedRun<'a> = (u32, &'a BTreeMap<u64, (u64, Value)>);
 
 /// A column as node-ascending runs: the part's runs merged with the staging
-/// tail (staged cells win — they are newer). Built per fetch; cheap.
+/// tail (staged cells win — they are newer). Built per fetch; cheap. One
+/// column of ONE graph: the part is keyed `(graph, attribute)` and the
+/// staged runs are the cells of that attribute written to nodes of that
+/// graph — an attribute shared by types that live in several graphs has one
+/// reader per graph, and every staged cell belongs to exactly one of them.
 pub struct ColumnReader<'a> {
     part: Option<&'a Part>,
     run_idx: usize,
@@ -756,13 +953,19 @@ impl<'a> ColumnReader<'a> {
     pub fn new(
         part: Option<&'a Part>,
         staging: &'a Staging,
+        arrays: &'a GraphArrays,
         attr: AttrId,
+        graph: u16,
         after_node: Option<u32>,
         elem: Option<&'a ElemType>,
     ) -> Self {
         let staged = staging
             .iter()
-            .filter(|((n, a), _)| *a == attr.0 && after_node.is_none_or(|after| *n >= after))
+            .filter(|((n, a), _)| {
+                *a == attr.0
+                    && arrays.graph_of(NodeId(*n)).0 == graph
+                    && after_node.is_none_or(|after| *n >= after)
+            })
             .map(|((n, _), cells)| (*n, cells))
             .collect();
         Self {
@@ -775,13 +978,10 @@ impl<'a> ColumnReader<'a> {
         }
     }
 
-    /// The next node and its merged cells. `skip_part_run` is the pushdown
-    /// hook: it sees the part and the run index and returns whether the run
-    /// may be left UNdecoded (the node's staged cells are still merged in).
-    pub fn next_run(
-        &mut self,
-        mut skip_part_run: impl FnMut(&Part, usize) -> bool,
-    ) -> Result<Option<(u32, RunCells)>, TxError> {
+    /// The node the next run belongs to, `None` when the column is
+    /// exhausted. Everything before the resume point is stepped over,
+    /// decoding nothing.
+    pub fn peek_node(&mut self) -> Option<u32> {
         loop {
             let part_node = self
                 .part
@@ -789,7 +989,7 @@ impl<'a> ColumnReader<'a> {
                 .map(|p| p.run_node(self.run_idx).0);
             let staged_node = self.staged.get(self.staged_pos).map(|(n, _)| *n);
             let node = match (part_node, staged_node) {
-                (None, None) => return Ok(None),
+                (None, None) => return None,
                 (Some(p), Some(s)) => p.min(s),
                 (Some(p), None) | (None, Some(p)) => p,
             };
@@ -803,36 +1003,54 @@ impl<'a> ColumnReader<'a> {
                 }
                 continue;
             }
-            let mut cells: RunCells = Vec::new();
-            if part_node == Some(node) {
-                let part = self
-                    .part
-                    .ok_or_else(|| crate::error::invariant("part run without a part"))?;
-                if !skip_part_run(part, self.run_idx) {
-                    for cell in part.run_cells(self.run_idx)? {
-                        let Some(value) = cell.value else {
-                            continue;
-                        };
-                        let value = match self.elem {
-                            Some(elem) => crate::kernel::retype(elem, value)?,
-                            None => value,
-                        };
-                        cells.push((cell.k.0, cell.lsn.0, value));
-                    }
-                }
-                self.run_idx += 1;
-            }
-            if staged_node == Some(node) {
-                for (k, (lsn, value)) in self.staged[self.staged_pos].1 {
-                    match cells.iter_mut().find(|(ck, _, _)| ck == k) {
-                        Some(slot) => *slot = (*k, *lsn, value.clone()),
-                        None => cells.push((*k, *lsn, value.clone())),
-                    }
-                }
-                self.staged_pos += 1;
-            }
-            cells.sort_by_key(|(k, _, _)| *k);
-            return Ok(Some((node, cells)));
+            return Some(node);
         }
+    }
+
+    /// The next node and its merged cells. `skip_part_run` is the pushdown
+    /// hook: it sees the part and the run index and returns whether the run
+    /// may be left UNdecoded (the node's staged cells are still merged in).
+    pub fn next_run(
+        &mut self,
+        mut skip_part_run: impl FnMut(&Part, usize) -> bool,
+    ) -> Result<Option<(u32, RunCells)>, TxError> {
+        let Some(node) = self.peek_node() else {
+            return Ok(None);
+        };
+        let part_node = self
+            .part
+            .filter(|p| self.run_idx < p.run_count())
+            .map(|p| p.run_node(self.run_idx).0);
+        let staged_node = self.staged.get(self.staged_pos).map(|(n, _)| *n);
+        let mut cells: RunCells = Vec::new();
+        if part_node == Some(node) {
+            let part = self
+                .part
+                .ok_or_else(|| crate::error::invariant("part run without a part"))?;
+            if !skip_part_run(part, self.run_idx) {
+                for cell in part.run_cells(self.run_idx)? {
+                    let Some(value) = cell.value else {
+                        continue;
+                    };
+                    let value = match self.elem {
+                        Some(elem) => crate::kernel::retype(elem, value)?,
+                        None => value,
+                    };
+                    cells.push((cell.k.0, cell.lsn.0, value));
+                }
+            }
+            self.run_idx += 1;
+        }
+        if staged_node == Some(node) {
+            for (k, (lsn, value)) in self.staged[self.staged_pos].1 {
+                match cells.iter_mut().find(|(ck, _, _)| ck == k) {
+                    Some(slot) => *slot = (*k, *lsn, value.clone()),
+                    None => cells.push((*k, *lsn, value.clone())),
+                }
+            }
+            self.staged_pos += 1;
+        }
+        cells.sort_by_key(|(k, _, _)| *k);
+        Ok(Some((node, cells)))
     }
 }

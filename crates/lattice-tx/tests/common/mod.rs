@@ -375,7 +375,8 @@ pub fn reopen(dir: &std::path::Path) -> Kernel {
 
 /// Everything the in-memory state holds, as comparable text: catalog epoch,
 /// per-node structure / type / state / epoch / attr count, the edge table,
-/// and every cell with its attr id and LSN.
+/// every cell with its attr id and LSN, and the views of the declared
+/// IndexDefs — derived state the replay must reproduce just the same.
 pub fn digest(state: &EngineState) -> String {
     let machine = state.machine();
     let arrays = state.arrays();
@@ -418,6 +419,11 @@ pub fn digest(state: &EngineState) -> String {
         .collect();
     cells.sort();
     out.push_str(&cells.join("\n"));
+    let indices = state.indices().render();
+    if !indices.is_empty() {
+        out.push('\n');
+        out.push_str(&indices);
+    }
     out
 }
 

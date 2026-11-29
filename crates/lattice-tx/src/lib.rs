@@ -8,6 +8,9 @@
 //! - [`command`] — the typed write commands every surface builds (SPEC-02 §7).
 //! - [`kernel::Kernel`] — lifecycle (create / open / checkpoint / close), the
 //!   write path, explicit txns, the watch emission point.
+//! - [`read`] — the read path (snapshot, node read, column cursors, the
+//!   key-aligned `shared_key` cursor, blockers, history).
+//! - [`index`] — the views of declared IndexDefs (secondary indices).
 //! - [`handle`] — the kernel on its sequencer thread; the writer pool.
 //! - [`lock`] — subtree U-locks (conflict domain = target node + parent).
 //!
@@ -17,6 +20,7 @@
 pub mod command;
 pub mod error;
 pub mod handle;
+pub mod index;
 pub mod kernel;
 pub mod lock;
 pub mod read;
@@ -26,15 +30,17 @@ pub mod state;
 pub use command::{Command, Reply};
 pub use error::{KernelError, TxError, codes};
 pub use handle::{KernelHandle, WriterPool, conflict_domain, shutdown_shared};
+pub use index::{IndexStats, IndexStore, IndexView};
 pub use kernel::{
     CheckpointReport, Clock, Kernel, KernelLimits, KernelOptions, OpenReport, WatchEvent,
 };
 pub use lattice_storage::journal::TxnLsns;
 pub use lock::SubtreeLockTable;
 pub use read::{
-    Batch, BlockerEntry, Budget, CellRow, ColumnSchema, CursorFilter, EdgeRow, GraphView,
-    HistoryEvent, NodeRow, NodeView, Read, ReadReply, Selector, VectorPreview, blockers_of,
-    graph_view, node_view, select_nodes,
+    AlignedBatch, AlignedCell, AlignedFilter, AlignedRow, AlignedSchema, Batch, BlockerEntry,
+    Budget, CellRow, ColumnSchema, CursorFilter, EdgeRow, GraphView, HistoryEvent, KeyScope,
+    NodeRow, NodeView, Read, ReadReply, Selection, Selector, VectorPreview, blockers_of,
+    graph_view, node_view, select_nodes, select_nodes_from,
 };
 pub use records::{Record, RecordData, RecordError, Row};
 pub use state::{EngineState, Event, EventKind, Planned, Subject};

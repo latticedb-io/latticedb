@@ -198,7 +198,7 @@ expensive to retrofit:
 |---|---|---|
 | Records name nodes, types and attributes by id / key, never by position | done (T-313) | `lattice_tx::records` |
 | Rebuildable identifier lineage (codes per node in snapshots, attr ids in parts) | done (ED-14, SPEC-03 §9.11) | — |
-| The `shared_key` cursor must accept **several nodes** sharing a KeyType, not one | decide before T-315 builds it | SQ-13 |
+| The `shared_key` cursor must accept **several nodes** sharing a KeyType, not one | done (T-315): `Read::SharedCursorOpen {key_type, attrs, scope: KeyType \| Subtree \| Node, filter}` over every node whose type declares the KeyType, several vector attributes at once, one `(node_id, k)` sequence across graphs | SQ-13 (SPEC-02 §12.12) |
 | Keep every record filterable by node: a record that cannot be attributed to nodes must be database-wide by design | rule for new record kinds | SPEC-03 §6 |
 | Node ids stay unique per Database; a future shard allocator hands out disjoint ranges | decide at SQ-07 / SQ-51 | — |
 | The LSN is per journal: never store an LSN as a database-wide identity in stored bytes | rule; time travel and history are per shard group later | SQ-16, SQ-47 |
@@ -251,4 +251,10 @@ of all of them with absent places:
     -> rows { node, k, cells: [ (attribute, Some(cell) | absent) ] } in (node_id, k) order
 
 The single-attribute cursor of T-314 is its one-column case.
+
+**Delivered (T-315, `lattice_tx::Read::SharedCursorOpen`, tests `shared_key_cursor.rs`).**
+One reader per (attribute, graph), merged per node on `k`; the shape above, with the
+readings labelled [D] in `docs/MODEL.md` §5. The segment-chain read (`shared_key` across
+a chain of sibling segments) is this cursor with `key_type` over the chain's nodes —
+nothing in it assumes one node.
 

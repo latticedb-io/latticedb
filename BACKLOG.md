@@ -65,7 +65,7 @@ started; opens only when SQ-43 says so.
 | 15 | SQ-29 | T-319 | one explicit txn per database, optimistic commit | DECIDED — SPEC-02 §12.10 |
 | 16 | SQ-30 | T-319 | watch buffer drops oldest vs "never drops" | per-subscriber credit-bounded queues |
 | 17 | SQ-13 | T-315 | `shared_key` cursor parameters | DECIDED — SPEC-02 §12.12 |
-| 18 | SQ-33 | T-315 | Arrow schemas, `order`, `window` undefined | decide with T-315 |
+| 18 | SQ-33 | T-319, T-406 | Arrow schemas, `order`, `window` undefined | RESEARCHED 2026-11-29 — `window` = page size (the spec's own words), `order` = asc only, Arrow field table in the entry; DEC lands with T-319 |
 | 19 | SQ-12 | T-315, SQ-43 | engine holds every cell in memory | decided by SQ-43 targets |
 | 20 | SQ-43 | SQ-12, M5 | no scale / performance targets | DECIDED 2026-11-28 — config with defaults, nothing hardcoded |
 | 21 | SQ-26 | T-316 | when checkpoints and merges run | explicit + one size trigger, synchronous |
@@ -91,6 +91,8 @@ started; opens only when SQ-43 says so.
 | 41 | SQ-13 | T-315 | `shared_key` must span several nodes sharing a KeyType | DECIDED — SPEC-02 §12.12 |
 | 42 | SQ-47, SQ-50, SQ-51, SQ-49 | M6 | LSN scope, placement metadata, id allocation, replication protocol | RESEARCH R-5, R-6 — first-pass recommendation in §7.2 |
 | 43 | SQ-46, SQ-48, SQ-52 | M6.5 | cross-shard effects; derived graphs; milestone | RESEARCH R-3, R-4 — first-pass recommendation in §7.2; cuts on the composition axis only (DECIDED) |
+| 44 | SQ-53 | T-315 review, T-506 | SGT-12.2 corrupts "index bytes" — SPEC-03 has no index artifact | RESEARCHED 2026-11-29 — DEC rewording SGT-12.2 to the derived-view fact; no persisted image in v1, trigger to revisit in the entry |
+| 45 | SQ-54 | T-319, T-312 | the kernels `aggregate`, `latest-per-node`, `top-k` have no task and no request surface | RESEARCHED 2026-11-29 — new M3 task before T-319 + a DEC adding the kernel parameter; recommendation in the entry |
 
 
 **SQ-01 · RemoveAttribute op missing from the §16 registry · found T-209 ·
@@ -244,6 +246,15 @@ node or for several nodes combined into one columnar table keyed by `(node_id, k
 the nodes by their type's KeyType) · optional column list (default: the vector
 attributes effective for those nodes) · node scope (one node / subtree / every node of
 that key type) · filter · order. To be pinned in SPEC-02 §8 by DEC.
+**Kernel form delivered by T-315 (2026-11-29); readings labelled [D] in `docs/MODEL.md`
+§5 — owner review welcome.** `Read::SharedCursorOpen {key_type, attrs, scope, filter}`
+→ rows `{node, k, cells}` in `(node_id, k)` order. Default attribute list = the union of
+the effective vector attributes over the selected nodes' types (one stable batch
+schema); row set = every `k` at which at least one selected vector has a cell, absent
+elsewhere. "Filter" has no form of its own in the DEC, so it is the kernel cursor filter
+of T-314 per column — a `k` range on the shared axis plus an optional inclusive value
+range per attribute; a row whose filtered attribute is absent or out of range does not
+match.
 
 **SQ-14 · First `k` of a vector axis · found on the model re-read 2026-11-28 · owner
 decision required.** **DECIDED 2026-11-28 (DEC-03):** first `k` = 0 — SPEC-03 §9.1 puts a vector's first element at k = 0 just as a scalar's single cell is at k = 0; the queue's earlier advice (1) was wrong. The kernel numbers a vector's first row `k = 0`; scalars sit at
@@ -374,6 +385,56 @@ owner decision required.** "Arrow schema stable across batches" (WPT-8.3) names 
 schema; `CURSOR_OPEN {…, order, window}` names no values. Needed before T-315 finishes
 and before T-319 encodes DATA_ARROW: the Arrow schemas for snapshot / cursor /
 `shared_key` batches, the legal `order` values, and what `window` is.
+**T-315 pins the kernel half (2026-11-29); the Arrow half is T-319 / T-406.** Kernel
+shapes a wire schema is derived from: a column batch = one attribute's cells
+(`lattice_tx::ColumnSchema`); a `shared_key` batch = `node_id: u32`, `k: u64`, then one
+column per selected attribute (`lattice_tx::AlignedSchema`) — the caller's order for an
+explicit attribute list, attribute-key order for the default list. No cursor takes an
+`order` at kernel level: `(node_id, k)` ascending is the only order (ED-27; DEC §12.12),
+so nothing can be silently ignored. `window` is not modelled. **Recommendation for the
+owner:** Arrow fields `node_id` → `uint32` not null, `k` → `uint64` not null, each
+attribute → a nullable field named by its key and typed from `read::type_name` (bool,
+int64, float64, utf8, binary, decimal128, timestamps as int64 µs); `order` = `asc` only
+for every cursor kind in v1 (anything else `INVALID_KEY`); `window` = the key-axis range
+— the kernel filter's `k` — and `budget` = the page size, which is what T-314 built.
+**Research (2026-11-29) — the contract settles most of it itself.**
+- `window` is a SIZE, not a key range. SPEC-02 §6: credits are "`{frames, bytes}` windows",
+  "cursor fetches share the session window", default "64 frames / 8 MiB"; §10 lists "credit
+  windows" under `network` and "cursor windows" as a per-profile quantity ("`analytics` …
+  larger part budgets and cursor windows"); WPT-8.3 says "fetch 8 MiB **windows**" — 8 MiB
+  is the §6 default window; WPT-6.1 ties a cursor to a 2-frame window. A key range is
+  already `filter` (the kernel filter's `k`).
+- `order`: SPEC-02 §12.12 pins `asc` for `shared_key`; MANIFEST P14 / D-10.4 give
+  `latest-per-node` and `top-k` for "the last N" — a descending scan is not the contract's
+  tool for that. No requirement asks for `desc`.
+- Arrow (format 1.5, arrow.apache.org/docs/format/Columnar.html, read 2026-11-29):
+  validity bitmaps are 1 bit per slot — the analog of SPEC-01 §18.10's presence bitmask;
+  Timestamp and Duration are parametric in a unit; Decimal128 is 16 bytes; dictionary
+  indices are 8–64-bit integers into a shared dictionary; Struct fields are ordered and
+  named; schema-level custom metadata exists; field nullability is part of the schema.
+
+**Proposed DEC (SPEC-02 §12.13) — to land with T-319.**
+- *Order.* Every cursor kind has ONE order, `(node_id, k)` ascending. `CURSOR_OPEN` carries
+  no `order` field in v1; a frame that carries one is `INVALID_KEY` ("only asc exists").
+- *Window.* `CURSOR_OPEN.window = {rows?, bytes?}` is the largest page this cursor returns,
+  defaulting to the profile's cursor window (a §10 `network` parameter). `CURSOR_FETCH.budget`
+  is the per-fetch allowance (what the client's credits permit now); omitted → the window;
+  larger than the window → `LIMIT_EXCEEDED`, never a silent clamp. The kernel keeps its
+  per-fetch `Budget` unchanged; this is wire + config only.
+- *Arrow fields* (nullable unless marked): `node_id` UInt32 (not null) · `k` UInt64 (not
+  null) · Bool→Boolean · I64→Int64 · F64→Float64 · Decimal(p,s)→Decimal128(p,s) ·
+  String→Utf8 · Bytes→Binary · Timestamp→Timestamp(Microsecond, tz = null) ·
+  Duration→Duration(Microsecond) · NodeRef→UInt32 · enum→Dictionary<UInt8, Utf8> with the
+  enum type's values in declaration order (the stored index IS the dictionary index) ·
+  record→Struct<fields in declaration order> with per-field validity (DEC-02). A column
+  batch = `node_id`, `k`, one field per attribute; a `shared_key` batch = `node_id`, `k`,
+  one field per selected attribute in the cursor's column order (absent = null); a snapshot
+  = three record batches in one DATA_ARROW frame — nodes, edges, scalars — keyed `node_id`.
+  Schema metadata: `latticedb.kind`, `latticedb.key_type`. LSN is NOT a wire column in v1
+  (it stays in the kernel API; a minor version may add it).
+**When:** the DEC text as soon as approved (it blocks T-319's DATA_ARROW encoding and
+T-406); the two `network` cursor-window parameters registered with the other config gaps
+at T-316 (ED-31); column cursors unified onto the `(node_id, k)` reader now (ED-33).
 
 **SQ-34 · TLS design · found on the model re-read 2026-11-28 · owner decision required
 (blocks T-402).** The handshake shows `C → STARTTLS` but the message registry has no
@@ -459,6 +520,71 @@ disjoint ranges per shard group, or a global allocator.
 
 **SQ-52 · Milestone commitment · 2026-11-28.** M6 as planned, gated on SQ-43.
 
+**SQ-53 · "Index bytes" have no home — SGT-12.2 cannot be staged as written · found on
+the T-315 re-read 2026-11-29 · owner decision required.** SPEC-01 §12 SGT-12.2 ("corrupt
+index bytes → query still correct after auto-rebuild; CRC violation logged") presupposes
+a persisted, CRC'd image of an IndexDef view. SPEC-03 §1's file set has no such artifact
+(MANIFEST, snapshot, journal, parts); §3 says "snapshot = structure + catalog"; MANIFEST
+§5 groups "secondary indices and compiled masks = derived views". ED-10 already settled
+the compiled-mask blob: not persisted in v1, rebuilt deterministically at open. T-315
+gives IndexDef views the same treatment (ED-32): they live in memory, are maintained by
+the one mutation path and are rebuilt in full at open — "rebuild source = journal" holds
+by construction and there are no index bytes to corrupt. Options: (a) keep it so and
+reword SGT-12.2 by DEC to the derived-view fact (a dropped or reopened index answers
+identically after its automatic rebuild from the journal; the rebuild is logged) —
+**recommendation**: persisting index images buys no open speed while open is O(cells)
+anyway (SQ-12); (b) persist them at checkpoint as a CRC'd blob in the snapshot (§3
+change) or as `indices.v<N>` (§1 change) — either is a DEC in SPEC-03, and the
+corrupt-bytes half then belongs with the self-healing family (T-506, SFT-8.1–8.3), where
+the kernel first heals anything. Until decided: SGT-12.2's rebuild half is delivered
+(T-315), its corrupt-bytes half is open.
+**Research (2026-11-29).** (1) *Prior art, verified:* PostgreSQL's `amcheck` verifies an
+index against the heap by rebuilding it in memory — "there is no cross-checking of indexes
+against their heap relations during normal operation", and "a REINDEX may not be effective
+in repairing corruption" (postgresql.org/docs/current/amcheck.html). The heap is the truth;
+the index is checked, never trusted. That is exactly the kernel's position, with the
+journal-derived state as the heap. (2) *Prior art, from memory — verify before use
+outside the repo:* RocksDB/LevelDB rebuild the memtable from the WAL at every open and
+never persist it; Kafka rebuilds a segment's `.index`/`.timeindex` by re-reading the
+segment; Kafka Streams rebuilds RocksDB state stores from the changelog topic and only
+then persists a `.checkpoint` position to shorten the NEXT replay. Three systems, one
+pattern: a derived structure is rebuilt from the log until that becomes expensive, and
+only then is an image persisted. (3) *Why an image buys nothing in v1:* `load()` already
+decodes every part into the engine's cell store (SQ-12), so open is O(cells) with or
+without an image; a view costs 0.61 s per 1 M nodes for 4 views (measured, release build,
+linear) against an open that loads every cell first. (4) *What SGT-12.2 protects* — that
+no answer depends on the index being intact — holds a fortiori when no index bytes exist;
+a corrupt INPUT (part, snapshot block) is the SPEC-03 §8 family's subject (SFT-3.2, SFT-8.1,
+T-506), and the views are rebuilt from the healed inputs at open by construction.
+**Recommendation: option (a), by DEC-09 (SPEC-01 §19).** SGT-12.2 becomes: "rebuild safety |
+the index is a derived view — dropped and recreated, reopened, rebuilt on request | every
+selector answers identically before and after; the kernel logs the rebuild | integration".
+No index image is persisted in v1. **Trigger to revisit** (then a DEC on its home — a
+snapshot blob or `indices.v<N>` — plus SFT-8.x-style CRC handling, with T-506): open stops
+being O(cells) (SQ-12 option b, or ED-26's epoch views), or a measured open at the SQ-43
+scale shows the view rebuild dominating. **When:** DEC-09 now, with T-315's commit — the
+delivered tests already prove the reworded outcome.
+
+**SQ-54 · The kernel set `aggregate`, `latest-per-node`, `top-k` has no task and no request
+surface · found on the T-315 research pass 2026-11-29 · owner decision required.** MANIFEST
+P14, ARCHITECTURE §5.2 and D-10.4 define a closed kernel set of `scan, filter, aggregate
+(sum/avg/min/max/count/first/latest), merge-join-on-key, latest-per-node, top-k`. Delivered:
+`scan` + `filter` (T-314) and `merge-join-on-key` (T-315, as `shared_key`). Undelivered and
+in no task: `aggregate`, `latest-per-node`, `top-k` — the ledger's own law is "no spec
+section without tasks". Nor can anything ask for them: `CURSOR_OPEN {index, params, filter,
+order, window}` (SPEC-02 §8) and MCP `query {index, params, filter?, order?, budget?}`
+(SPEC-04 §4) carry no kernel parameter; only `graph_snapshot.cells_head` ("the last N cells
+per vector", MCT-4.3 — T-312, M4) implies one. Consequence for SQ-33: without `latest-per-node`
+/ `top-k`, "give me the latest N" has no contract-conform answer, which is the real reason a
+descending `order` gets asked for. **Recommendation:** a DEC adding an optional, additive
+kernel parameter to both surfaces — `CURSOR_OPEN {…, kernel?: latest_per_node | top_k |
+aggregate, k?: u32, direction?: greatest | least, aggregate?: sum | avg | min | max | count |
+first | latest}` over the same batches — and a new M3 task **T-321 "Cursor kernels"** that
+implements the three operators over the cursor batches the kernel already produces (each
+is a per-node pass over an aligned buffer) and maps `cells_head` onto `latest-per-node`.
+**When:** between T-318 and T-319, so the listener encodes its wire form once (an ID-order
+exception in the ledger, stated in the row); if the owner prefers the ID order kept, it
+runs after T-320 and before T-312.
 ---
 
 ## Engineering debt register (tracked deferrals from M0/M1 implementation)
@@ -683,3 +809,77 @@ process-wide — a test that captures events with `with_default` must call
 `tracing::callsite::rebuild_interest_cache()` after installing its subscriber, or a
 callsite first hit on another thread stays disabled (the capture helpers do).
 
+**ED-32 · IndexDef views are not persisted; open rebuilds them · T-315 · SQ-53.** SPEC-01
+§12: IndexDefs are "declared, rebuildable derived views (never journaled)". The kernel
+keeps each declared view in memory (`lattice_tx::index`), refreshed per unit for the
+nodes the unit touched, and rebuilt in full at open and after every schema txn. No index
+bytes reach disk — the ED-10 precedent, and nothing is lost: open already loads every
+cell. Persisting an image for open speed, with the CRC handling SGT-12.2 describes, is
+SQ-53 (needs a DEC for its home in SPEC-03).
+
+**ED-33 · Column cursor read the staged cells of EVERY graph, once per graph · T-314, found
+and FIXED in T-315.** `ColumnReader::new` took the staging tail's runs of an attribute
+without regard to the node's graph, while a column cursor walks its graphs one after
+another — so an attribute held by nodes in two graphs returned each staged cell once per
+graph (WPT-8.3 "no dup/loss" broken for multi-graph columns with a staged tail). Invisible
+in every T-314 test: the fixture has one graph. Fixed: a reader takes the staged runs of
+its own graph only (`shared_key_cursor.rs`
+`a_column_shared_by_two_graphs_is_read_once_per_cell` fails on the old reader — verified by
+mutation). Two facts kept as they are and recorded: (a) the column cursor's order across
+graphs is `(graph, node, k)` — the `Batch` doc now says so; which order the wire promises
+is SQ-33 (`order`); (b) readers are rebuilt per node at a cost of O(runs + staging
+entries) — the T-314 cost model, unchanged; a cursor keeps a reader alive would be the
+optimisation, with evidence.
+**(c) Measured (2026-11-29, release build), for the record.** A reader is rebuilt for
+every node a fetch starts and then steps over every earlier run and scans the staging map:
+from parts, 2.9 µs → 2.9 µs → 3.8 µs per fetch at 500 / 1 000 / 2 000 nodes (≈ 1 ns per
+stepped run); from a staging tail, 4.8 → 6.2 → 12.5 µs per fetch (≈ 6 ns per staged run) —
+a full drain in one-node pages is quadratic in the node count: 25 ms at 2 000 staged nodes,
+about a minute at 10⁵, hours at 10⁶. Large pages hide it (a 10⁹-cell drain in 8 MiB pages
+costs ≈ 1 s of stepping in total). **Recommendation:** keep resume positions in the cursor —
+`part id` + `run_idx` per stream and the last staged key consumed — so a fetch resumes in
+O(log n); a checkpoint that replaces the part falls back to one resume scan. A scaling
+test (per-fetch time flat in the node count) is the acceptance. **When:** T-319, with the
+rest of the cursor v1 limits (ED-26/27/28 are all "revisit with the listener"); if T-319
+overflows, T-501 with the CLI's measured page sizes (T-316) as the gate.
+
+**ED-34 · A GUARD edge linked while its source already sits in σ does not fire · found
+T-315 · T-317/T-318 (kernel semantics completion).** Propagation evaluates a GUARD on
+`State(source)` (and on cell writes the guard's predicate reads); `ADD_EDGE` puts no
+dirty item on the worklist. So a guard armed after its condition already holds waits for
+the source's next motion — SPEC-01 §10 says "when the source reaches σ" and does not say
+whether "has reached" counts. Options: (a) `ADD_EDGE` of a GUARD evaluates the new edge at
+once (the requirement-gate precedent: a rule already met enables at once); (b) keep, and
+state it in MODEL §6. **It is a P15 defect, not a choice.** Probed (2026-11-29): with the source already
+`failed`, LINK of a GUARD (σ = `failed`) leaves the target in `running`; `BLOCKERS` then
+reports NO pending guard for `auto_done` — the stall detector treats a guard as
+level-triggered (armed while σ holds), the firing path is edge-triggered; and an UNRELATED
+title edit on the source fires it (any cell write the source's rules read re-evaluates its
+outgoing guards). MIRROR behaves alike: linked while the states differ, it copies nothing
+until the source moves. So two independent writes — the motion and the edge — give different
+outcomes in different orders, which ARCHITECTURE §5.1 and the algebra's own module law
+forbid ("derived recomputation is order-insensitive"); and a guard armed on a source in a
+TERMINAL σ can never fire at all. **Recommendation:** option (a) for both kinds, by DEC-10
+(SPEC-01 §19): a GUARD is armed at the earliest moment the edge exists AND the source is in
+σ; a MIRROR copies at the earliest moment the edge exists and the states differ; lag is
+measured from arming (T-317's timer path must honour it). Fix: `apply(ADD_EDGE)` puts the
+source on the propagation worklist for a GUARD / the target for a MIRROR — replay runs the
+same code. Tests: fire at link for a terminal σ, equality of link-before / link-after
+orders, MIRROR copy at link, blockers agree with firing. **When:** now, as a T-315
+follow-up — it is a confluence hole in the write path T-313 put under review, and T-316's
+CLI would let a user arm a guard that silently never fires.
+
+
+**ED-35 · Every schema txn rebuilds every IndexDef view — grants included · T-315, measured
+on the research pass 2026-11-29 · fix proposed now, the precise form with evidence.**
+`apply_schema_ops` rebuilds all views after ANY committed schema txn. Measured (release
+build): 55 ms per 100 000 nodes and 0.61 s per 1 M nodes for 4 views — and one `GRANT`
+record costs exactly the same. Linear: ≈ 6 s per schema txn at the SQ-43 target of 10 M
+nodes with 4 views, ≈ 12 s with 8 — for an operation that changed nothing a view reads.
+**Recommendation.** Now: skip the rebuild when every op of the txn is a `GrantOp` or
+`Revoke` (the common no-op case; five lines, plus a test that a grant leaves
+`Kernel::index_rebuilds` unchanged and the views identical). With evidence (T-501, SQ-43
+scale): rebuild only what a txn can touch — a `CreateIndex` fills its own view, a
+`DropIndex` drops it, and the full rebuild stays the default for every op not proven
+view-irrelevant, so a new op kind (DEC-07/08) can never go stale by omission. Never by
+op-by-op whitelist of the relevant ones: stale-by-default is the safe direction.

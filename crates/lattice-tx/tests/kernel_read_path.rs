@@ -1407,7 +1407,8 @@ fn selectors_and_filters_refuse_what_they_cannot_mean() {
         tasks.iter().map(|t| t.0).collect()
     );
     // `shared_key` is not a node-set selector (docs/MODEL.md §5, SQ-13): the
-    // kernel has no such Selector variant, and nothing here stands in for it.
+    // kernel has no such Selector variant — it is `Read::SharedCursorOpen`
+    // (T-315, `shared_key_cursor.rs`).
     let root = tasks[0];
     let subtask = create(&mut kernel, "subtask", Some(root.0), vec![]);
     log_rows(&mut kernel, subtask, &[1]);

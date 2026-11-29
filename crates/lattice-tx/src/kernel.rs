@@ -25,13 +25,21 @@
 //! live state; if any other unit reached the live state since `begin_txn`,
 //! the commit is refused `ORDER_CONFLICT` instead of guessing. One explicit
 //! txn per database; other sessions keep writing to the live state.
+//!
+//! **Indices (SPEC-01 §12):** the views of declared IndexDefs are derived
+//! with the state — rebuilt in full at open, refreshed per unit, rebuilt
+//! again after every schema txn ([`crate::index`]). A selector is served
+//! from a view when one is declared for it; the kernel counts how often each
+//! path answered ([`Kernel::index_stats`]).
 
 use crate::command::{Command, Reply};
 use crate::error::{KernelError, TxError, codes, invariant};
+use crate::index::IndexStats;
 use crate::read::{
-    Batch, Budget, CellRow, ColumnReader, ColumnSchema, CursorFilter, HistoryEvent, Read,
-    ReadReply, Selector, blockers_of, column_schema, graph_view, history_events, node_view,
-    select_nodes, value_bytes,
+    AlignedBatch, AlignedCell, AlignedFilter, AlignedRow, AlignedSchema, Batch, Budget, CellRow,
+    ColumnReader, ColumnSchema, CursorFilter, HistoryEvent, KeyScope, Read, ReadReply, Selection,
+    Selector, blockers_of, column_schema, graph_view, history_events, node_view, select_nodes_from,
+    value_bytes,
 };
 use crate::records::{Record, RecordData};
 use crate::state::{EngineState, Event, Subject};
@@ -39,7 +47,7 @@ use lattice_core::arrays::GraphArrays;
 use lattice_core::ids::{AttrId, EdgeId, GraphId, NodeId};
 use lattice_core::value::Value;
 use lattice_schema::catalog::Catalog;
-use lattice_schema::entities::{AttrType, ElemType, ScalarType};
+use lattice_schema::entities::{AttrType, ElemType, NodeType, ScalarType};
 use lattice_schema::key::Key;
 use lattice_schema::opslog;
 use lattice_schema::txn::{OpResult, SchemaOp, SchemaState};
@@ -120,10 +128,30 @@ struct OpenTxn {
     base_seq: u64,
 }
 
-/// One open cursor: a column, the node set it covers, its filters, and where
-/// the last fetched batch stopped.
+/// One page of a cursor, by the cursor's kind.
+enum Fetched {
+    Column(Batch),
+    Aligned(AlignedBatch),
+}
+
+/// One open cursor: what it pages, and where the last fetched batch stopped.
 struct Cursor {
     session: u64,
+    body: CursorBody,
+    last_touch_us: u64,
+}
+
+enum CursorBody {
+    /// One attribute's cells — `CURSOR_OPEN {attr, index, filter}`.
+    Column(ColumnCursor),
+    /// The key-aligned cursor — `CURSOR_OPEN {index: shared_key}`
+    /// (SPEC-02 §12.12).
+    Aligned(AlignedCursor),
+}
+
+/// A column cursor: a column, the node set it covers, its filters, and where
+/// the last fetched batch stopped.
+struct ColumnCursor {
     attr: AttrId,
     schema: ColumnSchema,
     /// `None` = every live node.
@@ -140,7 +168,40 @@ struct Cursor {
     /// The last node fully drained in the current graph — the reader starts
     /// after it.
     done_through: Option<u32>,
-    last_touch_us: u64,
+}
+
+/// A `shared_key` cursor: several vector attributes over the nodes of one
+/// key type, aligned per node on `k` — one reader per (column, graph).
+struct AlignedCursor {
+    schema: AlignedSchema,
+    /// Attribute id per column, aligned with `schema.columns`.
+    attrs: Vec<AttrId>,
+    /// Element type per column (re-typing of part cells).
+    elems: Vec<Option<ElemType>>,
+    /// The nodes in scope — always a concrete set: the key type's nodes,
+    /// narrowed by the scope. The key type selects; nothing widens it.
+    nodes: BTreeSet<u32>,
+    filter: AlignedFilter,
+    /// What each column's readers push down: the `k` range plus this
+    /// column's own value range.
+    column_filters: Vec<CursorFilter>,
+    /// Streams still being read: `(column, graph)`.
+    streams: Vec<(usize, u16)>,
+    /// The node being paged.
+    buffer: Option<AlignedBuffer>,
+    /// The last node fully drained — the readers start after it.
+    done_through: Option<u32>,
+}
+
+/// One node's cells of every column, decoded once and drained across
+/// fetches whatever the page size.
+struct AlignedBuffer {
+    node: u32,
+    /// Per column, the node's merged cells — `None` where it has none.
+    cols: Vec<Option<crate::read::RunCells>>,
+    /// Every `k` at which some column has a cell, ascending.
+    ks: Vec<u64>,
+    pos: usize,
 }
 
 /// One open database.
@@ -161,6 +222,8 @@ pub struct Kernel {
     columns: BTreeMap<(u16, u16), u64>,
     cursors: BTreeMap<u64, Cursor>,
     next_cursor_id: u64,
+    /// How index-kind selectors were answered since open.
+    index_stats: IndexStats,
 }
 
 fn journal_dir(dir: &Path) -> PathBuf {
@@ -227,6 +290,9 @@ fn load(dir: &Path, upto_lsn: Option<u64>) -> Result<Loaded, TxError> {
     arrays.assert_invariants();
     let mut state = EngineState::restore(schema, arrays)?;
     let parts = load_parts(dir, &manifest, &mut state)?;
+    // Every cell is loaded: the IndexDef views are rebuilt from it, never
+    // trusted from anywhere (SPEC-01 §12 — rebuild source = journal).
+    state.rebuild_indices()?;
     let mut recovery = Recovery {
         created_lsn: manifest.created_lsn,
         guards: BTreeMap::new(),
@@ -300,6 +366,7 @@ impl Kernel {
             columns: BTreeMap::new(),
             cursors: BTreeMap::new(),
             next_cursor_id: 1,
+            index_stats: IndexStats::default(),
         };
         kernel.manifest.snapshot_id = 1;
         kernel.write_snapshot(1)?;
@@ -349,6 +416,7 @@ impl Kernel {
             columns: BTreeMap::new(),
             cursors: BTreeMap::new(),
             next_cursor_id: 1,
+            index_stats: IndexStats::default(),
         };
         kernel.seed_columns(loaded.parts)?;
         // SPEC-03 §6: a torn tail is "dropped with warning".
@@ -844,9 +912,20 @@ impl Kernel {
             } => self
                 .cursor_open(session, attr, selector, filter)
                 .map(ReadReply::Cursor),
-            Read::CursorFetch { cursor, budget } => self
-                .cursor_fetch(session, *cursor, *budget)
-                .map(ReadReply::Batch),
+            Read::SharedCursorOpen {
+                key_type,
+                attrs,
+                scope,
+                filter,
+            } => self
+                .shared_cursor_open(session, key_type, attrs, *scope, filter)
+                .map(ReadReply::Cursor),
+            Read::CursorFetch { cursor, budget } => {
+                Ok(match self.cursor_fetch(session, *cursor, *budget)? {
+                    Fetched::Column(batch) => ReadReply::Batch(batch),
+                    Fetched::Aligned(batch) => ReadReply::AlignedBatch(batch),
+                })
+            }
             Read::CursorClose { cursor } => self
                 .cursor_close(session, *cursor)
                 .map(|()| ReadReply::Closed),
@@ -876,7 +955,7 @@ impl Kernel {
             .get(attr)
             .and_then(|def| column_elem(&def.attr_type).ok());
         check_filter(&self.state, attr, filter)?;
-        let nodes = select_nodes(&self.state, selector)?;
+        let nodes = self.select(selector)?;
         // Every graph that holds this column — in a part or in the tail.
         let mut graphs: BTreeSet<u16> = self
             .columns
@@ -896,19 +975,45 @@ impl Kernel {
             id,
             Cursor {
                 session,
-                attr: attr_id,
-                schema,
-                nodes,
-                filter: filter.clone(),
-                graphs: graphs.into_iter().collect(),
-                graph_pos: 0,
-                elem,
-                buffer: None,
-                done_through: None,
+                body: CursorBody::Column(ColumnCursor {
+                    attr: attr_id,
+                    schema,
+                    nodes,
+                    filter: filter.clone(),
+                    graphs: graphs.into_iter().collect(),
+                    graph_pos: 0,
+                    elem,
+                    buffer: None,
+                    done_through: None,
+                }),
                 last_touch_us: now,
             },
         );
         Ok(id)
+    }
+
+    /// A selector's node set, counting how an index-kind selector was
+    /// answered — from a declared IndexDef view, or by scan for want of one.
+    fn select(&mut self, selector: &Selector) -> Result<Option<BTreeSet<u32>>, KernelError> {
+        let indexed = matches!(
+            selector,
+            Selector::ByState { .. } | Selector::AttrPresence { .. } | Selector::SetPresence { .. }
+        );
+        match select_nodes_from(&self.state, selector)? {
+            Selection::EveryLive => Ok(None),
+            Selection::Index(set) => {
+                if indexed {
+                    self.index_stats.from_index += 1;
+                }
+                Ok(Some(set))
+            }
+            Selection::Scan(set) => {
+                if indexed {
+                    self.index_stats.by_scan += 1;
+                }
+                Ok(Some(set))
+            }
+        }
     }
 
     /// The cursor if `session` may use it and it is not idle-expired; it is
@@ -953,7 +1058,7 @@ impl Kernel {
         session: u64,
         id: u64,
         budget: Budget,
-    ) -> Result<Batch, KernelError> {
+    ) -> Result<Fetched, KernelError> {
         if budget.rows == 0 {
             return Err(KernelError::new(
                 codes::INVALID_KEY,
@@ -962,11 +1067,16 @@ impl Kernel {
             ));
         }
         let mut cursor = self.take_cursor(session, id)?;
-        let outcome = self.stream(&mut cursor, budget);
+        let outcome = match &mut cursor.body {
+            CursorBody::Column(column) => self.stream(column, budget).map(Fetched::Column),
+            CursorBody::Aligned(aligned) => {
+                self.stream_aligned(aligned, budget).map(Fetched::Aligned)
+            }
+        };
         cursor.last_touch_us = (self.options.clock)();
         self.cursors.insert(id, cursor);
         match outcome {
-            Ok(batch) => Ok(batch),
+            Ok(fetched) => Ok(fetched),
             Err(e) => Err(self.fatal(e)),
         }
     }
@@ -975,7 +1085,7 @@ impl Kernel {
     /// `(graph, node, k)` order. A node's cells are decoded ONCE per cursor
     /// and drained across fetches, whatever the page size; a run that
     /// liveness, selection or a filter excludes is never decoded.
-    fn stream(&mut self, cursor: &mut Cursor, budget: Budget) -> Result<Batch, TxError> {
+    fn stream(&mut self, cursor: &mut ColumnCursor, budget: Budget) -> Result<Batch, TxError> {
         let mut rows: Vec<CellRow> = Vec::new();
         let mut bytes = 0usize;
         let mut remaining = false;
@@ -991,7 +1101,9 @@ impl Kernel {
                 let mut reader = ColumnReader::new(
                     part,
                     self.state.staging(),
+                    self.state.arrays(),
                     cursor.attr,
+                    graph,
                     after,
                     cursor.elem.as_ref(),
                 );
@@ -1063,6 +1175,282 @@ impl Kernel {
             rows,
             remaining,
         })
+    }
+
+    /// Open the key-aligned cursor (SPEC-02 §12.12; `docs/MODEL.md` §5): the
+    /// cells of several vector attributes that share a node key, per node
+    /// aligned on `k`. One reader per (column, graph); merged per node.
+    fn shared_cursor_open(
+        &mut self,
+        session: u64,
+        key_type: &Key,
+        attrs: &Option<Vec<Key>>,
+        scope: KeyScope,
+        filter: &AlignedFilter,
+    ) -> Result<u64, KernelError> {
+        let plan = plan_shared(&self.state, key_type, attrs, scope, filter)?;
+        let mut columns = Vec::with_capacity(plan.columns.len());
+        let mut attrs = Vec::with_capacity(plan.columns.len());
+        let mut elems = Vec::with_capacity(plan.columns.len());
+        let mut streams = Vec::new();
+        for attr in &plan.columns {
+            let (id, schema) = column_schema(&self.state, attr)?;
+            let elem = self
+                .state
+                .catalog()
+                .attributes
+                .get(attr)
+                .and_then(|def| column_elem(&def.attr_type).ok());
+            // Every graph that holds this column — in a part or in the tail.
+            let mut graphs: BTreeSet<u16> = self
+                .columns
+                .keys()
+                .filter(|(_, a)| *a == id.0)
+                .map(|(g, _)| *g)
+                .collect();
+            for (node, staged_attr) in self.state.staging().keys() {
+                if *staged_attr == id.0 {
+                    graphs.insert(self.state.arrays().graph_of(NodeId(*node)).0);
+                }
+            }
+            for graph in graphs {
+                streams.push((attrs.len(), graph));
+            }
+            columns.push(schema);
+            attrs.push(id);
+            elems.push(elem);
+        }
+        let id = self.next_cursor_id;
+        self.next_cursor_id += 1;
+        let now = (self.options.clock)();
+        self.cursors.insert(
+            id,
+            Cursor {
+                session,
+                body: CursorBody::Aligned(AlignedCursor {
+                    schema: AlignedSchema {
+                        key_type: key_type.clone(),
+                        columns,
+                    },
+                    attrs,
+                    elems,
+                    nodes: plan.nodes,
+                    filter: filter.clone(),
+                    column_filters: plan.column_filters,
+                    streams,
+                    buffer: None,
+                    done_through: None,
+                }),
+                last_touch_us: now,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Advance a key-aligned cursor to the next node that yields rows and
+    /// buffer that node's cells of every column — each run decoded ONCE per
+    /// cursor, whatever the page size. The value-filtered columns are read
+    /// first: a node where one of them has no matching cell has no row, and
+    /// the other columns' runs are left undecoded. `Ok(false)`: every stream
+    /// is exhausted.
+    fn next_aligned_node(&mut self, cursor: &mut AlignedCursor) -> Result<bool, TxError> {
+        for (col, graph) in &cursor.streams {
+            self.ensure_column(*graph, cursor.attrs[*col])?;
+        }
+        let after = cursor.done_through.map(|node| node.saturating_add(1));
+        let mut readers: Vec<Option<ColumnReader<'_>>> = cursor
+            .streams
+            .iter()
+            .map(|(col, graph)| {
+                let part = self
+                    .columns
+                    .get(&(*graph, cursor.attrs[*col].0))
+                    .and_then(|id| self.parts.get(id));
+                Some(ColumnReader::new(
+                    part,
+                    self.state.staging(),
+                    self.state.arrays(),
+                    cursor.attrs[*col],
+                    *graph,
+                    after,
+                    cursor.elems[*col].as_ref(),
+                ))
+            })
+            .collect();
+        loop {
+            // Every reader is node-ascending: the least node among them is
+            // the next one in `(node_id, k)` order, across every graph.
+            let next = readers
+                .iter_mut()
+                .flatten()
+                .filter_map(ColumnReader::peek_node)
+                .min();
+            let Some(node) = next else {
+                break;
+            };
+            // Staged cells arrive even when a part run was skipped: liveness
+            // and selection hold for them too.
+            let admit = self.state.arrays().is_alive(NodeId(node)) && cursor.nodes.contains(&node);
+            let mut cols: Vec<Option<crate::read::RunCells>> = vec![None; cursor.attrs.len()];
+            // Phase 1 — the value-filtered columns decide whether the node
+            // has a row at all.
+            let mut has_row = admit;
+            for (i, reader) in readers.iter_mut().enumerate() {
+                let (col, _) = cursor.streams[i];
+                let Some(range) = cursor.column_filters[col].value.clone() else {
+                    continue;
+                };
+                let Some(reader) = reader else {
+                    continue;
+                };
+                if reader.peek_node() != Some(node) {
+                    continue;
+                }
+                let column_filter = CursorFilter {
+                    k: cursor.filter.k,
+                    value: Some(range),
+                };
+                let decode = has_row;
+                let (_, cells) = reader
+                    .next_run(|part, idx| !decode || run_excluded(part, idx, &column_filter))?
+                    .ok_or_else(|| invariant("a peeked run vanished"))?;
+                if decode {
+                    if cells.iter().any(|(k, _, v)| admits(&column_filter, *k, v)) {
+                        cols[col] = Some(cells);
+                    } else {
+                        has_row = false;
+                    }
+                }
+            }
+            // Phase 2 — the remaining columns, only for a node that has a
+            // row; runs outside the key range are left undecoded.
+            for (i, reader) in readers.iter_mut().enumerate() {
+                let (col, _) = cursor.streams[i];
+                if cursor.column_filters[col].value.is_some() {
+                    continue;
+                }
+                let Some(reader) = reader else {
+                    continue;
+                };
+                if reader.peek_node() != Some(node) {
+                    continue;
+                }
+                let column_filter = cursor.column_filters[col].clone();
+                let (_, cells) = reader
+                    .next_run(|part, idx| !has_row || run_excluded(part, idx, &column_filter))?
+                    .ok_or_else(|| invariant("a peeked run vanished"))?;
+                if has_row {
+                    cols[col] = Some(cells);
+                }
+            }
+            // Streams that ran dry leave the cursor.
+            let mut i = 0;
+            while i < readers.len() {
+                if readers[i]
+                    .as_mut()
+                    .is_none_or(|reader| reader.peek_node().is_none())
+                {
+                    readers.remove(i);
+                    cursor.streams.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            if !has_row {
+                continue;
+            }
+            let mut ks: BTreeSet<u64> = BTreeSet::new();
+            for cells in cols.iter().flatten() {
+                ks.extend(cells.iter().map(|(k, _, _)| *k));
+            }
+            if ks.is_empty() {
+                continue;
+            }
+            cursor.buffer = Some(AlignedBuffer {
+                node,
+                cols,
+                ks: ks.into_iter().collect(),
+                pos: 0,
+            });
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Pull the next batch out of a key-aligned cursor: rows in
+    /// `(node_id, k)` order over every node in scope.
+    fn stream_aligned(
+        &mut self,
+        cursor: &mut AlignedCursor,
+        budget: Budget,
+    ) -> Result<AlignedBatch, TxError> {
+        let mut rows: Vec<AlignedRow> = Vec::new();
+        let mut bytes = 0usize;
+        let mut remaining = false;
+        'fill: loop {
+            if cursor.buffer.is_none() && !self.next_aligned_node(cursor)? {
+                break;
+            }
+            let mut drained: Option<u32> = None;
+            if let Some(buffer) = cursor.buffer.as_mut() {
+                let node = buffer.node;
+                while let Some(&k) = buffer.ks.get(buffer.pos) {
+                    let Some(cells) =
+                        aligned_row(buffer, k, &cursor.filter, &cursor.schema.columns)
+                    else {
+                        buffer.pos += 1;
+                        continue;
+                    };
+                    let size = aligned_row_bytes(&cells);
+                    let over = rows.len() >= budget.rows
+                        || (!rows.is_empty() && bytes + size > budget.bytes);
+                    if over {
+                        // Not emitted: the next fetch starts at this row.
+                        remaining = true;
+                        break 'fill;
+                    }
+                    buffer.pos += 1;
+                    bytes += size;
+                    rows.push(AlignedRow { node, k, cells });
+                }
+                if buffer.pos >= buffer.ks.len() {
+                    drained = Some(node);
+                }
+            }
+            if let Some(node) = drained {
+                cursor.done_through = Some(node);
+                cursor.buffer = None;
+            }
+        }
+        Ok(AlignedBatch {
+            schema: cursor.schema.clone(),
+            rows,
+            remaining,
+        })
+    }
+
+    /// How index-kind selectors (`by_state`, `attr_presence`,
+    /// `set_presence`) were answered since open: from a declared IndexDef
+    /// view, or by scan for want of one.
+    pub fn index_stats(&self) -> IndexStats {
+        self.index_stats
+    }
+
+    /// Full IndexDef rebuilds since this state was built: at open, after
+    /// every schema txn, and on request.
+    pub fn index_rebuilds(&self) -> u64 {
+        self.state.indices().rebuilds()
+    }
+
+    /// Rebuild every declared IndexDef view from the state — the operator's
+    /// re-index. No selector's answer changes: a view is only ever a
+    /// materialization of the scan.
+    pub fn rebuild_indices(&mut self) -> Result<(), KernelError> {
+        self.check_healthy()?;
+        match self.state.rebuild_indices() {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.fatal(e)),
+        }
     }
 
     fn cursor_close(&mut self, session: u64, id: u64) -> Result<(), KernelError> {
@@ -1457,6 +1845,14 @@ fn value_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     })
 }
 
+/// Is `value` inside the inclusive range `[lo, hi]`?
+fn value_in_range(value: &Value, lo: &Value, hi: &Value) -> bool {
+    // Inclusive on both ends: `lo ≤ value` and `value ≤ hi`.
+    let at_or_above_lo = value_cmp(lo, value).is_some_and(|o| o != std::cmp::Ordering::Greater);
+    let at_or_below_hi = value_cmp(value, hi).is_some_and(|o| o != std::cmp::Ordering::Greater);
+    at_or_above_lo && at_or_below_hi
+}
+
 /// Does a decoded cell pass the cursor's filters?
 fn admits(filter: &CursorFilter, k: u64, value: &Value) -> bool {
     if let Some((lo, hi)) = filter.k
@@ -1464,13 +1860,283 @@ fn admits(filter: &CursorFilter, k: u64, value: &Value) -> bool {
     {
         return false;
     }
-    if let Some((lo, hi)) = &filter.value {
-        // Inclusive on both ends: `lo ≤ value` and `value ≤ hi`.
-        let at_or_above_lo = value_cmp(lo, value).is_some_and(|o| o != std::cmp::Ordering::Greater);
-        let at_or_below_hi = value_cmp(value, hi).is_some_and(|o| o != std::cmp::Ordering::Greater);
-        return at_or_above_lo && at_or_below_hi;
+    filter
+        .value
+        .as_ref()
+        .is_none_or(|(lo, hi)| value_in_range(value, lo, hi))
+}
+
+/// What a key-aligned cursor reads, once its request is validated.
+struct SharedPlan {
+    /// The attributes, in the cursor's column order.
+    columns: Vec<Key>,
+    /// The nodes in scope.
+    nodes: BTreeSet<u32>,
+    /// Per column, what its readers push down.
+    column_filters: Vec<CursorFilter>,
+}
+
+/// Validate a `shared_key` request against the state and resolve it
+/// (SPEC-02 §12.12). Every refusal names what it found.
+fn plan_shared(
+    state: &EngineState,
+    key_type: &Key,
+    attrs: &Option<Vec<Key>>,
+    scope: KeyScope,
+    filter: &AlignedFilter,
+) -> Result<SharedPlan, KernelError> {
+    let catalog = state.catalog();
+    let arrays = state.arrays();
+    let machine = state.machine();
+    let compiled = machine.compiled_ref();
+    fn bad_key(hint: impl Into<String>, detail: String) -> KernelError {
+        KernelError::new(codes::INVALID_KEY, hint, detail)
     }
-    true
+
+    if !catalog.key_types.contains_key(key_type) {
+        return Err(KernelError::new(
+            codes::NOT_FOUND,
+            KernelError::name_hint(
+                "key type",
+                catalog.key_types.keys().map(|k| k.as_str().to_string()),
+            ),
+            format!("key type `{key_type}` is not declared"),
+        ));
+    }
+    // The type of a live node, by key.
+    let type_of = |node: u32| {
+        machine
+            .node_type_key(arrays.type_of(NodeId(node)))
+            .and_then(|type_key| catalog.node_types.get(type_key))
+    };
+    let declares = |node: u32| type_of(node).is_some_and(|nt| &nt.key_type == key_type);
+
+    // `key_type` selects; the scope only narrows.
+    let nodes: BTreeSet<u32> = match scope {
+        KeyScope::KeyType => (0..arrays.len() as u32)
+            .filter(|n| arrays.is_alive(NodeId(*n)) && declares(*n))
+            .collect(),
+        KeyScope::Subtree(root) => {
+            if !arrays.is_alive(root) {
+                return Err(KernelError::new(
+                    codes::NOT_FOUND,
+                    "node must exist",
+                    format!("subtree root {root} not found"),
+                ));
+            }
+            let mut set = BTreeSet::new();
+            let mut stack = vec![root];
+            while let Some(n) = stack.pop() {
+                if declares(n.0) {
+                    set.insert(n.0);
+                }
+                stack.extend(arrays.children_of(n));
+            }
+            set
+        }
+        KeyScope::Node(node) => {
+            if !arrays.is_alive(node) {
+                return Err(KernelError::new(
+                    codes::NOT_FOUND,
+                    "node must exist",
+                    format!("node {node} not found"),
+                ));
+            }
+            let node_type = type_of(node.0).ok_or_else(|| {
+                KernelError::new(
+                    codes::INTERNAL,
+                    "",
+                    format!("node {node} carries an unknown type code"),
+                )
+            })?;
+            if &node_type.key_type != key_type {
+                return Err(bad_key(
+                    format!(
+                        "node {} is of type `{}`, which declares key type `{}`",
+                        node.0, node_type.key, node_type.key_type
+                    ),
+                    format!("the `node` scope names a node that is not keyed by `{key_type}`"),
+                ));
+            }
+            BTreeSet::from([node.0])
+        }
+    };
+
+    // The columns: the caller's list, or every vector attribute effective for
+    // a node type that declares the key type — attribute-key order.
+    let is_vector = |attr: &Key| {
+        matches!(
+            catalog.attributes.get(attr).map(|d| &d.attr_type),
+            Some(AttrType::Vector { .. })
+        )
+    };
+    let columns: Vec<Key> = match attrs {
+        Some(list) => {
+            if list.is_empty() {
+                return Err(bad_key(
+                    "name at least one vector attribute — or none, for every effective one",
+                    "shared_key cursor without columns".to_string(),
+                ));
+            }
+            let mut seen = BTreeSet::new();
+            let mut columns = Vec::with_capacity(list.len());
+            for attr in list {
+                let Some(def) = catalog.attributes.get(attr) else {
+                    return Err(KernelError::new(
+                        codes::SCHEMA,
+                        KernelError::name_hint(
+                            "attribute",
+                            catalog.attributes.keys().map(|k| k.as_str().to_string()),
+                        ),
+                        format!("attribute `{attr}` is not declared in the catalog (R6)"),
+                    ));
+                };
+                if !matches!(def.attr_type, AttrType::Vector { .. }) {
+                    return Err(KernelError::new(
+                        codes::SCHEMA,
+                        "shared_key aligns vectors on the node key; scalar, enum and record attributes have one cell at k = 0",
+                        format!("`{attr}` is not a vector attribute"),
+                    ));
+                }
+                if !seen.insert(attr) {
+                    return Err(bad_key(
+                        String::new(),
+                        format!("attribute `{attr}` is listed twice"),
+                    ));
+                }
+                columns.push(attr.clone());
+            }
+            columns
+        }
+        None => {
+            let types: Vec<&NodeType> = catalog
+                .node_types
+                .values()
+                .filter(|nt| &nt.key_type == key_type)
+                .collect();
+            compiled
+                .attr_ids
+                .iter()
+                .filter(|(attr, id)| {
+                    is_vector(attr)
+                        && types.iter().any(|nt| {
+                            compiled
+                                .effective_attrs
+                                .get(&nt.key)
+                                .is_some_and(|mask| mask.test(usize::from(id.0)))
+                        })
+                })
+                .map(|(attr, _)| attr.clone())
+                .collect()
+        }
+    };
+    if columns.is_empty() {
+        return Err(bad_key(
+            format!(
+                "no vector attribute is effective for a node type that declares key type `{key_type}`"
+            ),
+            "shared_key cursor without columns".to_string(),
+        ));
+    }
+
+    // The filter: a well-formed key range, and value ranges on this cursor's
+    // own columns only.
+    if let Some((lo, hi)) = filter.k
+        && lo > hi
+    {
+        return Err(bad_key(
+            String::new(),
+            format!("k range {lo}..{hi} is empty"),
+        ));
+    }
+    let mut column_filters = Vec::with_capacity(columns.len());
+    for attr in &columns {
+        let value = filter.values.get(attr).cloned();
+        if let Some(range) = &value {
+            check_filter(
+                state,
+                attr,
+                &CursorFilter {
+                    k: None,
+                    value: Some(range.clone()),
+                },
+            )?;
+        }
+        column_filters.push(CursorFilter { k: filter.k, value });
+    }
+    for attr in filter.values.keys() {
+        if !columns.contains(attr) {
+            return Err(bad_key(
+                format!(
+                    "columns: {}",
+                    columns
+                        .iter()
+                        .map(Key::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                format!(
+                    "the filter names attribute `{attr}`, which is not a column of this cursor"
+                ),
+            ));
+        }
+    }
+    Ok(SharedPlan {
+        columns,
+        nodes,
+        column_filters,
+    })
+}
+
+/// The aligned row at `k`, or `None` when it does not pass the filter: a
+/// filtered attribute must have a cell in range there; any other may be
+/// absent.
+fn aligned_row(
+    buffer: &AlignedBuffer,
+    k: u64,
+    filter: &AlignedFilter,
+    columns: &[ColumnSchema],
+) -> Option<Vec<Option<AlignedCell>>> {
+    if filter.k.is_some_and(|(lo, hi)| !(lo..=hi).contains(&k)) {
+        return None;
+    }
+    let mut cells = Vec::with_capacity(buffer.cols.len());
+    for (col, runs) in buffer.cols.iter().enumerate() {
+        let found = runs.as_ref().and_then(|runs| {
+            runs.binary_search_by_key(&k, |(run_k, _, _)| *run_k)
+                .ok()
+                .map(|i| &runs[i])
+        });
+        let range = filter.values.get(&columns[col].attr);
+        match found {
+            Some((_, lsn, value)) => {
+                if range.is_some_and(|(lo, hi)| !value_in_range(value, lo, hi)) {
+                    return None;
+                }
+                cells.push(Some(AlignedCell {
+                    lsn: *lsn,
+                    value: value.clone(),
+                }));
+            }
+            None if range.is_some() => return None,
+            None => cells.push(None),
+        }
+    }
+    Some(cells)
+}
+
+/// A conservative in-memory size of an aligned row — the `bytes` half of a
+/// budget.
+fn aligned_row_bytes(cells: &[Option<AlignedCell>]) -> usize {
+    std::mem::size_of::<u32>()
+        + std::mem::size_of::<u64>()
+        + cells
+            .iter()
+            .map(|cell| match cell {
+                Some(cell) => value_bytes(&cell.value),
+                None => std::mem::size_of::<Option<AlignedCell>>(),
+            })
+            .sum::<usize>()
 }
 
 /// A filter must be well-formed: closed ranges over the column's own type.

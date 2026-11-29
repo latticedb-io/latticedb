@@ -12,9 +12,13 @@
 //!   is complete before it is journaled.
 //! - `apply` mutates. It trusts the journal: any error here is an invariant
 //!   failure after the sequencing point ([`TxError::Invariant`]).
+//! - Derived views (the declared IndexDefs, [`crate::index`]) follow the same
+//!   law: every mutation marks the node it touched, `end_unit` refreshes
+//!   exactly those, so replay rebuilds them identically.
 
 use crate::command::{Command, Reply};
 use crate::error::{KernelError, TxError, codes, invariant};
+use crate::index::IndexStore;
 use crate::records::{Author, Record, RecordData};
 use lattice_core::arrays::GraphArrays;
 use lattice_core::ids::{EdgeId, GraphId, KeyIndex, Lsn, NodeId, NodeIdSpace};
@@ -137,6 +141,12 @@ pub struct EngineState {
     /// Vertices the last applied ACTION creates, in order — the
     /// engine-authored `ADD_VERTEX` records that follow it must match exactly.
     engine_spawns: VecDeque<(Option<u32>, Key)>,
+    /// Views of the declared IndexDefs — derived, rebuilt by the same
+    /// mutation path that replay runs.
+    indices: IndexStore,
+    /// Nodes the unit so far changed (structure, state or cells); their index
+    /// entries are re-derived when the unit ends.
+    touched: BTreeSet<u32>,
 }
 
 impl EngineState {
@@ -167,6 +177,8 @@ impl EngineState {
             pending: Vec::new(),
             enabled_before: BTreeMap::new(),
             engine_spawns: VecDeque::new(),
+            indices: IndexStore::default(),
+            touched: BTreeSet::new(),
         })
     }
 
@@ -185,6 +197,24 @@ impl EngineState {
     /// The staging tail (read-only view for column reads).
     pub fn staging(&self) -> &Staging {
         &self.staging
+    }
+
+    /// The views of the declared IndexDefs (SPEC-01 §12).
+    pub fn indices(&self) -> &IndexStore {
+        &self.indices
+    }
+
+    /// Rebuild every declared IndexDef view from the state. The kernel calls
+    /// it at open, once the cells are loaded; every applied schema txn calls
+    /// it too. It is also the explicit rebuild an operator can ask for.
+    pub fn rebuild_indices(&mut self) -> Result<(), TxError> {
+        self.indices
+            .rebuild(&self.prop.machine, &self.schema.catalog)
+    }
+
+    /// The node's index entries are stale: re-derive them when the unit ends.
+    fn touch(&mut self, node: NodeId) {
+        self.touched.insert(node.0);
     }
 
     /// Checkpoint done: everything staged now lives in parts.
@@ -1101,8 +1131,13 @@ impl EngineState {
     }
 
     /// After quiesce: emit `Enabled` events for every transition whose
-    /// enabled-ness flipped on a touched node.
+    /// enabled-ness flipped on a touched node, and bring the IndexDef views
+    /// of every node the unit changed back in step.
     pub fn end_unit(&mut self) -> Result<(), TxError> {
+        let touched = std::mem::take(&mut self.touched);
+        for node in &touched {
+            self.indices.refresh(*node, &self.prop.machine);
+        }
         let mut nodes: BTreeSet<NodeId> = self.enabled_before.keys().copied().collect();
         nodes.extend(
             self.pending
@@ -1156,6 +1191,7 @@ impl EngineState {
                 target, transition, ..
             } = d
             {
+                self.touch(target);
                 self.pending.push(Event {
                     kind: EventKind::Action,
                     node: target,
@@ -1164,6 +1200,7 @@ impl EngineState {
                 });
                 self.pending.push(Event::simple(EventKind::State, target));
             } else if let Derivation::Mirrored { target, .. } = d {
+                self.touch(target);
                 self.pending.push(Event::simple(EventKind::State, target));
             }
         }
@@ -1227,6 +1264,7 @@ impl EngineState {
                 // Cells die with their node — in the store and in staging.
                 self.prop.machine.drop_cells(node);
                 self.staging.retain(|(n, _), _| *n != node.0);
+                self.touch(node);
                 self.pending.push(Event::simple(EventKind::Struct, node));
             }
             RecordData::AddEdge {
@@ -1373,6 +1411,7 @@ impl EngineState {
 
     fn mark_state(&mut self, node: NodeId) {
         self.prop.mark_state(node);
+        self.touch(node);
         self.pending.push(Event::simple(EventKind::State, node));
     }
 
@@ -1402,6 +1441,7 @@ impl EngineState {
             .entry((node.0, attr_id.0))
             .or_default()
             .insert(k, (lsn, value));
+        self.touch(node);
         if first {
             let count = self
                 .prop
@@ -1463,6 +1503,9 @@ impl EngineState {
             .commit(ops)
             .map_err(|e| invariant(format!("committed schema txn rejected on apply: {e}")))?;
         self.recompile()?;
+        // A schema txn may declare or drop an IndexDef, and may re-key what
+        // a view is built over: nothing is carried across the epoch.
+        self.rebuild_indices()?;
         Ok(epoch)
     }
 

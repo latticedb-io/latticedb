@@ -125,8 +125,19 @@ T-202 had derived it from the key's trailing digits — fixed).
 | `type_scan` | the nodes of one node type | [D] P14 index list, SPEC-01 §12 |
 | `by_state` | nodes of one type in one state — IndexDef `{type_key}` | [S] SPEC-01 §12 |
 | `attr_presence` | nodes holding at least one cell of an attribute — IndexDef `{attr}` | [S] SPEC-01 §12 |
-| `set_presence` | nodes whose types reference an attribute set — IndexDef `{set_key}` | [S] SPEC-01 §12 |
+| `set_presence` | nodes whose types reference an attribute set — IndexDef `{set_key}`. A type references the sets it declares AND the sets it inherits up the type forest: §11 gives a node the parent type's sets too, and the index answers "all nodes with name/description/author" — a child node has those attributes | [S] SPEC-01 §12; inheritance [D] from SPEC-01 §11 |
 | **`shared_key`** | **not a node set — the KEY.** The vectors that share a key: all vectors of a node (one axis), and across nodes the vectors of nodes whose types declare the same KeyType | [D] SPEC-01 §6, P14 / D-10.4; confirmed by the owner 2026-11-28 |
+
+**An IndexDef view is derived state, like every other view [S].** "Declared, rebuildable
+derived views (never journaled) … Drop/recreate is safe anytime; rebuild source = journal"
+(SPEC-01 §12); MANIFEST §5 groups "secondary indices and compiled masks = derived views".
+In the kernel [D]: a declared IndexDef is materialized as a node set, refreshed by the
+one mutation path for the nodes a unit touched, rebuilt in full at open (after the cells
+are loaded) and after every schema txn — so a view rebuilt from the journal equals the
+live one by construction. It is not persisted in v1 (ED-32, the ED-10 precedent): there
+are no index bytes to corrupt. A `by_state` / `attr_presence` / `set_presence` selector
+is answered from the view of a declared IndexDef when there is one and by scan otherwise
+— the scan is the definition, the view its materialization, and both are one answer.
 
 **The `shared_key` cursor returns key-aligned cells [D].** It is the `merge-join-on-key`
 kernel applied to the vectors that share a key: it aligns those vectors on
@@ -134,13 +145,41 @@ kernel applied to the vectors that share a key: it aligns those vectors on
 `(node, k) → {attribute: value}`, absent where an attribute has no cell — for one node,
 or for several nodes that share the KeyType, combined in `(node_id, k)` order.
 
+**What the `shared_key` cursor concretely is [S] SPEC-02 §12.12, with [D] readings:**
+
+- Parameters [S]: `key_type`, an optional attribute list, a node scope, a filter, and
+  `order` — `asc` by `(node_id, k)` only in v1. Several nodes sharing a KeyType,
+  including a chain of sibling segments, are combined in `(node_id, k)` order.
+- Nodes [S]: `key_type` selects every live node whose type declares it. The scope
+  (`node` | `subtree` | every node of the key type) NARROWS that set, never widens it
+  [D]: a subtree member of another key type is not selected, and a `node` scope naming a
+  node of another key type is a refusal, not an empty answer.
+- Columns [D]: an explicit list is taken as given and must name vector attributes — the
+  cursor aligns vectors; scalars sit at k = 0 and are read by `NODE_READ` / `SNAPSHOT`.
+  The default list is the union of the vector attributes EFFECTIVE over the selected
+  nodes' types, in attribute-key order — one batch schema for every node (WPT-8.3 "schema
+  stable across batches"), so an attribute a node's type lacks is simply absent in its
+  rows.
+- Rows [D]: every `k` at which at least one selected vector of the node has a cell; a
+  vector with no cell there reads ABSENT (§3 "aligned cells"). A `k_skip` hole has no
+  row. LSNs come with the cells.
+- Filter [D]: "a filter" has no form of its own in the DEC; the kernel's cursor filter
+  is T-314's (an inclusive `k` range; an inclusive value range) and with several columns
+  the value range is named per attribute. A row matches when its `k` is in range and
+  every filtered attribute has a cell in range at that `k`. With one attribute this is
+  exactly the single-attribute cursor — its one-column case.
+- Order [S]: one ascending `(node_id, k)` sequence over every node in scope, whatever
+  graphs they live in.
+
 The other kernels [D]: `latest-per-node` = the cell with the greatest `k` of an
 attribute, per node; `top-k` = the greatest/least `k` cells; `aggregate` = over one
 attribute's cells; `merge-join-on-key` also aligns vectors of DIFFERENT nodes on equal
 `k` (nodes sharing a KeyType).
 
-**[O]:** the `shared_key` cursor's parameters (SQ-13); `order` and `window` parameters
-of `CURSOR_OPEN` (SQ-33).
+**Decided:** the `shared_key` cursor's parameters (SQ-13 → SPEC-02 §12.12). **[O]:**
+the Arrow field types and `order` / `window` of `CURSOR_OPEN` (SQ-33 — the kernel shapes
+a wire schema is derived from are pinned by T-315); where a persisted index image would
+live, which SGT-12.2 presupposes (SQ-53).
 
 ## 6. Write classes and state [S]
 
@@ -212,7 +251,7 @@ Concepts implemented or described from their NAME instead of from the contract:
 | Where | The guess | Why it was wrong | Corrected |
 |---|---|---|---|
 | T-313 row append | next `k` computed per **table set** | the counter is per **node** — one axis (§3) | fixed; test `one_key_axis_per_node_spans_every_table_set`; ED-29 |
-| T-314 selector | `shared_key` = "nodes whose scalar attribute equals a value" | `shared_key` selects the vectors sharing a node key (§5) | removed from the kernel; SQ-13 rewritten; lands in T-315 after confirmation |
+| T-314 selector | `shared_key` = "nodes whose scalar attribute equals a value" | `shared_key` selects the vectors sharing a node key (§5) | removed from the kernel; SQ-13 rewritten; delivered by T-315 as `Read::SharedCursorOpen` (parameters SPEC-02 §12.12) |
 | T-314 model doc | described the node as "a table" | the contract uses the relational words only as an analogy for `k` (§3) | wording corrected 2026-11-28 (owner) |
 | T-308 wire codec | `SharedKey { key: String }` — a node-set selector with one string | same misreading, one layer up | ED-30; T-319 re-points the wire onto the kernel |
 | T-202 engine | a record field's position = the digits at the end of its key | the spec: position = declaration order | SQ-17 |
