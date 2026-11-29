@@ -209,6 +209,19 @@ expensive to retrofit:
 
 ## 7. Decisions and research tasks
 
+### 7.0 What "lifting the materialized-view non-goal" means
+
+A **non-goal** is something the v1 contract deliberately does not build — MANIFEST §4,
+"Do not build". One of them: "No materialized rollups / continuous aggregates in v1
+(parked: future computed-attribute kind)". A **materialized view** is data derived from
+other data but *stored*, and kept up to date whenever its source changes. The OLAP graph
+of proposal 5 — the attributes of OLTP nodes recorded as long vectors in another graph —
+is exactly that: a stored, continuously updated derivation. So the contract as written
+says "do not build this in v1". "Lifting the non-goal" means making it allowed on
+purpose: a decision entry (MANIFEST §10 + the owning spec) approved by the architect
+pair, instead of the feature drifting in. It was parked for complexity, not impossibility:
+nothing technical blocks it in M6; it only has to be decided.
+
 ### 7.1 Decided by the owner (2026-11-28)
 
 - **Scale targets (SQ-43)** — the proposed numbers stand, and they are **database
