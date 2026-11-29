@@ -394,3 +394,33 @@ are never exposed here.
     (`asc` by `(node_id, k)` only in v1). It returns, per `k`, the cells of all selected
     vectors. Several nodes sharing a KeyType — including a chain of sibling segments — are
     combined in `(node_id, k)` order.
+13. **Read shapes — DEC (2026-11-29, architect pair — researched on the T-315 pass (BACKLOG SQ-33), owner's go-ahead).** (a) *Order.* Every cursor kind returns ONE
+    ascending `(node_id, k)` sequence over every graph. v1 has no `order` field: a
+    `CURSOR_OPEN` that carries one is `INVALID_KEY` ("only ascending exists in v1"); the
+    field is reserved for a minor version. (b) *Window.* `window` is a SIZE, as §6 and §10
+    use the word: `CURSOR_OPEN.window = {rows?, bytes?}` is the largest page the cursor
+    returns, defaulting to the profile's cursor window (§10 `network`). `CURSOR_FETCH.budget`
+    is the per-fetch allowance — what the client's credits permit now: omitted → the
+    window; larger than the window → `LIMIT_EXCEEDED`, never a silent clamp. (c) *Arrow
+    fields* (nullable unless marked): `node_id` UInt32 (not null) · `k` UInt64 (not null) ·
+    Bool → Boolean · I64 → Int64 · F64 → Float64 · Decimal(p,s) → Decimal128(p,s) · String →
+    Utf8 · Bytes → Binary · Timestamp → Timestamp(Microsecond, no timezone) · Duration →
+    Duration(Microsecond) · NodeRef → UInt32 · enum → Dictionary<UInt8, Utf8> whose
+    dictionary is the enum type's values in declaration order (a cell stores the dictionary
+    index) · record → Struct of its fields in declaration order (SPEC-01 DEC-02), each with
+    its own validity. A column batch is `node_id`, `k`, one field per attribute; a
+    `shared_key` batch is `node_id`, `k`, one field per selected attribute in the cursor's
+    column order, absent = null; a snapshot is three record batches in one DATA_ARROW frame
+    — nodes, edges, scalars — keyed by `node_id`. Schema metadata: `latticedb.kind`,
+    `latticedb.key_type`. LSN is not a wire column in v1 (it stays in the kernel API; a minor
+    version may add it). The kernel already returns these shapes
+    (`lattice_tx::{Batch, AlignedBatch, GraphView}`); the wire encoding is T-319, the
+    payloads T-406.
+14. **Cursor kernels — DEC (2026-11-29, architect pair — found on the T-315 research pass (BACKLOG SQ-54), owner's go-ahead).** The closed kernel set (MANIFEST P14, D-10.4) gets its
+    request surface: `CURSOR_OPEN` and MCP `query` (SPEC-04 §4) take an optional `kernel` —
+    `latest_per_node` (the cell with the greatest `k` per node), `top_k {k, direction:
+    greatest | least}` (the k greatest / least cells per node), `aggregate {fn: sum | avg |
+    min | max | count | first | latest}` (one value per node) — over the same batches;
+    omitted = `scan` + `filter`, as today. Additive (a minor version).
+    `graph_snapshot.cells_head` (SPEC-04 §4) is `latest_per_node` with a preview size.
+    Implementation: T-321.

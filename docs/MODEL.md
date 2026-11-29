@@ -178,9 +178,19 @@ attribute's cells; `merge-join-on-key` also aligns vectors of DIFFERENT nodes on
 `k` (nodes sharing a KeyType).
 
 **Decided:** the `shared_key` cursor's parameters (SQ-13 → SPEC-02 §12.12); that no index
-image is persisted in v1 (SQ-53 → DEC-09, SPEC-01 §19). **[O]:** the Arrow field types and
-`order` / `window` of `CURSOR_OPEN` (SQ-33 — the kernel shapes a wire schema is derived
-from are pinned by T-315).
+image is persisted in v1 (SQ-53 → DEC-09, SPEC-01 §19); the read shapes (SQ-33 → SPEC-02
+§12.13): every cursor kind returns ONE ascending `(node_id, k)` sequence over every graph,
+v1 has no `order` field, `window` is the largest page a cursor returns and `budget` the
+per-fetch allowance, and the Arrow fields follow `read::type_name` (enum → dictionary,
+record → struct, absent → null). The kernel set's request surface is an optional `kernel`
+parameter on `CURSOR_OPEN` and MCP `query` (SQ-54 → SPEC-02 §12.14; implementation T-321).
+
+**One lazy reader per cursor [D].** A cursor keeps, per (column, graph), where its reader
+stopped — the part it read, the next run, the first staging key not yet examined — and a
+fetch continues from there; nothing is re-read from the start of a column. The reader
+object borrows the part and the staging tail, which the kernel mutates between fetches,
+so its STATE lives in the cursor and is re-attached per fetch; only a part replaced by a
+checkpoint makes a stream seek again.
 
 ## 6. Write classes and state [S]
 

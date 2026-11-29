@@ -68,7 +68,8 @@ corrected 2026-11-28 from the crate manifests and test imports — Supervisor ve
 > through the full CLI before the listeners; T-311/T-312 (Kotlin SDK, MCP gateway) moved to
 > M4. T-301–T-310 were accepted at codec/unit level against fakes (BACKLOG ED-12); the
 > kernel-level and socket-level forms are completed by T-313–T-320. Execution order =
-> ID order.
+> ID order — with one stated exception: T-321 runs between T-318 and T-319 (owner,
+> 2026-11-29), because T-319 encodes its wire form.
 
 | ID | Task | Spec refs | Acceptance | Deps | Status |
 |---|---|---|---|---|---|
@@ -84,10 +85,11 @@ corrected 2026-11-28 from the crate manifests and test imports — Supervisor ve
 | T-310 | Concurrent subtree-locked writers + sequencer | ARCH §8 | confluence under parallel load; WPT-5.1 parallel variant | T-307 | done (in-memory fact path replaced by the durable kernel in T-313; its 5 tests ported) |
 | T-313 | **Kernel assembly**: library-mode database — create/open/recover/checkpoint/close; write path validate → U-lock → sequencer → durable journal → apply → propagation → quiesce → watches; full fact set (structure incl. edges, attributes incl. row append, actions, schema txns, grants); multi-command txns | ARCH §5.1, §5.3, §8; SPEC-02 §5; SPEC-03 §1 (D2), §3, §6; SPEC-01 §9, §16 | WPT-5.2, WPT-7.1, WPT-7.3, WPT-7.4 (kernel forms); SGT-1.1, SGT-3.3, SGT-9.2, SGT-9.5 (kernel / journal forms); SFT-1.1 (kernel form: live = replay, 3 fresh copies); SFT-3.1; SFT-6.4 | T-104–T-110, T-202–T-208, T-310 | review (Supervisor, deferred to V1 gate) — tests: `lattice-tx` kernel_write_path, kernel_recovery, records_golden, parallel_confluence |
 | T-314 | **Kernel read path**: snapshot (epoch-consistent, at_epoch), node read, cursors over arrays/parts, blockers, history | ARCH §5.2; SPEC-02 §8; SPEC-01 §6 | WPT-8.1–8.4 (kernel forms); SGT-6.2; SFT-4.3 (kernel form) | T-313, T-206 | review (Supervisor, deferred to V1 gate) — tests: `lattice-tx` kernel_read_path |
-| T-315 | **Secondary indices + key-aligned cursor**: IndexDef views (by_state, attr_presence, set_presence) — rebuildable from the journal; index-backed cursor selectors replace T-314's scans; the `shared_key` key-aligned cursor (vectors sharing a node key fetched as records — `docs/MODEL.md` §5; parameters SQ-13) | SPEC-01 §6, §12; ARCH §5.2; SPEC-02 §8, §12.12 | SGT-12.1, SGT-12.2, SGT-6.1 (aligned form) | T-314, SQ-13 (decided: SPEC-02 §12.12) | review (Supervisor, deferred to V1 gate) — tests: `lattice-tx` kernel_indices, shared_key_cursor, guard_arming |
+| T-315 | **Secondary indices + key-aligned cursor**: IndexDef views (by_state, attr_presence, set_presence) — rebuildable from the journal; index-backed cursor selectors replace T-314's scans; the `shared_key` key-aligned cursor (vectors sharing a node key fetched as records — `docs/MODEL.md` §5; parameters SQ-13) | SPEC-01 §6, §12; ARCH §5.2; SPEC-02 §8, §12.12 | SGT-12.1, SGT-12.2, SGT-6.1 (aligned form) | T-314, SQ-13 (decided: SPEC-02 §12.12) | review (Supervisor, deferred to V1 gate) — tests: `lattice-tx` kernel_indices, shared_key_cursor, cursor_readers, guard_arming |
 | T-316 | **Full CLI** (`latticedb-cli`, library mode): admin ops + the SPEC-02 §7–§10 command registry + schema plan/apply + bundles | ARCH §2, §13; SPEC-02 §7–§10; SPEC-01 §16–§17; SPEC-03 §7 | CLI-driven end-to-end on the real binary: SGT-17.1–17.3; SGT-16.3; WPT-7.1, WPT-7.3, WPT-7.4; WPT-8.2; restart/replay identity | T-313, T-314, T-315 | pending |
 | T-317 | **Kernel semantics completion I — attributes & key axis**: enum/record lifecycle, sparse axis, monotone guard, predicate whitelist, tightening, replay across epochs | SPEC-01 §1, §3–§7, §13, §16 | SGT-4.1–4.3, 5.2, 5.4, 6.1, 6.3, 6.4, 7.1, 7.3, 13.1, 16.4, 16.5 | T-313, T-314 | pending |
 | T-318 | **Kernel semantics completion II — authorization, aggregation, graph edges**: R11 scope checks + grants, children_state aggregation, cross-graph dependency edges | SPEC-01 §13–§15; SPEC-02 §7 | SGT-13.4, 14.1–14.3, 15.1, 15.2; WPT-7.5 | T-317 | pending |
+| T-321 | **Cursor kernels**: `latest_per_node`, `top_k`, `aggregate` over the cursor batches the kernel already produces; `cells_head` maps onto `latest_per_node` | MANIFEST P14; ARCH §5.2; D-10.4; SPEC-02 §8, §12.14; SPEC-04 §4 | MCT-4.3 (kernel form); parity: `latest_per_node` = the last cell of a column cursor per node, `top_k`/`aggregate` = a fold over the drained cursor, on parts ⊕ staging and across a checkpoint | T-315 | pending — runs between T-318 and T-319 (ID-order exception, owner 2026-11-29) |
 | T-319 | **Listeners**: UDS + TCP data plane, session manager, Host `serve` | ARCH §2, §8; SPEC-02 §1–§6 | WPT-1.1; WPT-2.1, 2.2; WPT-3.2–3.4; WPT-4.1–4.2; WPT-5.3–5.6; WPT-10.1, 10.2 | T-301–T-306, T-313, T-314, BACKLOG SQ-04 DEC | pending |
 | T-320 | **WPT socket-level integration pass** over live connections | SPEC-02 §2–§10 (integration-level tables) | WPT-2.3, 5.1–5.2, 6.1–6.2, 7.1–7.5, 8.1–8.4, 9.1, 9.3, 10.3, 10.6; closes ED-02, ED-12, ED-13 | T-319, T-307–T-309 | pending |
 
@@ -261,6 +263,16 @@ column; `set_presence` counts inherited sets; the scope only narrows.
 SPEC-03; SQ-33 — the kernel shapes are pinned, Arrow types / `window` are the owner's;
 ED-33 — T-314's column cursor read staged cells once per graph (fixed here, regression
 test verified by mutation); ED-34 — a GUARD armed after its condition holds waits.
+
+**Follow-ups (2026-11-29, owner-approved research pass; one commit each):** DEC-09 —
+SGT-12.2 reworded to the derived-view fact (SQ-53 closed; `kernel.index_rebuilt` logged);
+DEC-10 + ED-34 fix — a GUARD / MIRROR is evaluated when the edge is asserted and on every
+later input change (`guard_arming.rs`, 5 tests); ED-33 — every cursor is one set of aligned
+columns read by ONE lazy reader per stream whose state lives in the cursor: column cursors
+are in the same `(node_id, k)` sequence as `shared_key`, nothing is re-read per fetch
+(`cursor_readers.rs`, 3 tests); ED-35 — grant / revoke-only schema txns skip the IndexDef
+rebuild; DEC-13 / DEC-14 (SPEC-02 §12.13–14) — read shapes and the cursor-kernel
+parameter; T-321 opened. Before DEC-09 the corrupt-bytes half of SGT-12.2 was open.
 
 **Testing note.** Both suites were mutation-checked: 21 deliberate breaks of the index
 maintenance, the merge, the filters, the pushdown and the scope logic each fail at least

@@ -8,26 +8,29 @@ M0–M2 tagged. M3 in progress under the re-cut order (MANIFEST §10 "Sequence r
 2026-11-28): core first, then listeners, external surfaces last.
 
 - **T-313 kernel assembly — `review`** (committed `04342fd`, pushed).
-- **T-314 kernel read path — `review`** (committed and pushed after T-313; see
-  `git log`). The database now reads as well as it writes in library mode:
-  snapshot / time travel / node read / cursors over parts ⊕ staging / blockers /
-  history.
-- **T-315 indices + `shared_key` cursor — `review` (2026-11-29, committed; the owner
-  approved the research-pass proposals — follow-ups land as their own commits).** Declared
-  IndexDef views are maintained by the mutation path and served to `by_state` /
-  `attr_presence` / `set_presence` selectors (scan as fallback, same answer); the
-  key-aligned cursor `Read::SharedCursorOpen` spans several nodes sharing a KeyType and
-  several vectors at once. Whole workspace: **294 tests green, `cargo fmt --check` clean,
+- **T-314 kernel read path — `review`** (committed and pushed after T-313).
+- **T-315 indices + `shared_key` cursor — `review`, COMMITTED, not pushed** (owner
+  approved the research pass on 2026-11-29):
+  - `93ac4e0` T-315 as delivered (IndexDef views, `shared_key`, ED-33a fix).
+  - `d145317` DEC-09 (SGT-12.2 reworded; `kernel.index_rebuilt`) + DEC-10 (GUARD/MIRROR
+    evaluated at assertion and on every later input change — ED-34 fixed).
+  - `ce16c5f` one lazy reader per cursor: column cursors ride the `(node_id, k)` reader,
+    reader STATE lives in the cursor, a checkpoint re-seeks by binary search (ED-33).
+  - `ac3dfe8` + `b6e765a` grant/revoke-only schema txns skip the IndexDef rebuild (ED-35).
+  - the ledger commit after that: DEC-13/14 (SPEC-02 §12.13–14: read shapes, cursor
+    kernels), T-321 opened between T-318 and T-319.
+  Whole workspace at `b6e765a`: **303 tests green, `cargo fmt --check` clean,
   `cargo clippy --workspace --all-targets -- -D warnings` clean.**
+  Tests: `lattice-tx` kernel_indices (8), shared_key_cursor (8), cursor_readers (3),
+  guard_arming (5).
 
-All three wait for the Supervisor (deferred to the V1 gate).
+All three tasks wait for the Supervisor (deferred to the V1 gate).
 
-**Model re-read (owner-mandated, 2026-11-28):** `docs/MODEL.md` is required reading
-(AGENTS rules 10, 11: a name is not a definition; [S]/[D]/[O] labels; guess audit §11).
-Fixed two name-based guesses (ED-29 row-append key axis, ED-30 `shared_key`). Second
-pass after the owner's review: a node is NOT a table — relational words are an analogy
-for `k`; a scalar is one value stored internally as the k = 0 cell. Full gap audit M1–M5:
-39 open decisions queued in BACKLOG (TASKS.md "Gap audit").
+**Session lessons (2026-11-29, the hard way):** `timeout` takes SECONDS — never give a
+check more than it needs, and never pipe a long run through `rg | head` (nothing shows
+until the end). Every test drain loop is bounded now (a regression fails, it does not
+hang). A mutation that hangs a test IS a caught mutation — record it, do not re-run it.
+Gate a commit on clippy's exit status explicitly (`; rc=$?; if …`), not on a pipeline.
 
 ## Decided this session (2026-11-28)
 
@@ -57,39 +60,22 @@ record), SQ-31, SQ-07, SQ-32–33, SQ-04/05/10, and the M4/M5 rows.
 The next session reads the queue top-down and keeps deciding; every DEC goes into its SQ
 entry + the owning spec + `docs/MODEL.md`.
 
-## Next (in order = TASKS.md M3 ID order)
+## Next (in order = TASKS.md M3 ID order, one exception)
 
 1. **T-316 full CLI** (`latticedb-cli`, library mode) — rule-10 re-read first: ARCH §2,
-   §13; SPEC-02 §7–§10; SPEC-01 §16–§17; SPEC-03 §7; SQ-26 (checkpoint policy), SQ-25
-   (zstd ON), SQ-22 (subjects), SQ-31 (CLI command set) are its open queue rows; ED-31
-   asks for `observability.log_dest` / `log_format` in the config registry. The CLI maps
-   onto `lattice_tx::{Command, Read}` — including `Read::SharedCursorOpen`.
-2. T-317 / T-318 kernel semantics completion (incl. DEC-06, the schema ops DEC-07/08,
-   journal time SPEC-03 §9.12, ED-34 GUARD-at-link) → T-319 listeners (re-points the
-   wire cursor kinds onto the kernel: `Selection`, `AlignedBatch`) → T-320 WPT pass.
-
-## T-315 notes (for whoever reviews or continues)
-
-**Indices** (`crates/lattice-tx/src/index.rs`): one membership rule (`IndexStore::refresh`
-per node), two triggers — `EngineState` marks touched nodes on its one mutation path and
-`end_unit` refreshes them; `rebuild` is the same rule over every node, run at open (in
-`load()`, after parts → cells), after every applied schema txn (`apply_schema_ops`) and on
-request (`Kernel::rebuild_indices`). The state digest (`tests/common::digest`) includes
-the views, so the replay oracle covers them. `select_nodes_from` returns
-`Selection::{Index, Scan, EveryLive}`; `Kernel::index_stats` counts the two paths.
-Not persisted (ED-32) — SGT-12.2's corrupt-bytes half is open until SQ-53 is decided.
-
-**`shared_key` cursor** (`kernel.rs`: `shared_cursor_open`, `plan_shared`,
-`next_aligned_node`, `stream_aligned`): `Cursor` is now `{session, body: Column |
-Aligned, last_touch_us}`; `ColumnReader::new` takes `arrays` + `graph` (ED-33 fix) and
-has `peek_node`. Two-phase read per node: value-filtered columns first, then the rest
-only if the node has a row. The [D] readings (default columns, row set, filter form,
-inherited sets, scope narrows) are in `docs/MODEL.md` §5 and SQ-13 — the owner may
-overturn any of them; each is one place in `plan_shared` / `index.rs`.
-
-**Tests:** `lattice-tx` `kernel_indices.rs` (6) + `shared_key_cursor.rs` (8). Both were
-mutation-checked (21 breaks, each caught); when re-running such a check under zsh remember
-it does not word-split `$VAR` commands.
+   §13; SPEC-02 §7–§10; SPEC-01 §16–§17; SPEC-03 §7. Its open queue rows need the owner's
+   decision before the parts they govern are built (researched recommendations next):
+   SQ-26 (checkpoint / merge policy), SQ-25 (zstd ON), SQ-22 (who creates subjects),
+   SQ-31 (CLI command set and output). ED-31 asks for `observability.log_dest` /
+   `log_format` in the config registry; SQ-33 adds the two `network` cursor-window
+   parameters (page rows / bytes). The CLI maps onto `lattice_tx::{Command, Read}` —
+   every cursor kind is `(node_id, k)`-ordered and shares one reader.
+2. T-317 / T-318 kernel semantics completion (DEC-06, DEC-07/08, journal time SPEC-03
+   §9.12; T-317's lag path must honour DEC-10's arming rule) → **T-321 cursor kernels**
+   (SPEC-02 §12.14) → T-319 listeners (wire re-pointed onto the kernel: `Selection`,
+   `AlignedBatch`, `window` / `budget` per §12.13) → T-320 WPT pass.
+3. Later: T-406 Arrow payloads per §12.13; T-501 the per-op IndexDef rebuild with
+   evidence; BL-03 (a persisted index image) only if its trigger fires.
 
 ## T-313 notes (for whoever reviews or continues)
 

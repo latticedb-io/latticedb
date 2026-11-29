@@ -79,7 +79,7 @@ plus a `.checkpoint` — from memory).
 | 15 | SQ-29 | T-319 | one explicit txn per database, optimistic commit | DECIDED — SPEC-02 §12.10 |
 | 16 | SQ-30 | T-319 | watch buffer drops oldest vs "never drops" | per-subscriber credit-bounded queues |
 | 17 | SQ-13 | T-315 | `shared_key` cursor parameters | DECIDED — SPEC-02 §12.12 |
-| 18 | SQ-33 | T-319, T-406 | Arrow schemas, `order`, `window` undefined | RESEARCHED 2026-11-29 — `window` = page size (the spec's own words), `order` = asc only, Arrow field table in the entry; DEC lands with T-319 |
+| 18 | SQ-33 | T-319, T-406 | Arrow schemas, `order`, `window` undefined | DECIDED — SPEC-02 §12.13: one `(node_id, k)` order, no `order` field in v1, `window` = largest page / `budget` = per-fetch allowance, Arrow field table |
 | 19 | SQ-12 | T-315, SQ-43 | engine holds every cell in memory | decided by SQ-43 targets |
 | 20 | SQ-43 | SQ-12, M5 | no scale / performance targets | DECIDED 2026-11-28 — config with defaults, nothing hardcoded |
 | 21 | SQ-26 | T-316 | when checkpoints and merges run | explicit + one size trigger, synchronous |
@@ -106,7 +106,7 @@ plus a `.checkpoint` — from memory).
 | 42 | SQ-47, SQ-50, SQ-51, SQ-49 | M6 | LSN scope, placement metadata, id allocation, replication protocol | RESEARCH R-5, R-6 — first-pass recommendation in §7.2 |
 | 43 | SQ-46, SQ-48, SQ-52 | M6.5 | cross-shard effects; derived graphs; milestone | RESEARCH R-3, R-4 — first-pass recommendation in §7.2; cuts on the composition axis only (DECIDED) |
 | 44 | SQ-53 | T-315 review | SGT-12.2 corrupts "index bytes" — SPEC-03 has no index artifact | DECIDED — DEC-09: SGT-12.2 reworded to the derived-view fact; no index image in v1 (revisit trigger: BL-03) |
-| 45 | SQ-54 | T-319, T-312 | the kernels `aggregate`, `latest-per-node`, `top-k` have no task and no request surface | RESEARCHED 2026-11-29 — new M3 task before T-319 + a DEC adding the kernel parameter; recommendation in the entry |
+| 45 | SQ-54 | T-321 | the kernels `aggregate`, `latest-per-node`, `top-k` have no task and no request surface | DECIDED — SPEC-02 §12.14: optional `kernel` parameter; new task T-321 between T-318 and T-319 |
 
 
 **SQ-01 · RemoveAttribute op missing from the §16 registry · found T-209 ·
@@ -427,6 +427,8 @@ for every cursor kind in v1 (anything else `INVALID_KEY`); `window` = the key-ax
   indices are 8–64-bit integers into a shared dictionary; Struct fields are ordered and
   named; schema-level custom metadata exists; field nullability is part of the schema.
 
+**DECIDED 2026-11-29 — the DEC below is SPEC-02 §12.13 (landed now; wire at T-319).**
+
 **Proposed DEC (SPEC-02 §12.13) — to land with T-319.**
 - *Order.* Every cursor kind has ONE order, `(node_id, k)` ascending. `CURSOR_OPEN` carries
   no `order` field in v1; a frame that carries one is `INVALID_KEY` ("only asc exists").
@@ -594,7 +596,10 @@ order, window}` (SPEC-02 §8) and MCP `query {index, params, filter?, order?, bu
 (SPEC-04 §4) carry no kernel parameter; only `graph_snapshot.cells_head` ("the last N cells
 per vector", MCT-4.3 — T-312, M4) implies one. Consequence for SQ-33: without `latest-per-node`
 / `top-k`, "give me the latest N" has no contract-conform answer, which is the real reason a
-descending `order` gets asked for. **Recommendation:** a DEC adding an optional, additive
+descending `order` gets asked for. **DECIDED 2026-11-29 (SPEC-02 §12.14):** an optional, additive `kernel` parameter
+(`latest_per_node` | `top_k` | `aggregate`) on `CURSOR_OPEN` and MCP `query`; new task
+T-321, scheduled between T-318 and T-319 (owner-approved ID-order exception). The entry's
+original recommendation, kept for the record: a DEC adding an optional, additive
 kernel parameter to both surfaces — `CURSOR_OPEN {…, kernel?: latest_per_node | top_k |
 aggregate, k?: u32, direction?: greatest | least, aggregate?: sum | avg | min | max | count |
 first | latest}` over the same batches — and a new M3 task **T-321 "Cursor kernels"** that

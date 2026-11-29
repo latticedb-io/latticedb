@@ -201,3 +201,6 @@ concurrent subscriptions per session: 16.
    classification).
 6. **Event payloads carry references, not values** (fetch-on-read) — APPROVED (context
    firewall).
+7. **`query` takes the optional `kernel` parameter — DEC (2026-11-29, SPEC-02 §12.14):**
+   `latest_per_node` | `top_k` | `aggregate`, additive; `cells_head` is `latest_per_node`.
+   Implementation: T-321.
