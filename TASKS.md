@@ -255,3 +255,11 @@ them today: `kernel.created/opened/checkpoint/poisoned`, `storage.torn_tail_drop
 `latticedb` `logging.rs`, `lattice-tx` `kernel_recovery.rs` (torn tail),
 `lattice-wire` `security_log.rs` (audit channel + no-secrets law). Remaining: ED-31.
 
+### Queue progress (2026-11-28)
+
+Decided and recorded (SPEC-01 §19 DEC-02…06, SPEC-03 §9.10–11, SPEC-02 §12.10–11): SQ-11,
+14, 15, 16, 17, 18 (in principle), 19 (in principle), 20 (in principle), 23, 24, 28, 29, 42.
+Fixed with tests: SQ-17 (record field position), SQ-23 (journal record limit on write +
+`journal_max_record_bytes`), SQ-24 (`DropGraph` with live nodes). Logging delivered
+(ARCHITECTURE §12.1). Implementation of DEC-06 is scheduled in T-317 / T-318.
+

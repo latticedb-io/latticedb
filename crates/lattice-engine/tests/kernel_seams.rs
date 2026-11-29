@@ -481,3 +481,157 @@ fn drop_cells_removes_exactly_that_nodes_cells() {
     );
     assert_eq!(machine.latest_cell(a, &key("title")), None);
 }
+
+/// SQ-17: a record field's position is its DECLARATION order in the record
+/// type — never the digits at the end of its key. A record whose fields carry
+/// no numeric suffix (`count`, `note`) must still match predicates.
+#[test]
+fn record_fields_are_addressed_by_declaration_order() {
+    let mut schema = SchemaState::new(Catalog::fresh());
+    let attr_record = |k: &str, record: &str| {
+        SchemaOp::CreateAttribute(AttributeDef {
+            key: key(k),
+            attr_type: AttrType::Record(key(record)),
+            required: false,
+            default: None,
+            codec_override: None,
+            monotonicity: Monotonicity::None,
+            write_scope: None,
+        })
+    };
+    let ops = vec![
+        SchemaOp::CreateKeyType(KeyTypeDef {
+            key: key("ordinal"),
+            density: Density::Dense,
+            axis: AxisKind::Ordinal,
+        }),
+        SchemaOp::CreateStateModel(
+            StateModel::new(
+                key("flow"),
+                ModelClass::Finalizing,
+                vec![
+                    state("open", false, false),
+                    state("running", false, false),
+                    state("done", true, false),
+                    state("failed", false, true),
+                ],
+                key("open"),
+            )
+            .unwrap(),
+        ),
+        SchemaOp::CreateRecord(
+            RecordType::new(
+                key("ev"),
+                vec![
+                    (key("count"), ElemType::Scalar(ScalarType::I64)),
+                    (key("note"), ElemType::Scalar(ScalarType::String)),
+                ],
+            )
+            .unwrap(),
+        ),
+        attr_record("evidence", "ev"),
+        SchemaOp::CreateAttributeSet(AttributeSet {
+            key: key("meta"),
+            kind: SetKind::ScalarSet,
+            members: vec![key("evidence")],
+            write_scope: None,
+        }),
+        SchemaOp::CreateRule(NamedRule {
+            key: key("counted"),
+            form: PredicateForm::CellFieldCountGte {
+                attr: key("evidence"),
+                field: key("count"),
+                value: Value::I64(1),
+                min: 1,
+            },
+        }),
+        SchemaOp::CreateNodeType(NodeType {
+            key: key("doc"),
+            display_name: "Doc".into(),
+            parent_type: None,
+            state_model: key("flow"),
+            attribute_sets: vec![key("meta")],
+            key_type: key("ordinal"),
+            state_locks: vec![],
+        }),
+        transition("finish", vec![key("counted")], Vec::new()),
+        SchemaOp::AddTransition(
+            Transition::new(
+                key("give_up"),
+                key("flow"),
+                key("open"),
+                key("failed"),
+                Vec::new(),
+                vec![ActorClass::Human],
+                None,
+                TransitionTiming::default(),
+                Vec::new(),
+            )
+            .unwrap(),
+        ),
+        SchemaOp::AddTransition(
+            Transition::new(
+                key("conclude"),
+                key("flow"),
+                key("running"),
+                key("done"),
+                Vec::new(),
+                vec![ActorClass::Human],
+                None,
+                TransitionTiming::default(),
+                Vec::new(),
+            )
+            .unwrap(),
+        ),
+    ];
+    schema.commit(ops).expect("fixture schema");
+    let compiled = compile(&schema.catalog).expect("compiles");
+    let codes = schema.node_type_codes();
+    let mut machine = Machine::with_type_codes(
+        GraphArrays::new(NodeIdSpace::new()),
+        compiled,
+        &schema.catalog,
+        &codes,
+    );
+    let doc = machine
+        .arrays
+        .add_root(
+            lattice_core::ids::GraphId(0),
+            machine.node_type_code(&key("doc")).unwrap(),
+        )
+        .unwrap();
+    machine.initialize_node(doc).unwrap();
+    let record = |pairs: &[(usize, Value)]| {
+        Value::Record(lattice_core::value::RecordValue::from_pairs(pairs).unwrap())
+    };
+
+    // A record that does NOT set `count` (position 0 by declaration).
+    machine
+        .set_cell(
+            doc,
+            &key("evidence"),
+            lattice_core::ids::KeyIndex(0),
+            record(&[(1, Value::str("x").unwrap())]),
+            lattice_core::ids::Lsn(1),
+        )
+        .unwrap();
+    assert!(matches!(
+        machine.check_action(doc, &key("finish"), ActorClass::Human, None),
+        Err(DispatchError::RequirementsUnmet { .. })
+    ));
+    // `count` = 1 at its DECLARED position — the field key has no digits.
+    machine
+        .set_cell(
+            doc,
+            &key("evidence"),
+            lattice_core::ids::KeyIndex(0),
+            record(&[(0, Value::I64(1))]),
+            lattice_core::ids::Lsn(2),
+        )
+        .unwrap();
+    assert!(
+        machine
+            .check_action(doc, &key("finish"), ActorClass::Human, None)
+            .is_ok()
+    );
+}

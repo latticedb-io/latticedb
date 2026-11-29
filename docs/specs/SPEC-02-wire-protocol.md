@@ -377,3 +377,13 @@ are never exposed here.
    variables (upstream ignores env in elevated processes; strict-validation law applies).
    Allocator choice affects memory layout only: stored bytes stay D1–D4 deterministic.
    Allocator statistics exposed via the admin metrics plane.
+10. **Read-side pins — DEC (2026-11-28, architect pair — proposed on the decision queue (BACKLOG), owner's go-ahead).** (a) The global epoch marker is the COMMIT LSN of the
+    last committed txn a read saw; `at_epoch` takes such an LSN. (b) CASCADE delete removes
+    the subtree's dependency edges in both directions and is refused `HAS_DEPENDENTS` while
+    any node outside the subtree holds a `node_ref` into it. (c) One explicit txn per
+    database in v1: its commands run on a private copy of the state; commit is refused
+    `ORDER_CONFLICT` when another writer changed the database meanwhile; a failing command
+    aborts the txn. (d) Record too large for the journal ⇒ `LIMIT_EXCEEDED`, nothing written.
+11. **Cursor codes — DEC (2026-11-28, architect pair — proposed on the decision queue (BACKLOG), owner's go-ahead).** An unknown or idle-expired cursor is `NOT_FOUND` with an
+    "expired" hint; a malformed cursor request is `INVALID_KEY`. No code outside the §7
+    registry is emitted.

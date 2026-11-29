@@ -952,12 +952,17 @@ fn watch_events_follow_journal_order_and_enabled_flips() {
 
 /// ARCHITECTURE §12.1: durability events are structured log lines. A torn tail
 /// dropped at open is a WARNING on the storage channel (SPEC-03 §6), and the
-/// open itself is reported with what it recovered.
+/// open itself is reported with what it recovered. The database id is unique
+/// in this binary, so the test selects its own lines from the process capture.
 #[test]
 fn a_torn_tail_is_logged_as_a_structured_storage_event() {
     use std::io::Write as _;
+    const DATABASE_ID: u32 = 4242;
     let dir = test_dir("logging");
-    let mut kernel = fresh(&dir);
+    let mut kernel = Kernel::create(&dir, DATABASE_ID, options()).expect("create database");
+    kernel
+        .execute(0, &subject(), &Command::SchemaTxn { ops: schema_ops() })
+        .expect("install schema");
     let project = create(&mut kernel, "project", None, vec![]);
     set(&mut kernel, project, "amount", Value::I64(1));
     kernel.close().expect("close");
@@ -975,22 +980,20 @@ fn a_torn_tail_is_logged_as_a_structured_storage_event() {
         .write_all(&torn)
         .expect("append torn frame");
 
-    let mut opened = None;
-    let log = capture_events(|| {
-        opened = Some(Kernel::open(&dir, options()).expect("reopen").0);
-    });
-    let reopened = opened.expect("opened");
-    let lines: Vec<&str> = log.lines().collect();
+    install_capture_subscriber();
+    let reopened = Kernel::open(&dir, options()).expect("reopen").0;
+    let marker = format!("\"database_id\":{DATABASE_ID}");
+    let lines = captured_lines(&marker);
     assert_eq!(
         lines.len(),
         2,
-        "exactly the torn-tail warning and the open: {log}"
+        "exactly the torn-tail warning and the open: {lines:#?}"
     );
     assert!(
         lines
             .iter()
             .all(|l| l.starts_with('{') && l.contains("\"timestamp\"")),
-        "JSON lines: {log}"
+        "JSON lines: {lines:#?}"
     );
     assert!(
         lines[0].contains("\"event\":\"storage.torn_tail_dropped\"")
@@ -1004,7 +1007,7 @@ fn a_torn_tail_is_logged_as_a_structured_storage_event() {
         lines[1].contains("\"event\":\"kernel.opened\"")
             && lines[1].contains("\"target\":\"latticedb::kernel\"")
             && lines[1].contains("\"torn_tail_dropped\":9")
-            && lines[1].contains("\"database_id\":1"),
+            && lines[1].contains("\"level\":\"INFO\""),
         "{}",
         lines[1]
     );

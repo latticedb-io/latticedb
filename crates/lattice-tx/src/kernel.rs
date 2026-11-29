@@ -64,6 +64,9 @@ pub struct KernelLimits {
     pub reader_grace_secs: u64,
     /// NODE_READ head / tail cells per vector (SPEC-04 §4: 16 by default).
     pub node_read_preview_cells: usize,
+    /// Largest journal record the kernel admits (`storage.max_record_bytes`);
+    /// never above the format constant `MAX_RECORD_BYTES`.
+    pub journal_max_record_bytes: u64,
 }
 
 /// A microsecond clock the Host injects — for EPHEMERAL session state only
@@ -278,8 +281,10 @@ impl Kernel {
         }
         std::fs::create_dir_all(parts_dir(dir)).map_err(storage)?;
         let state = EngineState::fresh(SchemaState::new(Catalog::fresh()))?;
-        let journal =
+        let max_record = options.limits.journal_max_record_bytes;
+        let mut journal =
             JournalWriter::create(&journal_dir(dir), options.limits.journal_max_segment_bytes)?;
+        journal.limit_record_bytes(max_record)?;
         let mut kernel = Self {
             dir: dir.to_path_buf(),
             database_id,
@@ -313,8 +318,10 @@ impl Kernel {
         let loaded = load(dir, None)?;
         // The writer truncates a torn tail before anyone appends (SFT-6.4);
         // superseded files go here, once, by the one writer.
-        let (journal, _info) =
+        let max_record = options.limits.journal_max_record_bytes;
+        let (mut journal, _info) =
             JournalWriter::open(&journal_dir(dir), options.limits.journal_max_segment_bytes)?;
+        journal.limit_record_bytes(max_record)?;
         manifest::gc_snapshots(
             dir,
             loaded.manifest.snapshot_id,
@@ -532,6 +539,7 @@ impl Kernel {
         }
         if !in_txn {
             let planned = self.state.plan(cmd, subject)?;
+            self.check_record_sizes(&planned.records)?;
             self.commit_unit(planned.records)
                 .map_err(|e| KernelError::new(codes::INTERNAL, "", e.to_string()))?;
             return Ok(planned.reply);
@@ -548,7 +556,13 @@ impl Kernel {
             open.scratch.plan(cmd, subject)
         };
         let planned = match planned {
-            Ok(planned) => planned,
+            Ok(planned) => match self.check_record_sizes(&planned.records) {
+                Ok(()) => planned,
+                Err(err) => {
+                    self.txn = None;
+                    return Err(err);
+                }
+            },
             Err(err) => {
                 // A failing command aborts the txn (SPEC-02 §5, WPT-5.2):
                 // nothing applied, nothing journaled, the scratch is dropped.
@@ -620,6 +634,23 @@ impl Kernel {
     pub fn rollback_txn(&mut self, session: u64) -> Result<(), KernelError> {
         self.check_healthy()?;
         self.take_txn(session)?;
+        Ok(())
+    }
+
+    /// Refuse a unit holding a record the journal cannot admit — BEFORE any
+    /// byte is written, so nothing partial reaches the journal.
+    fn check_record_sizes(&self, records: &[Record]) -> Result<(), KernelError> {
+        let max = self.journal.max_record_bytes();
+        for rec in records {
+            let len = lattice_storage::journal::RECORD_OVERHEAD_BYTES + rec.encode().len() as u64;
+            if len > max {
+                return Err(KernelError::new(
+                    codes::LIMIT_EXCEEDED,
+                    "split the batch into smaller commands",
+                    format!("a record of {len} bytes exceeds the journal record limit {max}"),
+                ));
+            }
+        }
         Ok(())
     }
 

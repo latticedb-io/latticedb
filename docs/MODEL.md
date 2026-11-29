@@ -89,12 +89,13 @@ What the contract states about the key:
    absence.
 4. `k` is append-only (corrections = a re-run instance).
 
-**[O]:** the first `k` of a vector axis (implementation: 0; the contract does not say
-whether the first vector cell shares k = 0 with the scalar cells) — SQ-14. A point
-append at exactly `k == current_max` (kernel refuses; the R12 helper rejects only
-`k < max`) — SQ-15. Whether a record field's position is its declaration order (spec) —
-the engine derives it from the key's trailing digits — SQ-17. What `required` and
-`default` on an AttributeDef enforce — SQ-18.
+**Pinned by decision (2026-11-28):** a vector's first cell has `k = 0` — the first
+element of its axis, the same rule as a scalar's single cell (DEC-03; SPEC-03 §9.1). A
+point append at exactly `k == current_max` is refused `NOT_APPENDABLE` (DEC-04). A record
+field's position is its DECLARATION order in the record type, never its key text (DEC-02;
+T-202 had derived it from the key's trailing digits — fixed).
+**[O] → decided in principle, implementation T-317/318 (DEC-06):** what `required` and
+`default` on an AttributeDef enforce; the `write_scope` vocabulary; action `payload_type`.
 
 ## 4. Attribute storage: parts [S]
 
@@ -162,8 +163,8 @@ of `CURSOR_OPEN` (SQ-33).
   snapshot marker** used by consistent / time-travel reads.
 
 **[O]:** logical time has no journal record, so timer-fired actions cannot survive a
-restart yet (SQ-09, SQ-27). The unit of the global marker is not named; the kernel uses
-the COMMIT LSN (SQ-16).
+restart yet (SQ-09, SQ-27). **Pinned:** the global marker is the COMMIT LSN of the last
+committed txn a read saw (SPEC-02 §12.10).
 
 ## 8. Journal and transactions [S]
 
@@ -188,8 +189,10 @@ means a RecordType attribute, never "several values together".
 
 ## 10. Open concepts — never implement these as settled
 
-Every SQ in `BACKLOG.md`. The decision queue at the top of its "Spec questions" section
-lists them all, ordered by the milestone each one blocks.
+The decision queue at the top of BACKLOG's "Spec questions" section lists every open
+decision with its status. Rows marked DECIDED are law from their decision date on, even
+where the implementation is still scheduled (DEC-06: `required` / `default` /
+`write_scope` / `payload_type` — T-317, T-318).
 
 ## 11. Guess audit — so it is not repeated
 
@@ -202,4 +205,5 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-314 model doc | described the node as "a table" | the contract uses the relational words only as an analogy for `k` (§3) | wording corrected 2026-11-28 (owner) |
 | T-308 wire codec | `SharedKey { key: String }` — a node-set selector with one string | same misreading, one layer up | ED-30; T-319 re-points the wire onto the kernel |
 | T-202 engine | a record field's position = the digits at the end of its key | the spec: position = declaration order | SQ-17 |
-| T-313 vectors | first vector `k` = 0, chosen silently | not pinned by the contract | declared [O]: SQ-14 |
+| T-313 vectors | first vector `k` = 0, chosen silently | not pinned by the contract | pinned as the right value: DEC-03 |
+| T-314 queue | advised first vector `k` = 1 | SPEC-03 §9.1 puts a vector's first element at k = 0 | corrected before any code followed it |

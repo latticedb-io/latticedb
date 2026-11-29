@@ -271,3 +271,11 @@ heal them; corruption inside the journal itself is never auto-healed silently.
    we deliberately share it. Seam documented: `storage.io = direct` future value,
    revisited at M5 only with latency evidence. MANIFEST swap durability per §2
    (unchanged).
+   10. **Journal record limit enforced on write — DEC (2026-11-28, architect pair — proposed on the decision queue (BACKLOG), owner's go-ahead).** A record is at most
+       64 MiB (a format constant: recovery treats a longer frame as damage, so the writer
+       refuses it before any byte reaches the segment — `FRAME_TOO_LARGE` at the journal,
+       `LIMIT_EXCEEDED` at the command). A host may configure a lower limit, never higher.
+   11. **Identifier lineage — DEC (2026-11-28, architect pair — proposed on the decision queue (BACKLOG), owner's go-ahead).** Node-type codes, graph ids and attribute ids are
+       indexes of FIRST APPEARANCE in the committed schema-op history: append-only, never
+       reused, rebuildable from the op-log — so snapshots (codes per node) and parts
+       (attr ids) restore exactly (§3, §4). Supersedes nothing; pins what T-313 implements.

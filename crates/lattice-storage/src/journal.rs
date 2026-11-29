@@ -21,6 +21,16 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+/// The largest record the format admits (64 MiB). A FORMAT constant, not a
+/// tuning knob: recovery treats a longer frame as damage, so the writer must
+/// refuse it — otherwise a record could be written and never read back. A host
+/// may configure a lower limit; never a higher one.
+pub const MAX_RECORD_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Bytes a record occupies on disk: `[u32 len][u32 crc][u8 kind][u64 lsn]
+/// [u64 txn_id][payload]`.
+pub const RECORD_OVERHEAD_BYTES: u64 = 8 + 1 + 8 + 8;
+
 /// Record kinds (SPEC-03 §6 registry; payload semantics belong to the tx
 /// engine — the journal frames and sequences opaque typed payloads).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +110,16 @@ pub enum JournalError {
         segment: u32,
         txn_id: u64,
     },
+    /// A record longer than the record limit — refused at write, before any
+    /// of its bytes reach the segment.
+    FrameTooLarge {
+        len: u64,
+        max: u64,
+    },
+    /// The requested record limit exceeds the format constant.
+    LimitAboveFormat {
+        max: u64,
+    },
     /// Writer misuse: append outside an open txn / duplicate txn id.
     NoOpenTxn {
         txn_id: u64,
@@ -140,6 +160,13 @@ impl fmt::Display for JournalError {
                 write!(f, "append for txn {txn_id} without begin_txn")
             }
             JournalError::TxnAlreadyOpen { txn_id } => write!(f, "txn {txn_id} already open"),
+            JournalError::FrameTooLarge { len, max } => {
+                write!(f, "record of {len} bytes exceeds the record limit {max}")
+            }
+            JournalError::LimitAboveFormat { max } => write!(
+                f,
+                "record limit {max} exceeds the format maximum {MAX_RECORD_BYTES}"
+            ),
         }
     }
 }
@@ -424,6 +451,8 @@ pub struct JournalWriter {
     segment: u32,
     segment_bytes: u64,
     max_segment_bytes: u64,
+    /// Largest record this writer admits (≤ [`MAX_RECORD_BYTES`]).
+    max_record_bytes: u64,
     next_lsn: u64,
     open_txns: BTreeMap<u64, u64>, // txn_id -> first_lsn
 }
@@ -448,6 +477,7 @@ impl JournalWriter {
             segment,
             segment_bytes: 0,
             max_segment_bytes,
+            max_record_bytes: MAX_RECORD_BYTES,
             next_lsn: 1,
             open_txns: BTreeMap::new(),
         })
@@ -481,6 +511,7 @@ impl JournalWriter {
             segment,
             segment_bytes,
             max_segment_bytes,
+            max_record_bytes: MAX_RECORD_BYTES,
             next_lsn: info.last_lsn + 1,
             open_txns: BTreeMap::new(),
         };
@@ -489,6 +520,20 @@ impl JournalWriter {
 
     pub fn segment(&self) -> u32 {
         self.segment
+    }
+
+    /// The largest record this writer admits.
+    pub fn max_record_bytes(&self) -> u64 {
+        self.max_record_bytes
+    }
+
+    /// Lower the record limit (a host limit). Never above the format constant.
+    pub fn limit_record_bytes(&mut self, max: u64) -> Result<(), JournalError> {
+        if max == 0 || max > MAX_RECORD_BYTES {
+            return Err(JournalError::LimitAboveFormat { max });
+        }
+        self.max_record_bytes = max;
+        Ok(())
     }
 
     pub fn next_lsn(&self) -> u64 {
@@ -512,6 +557,13 @@ impl JournalWriter {
         txn_id: u64,
         payload: &[u8],
     ) -> Result<u64, JournalError> {
+        let len = RECORD_OVERHEAD_BYTES + payload.len() as u64;
+        if len > self.max_record_bytes {
+            return Err(JournalError::FrameTooLarge {
+                len,
+                max: self.max_record_bytes,
+            });
+        }
         let lsn = self.next_lsn;
         let f = frame(kind, lsn, txn_id, payload);
         self.rotate_if_needed(f.len() as u64)?;

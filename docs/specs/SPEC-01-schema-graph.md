@@ -457,3 +457,18 @@ exception.
   added as a UI-only catalog entity with zero engine semantics; `set_presence` IndexDef
   kind added. Rationale: owner analysis — sets drive logic/indexing; groups drive
   presentation. Affected sections: §7, §12.
+- **DEC-02 (2026-11-28, architect pair — proposed on the decision queue (BACKLOG), owner's go-ahead):** record field position is the field's DECLARATION order in the
+  record type; it is never derived from the field's key text (§5, §13). Rationale: the
+  presence bitmask is "one bit per declared field position".
+- **DEC-03 (2026-11-28, architect pair — proposed on the decision queue (BACKLOG), owner's go-ahead):** a vector's first cell has `k = 0`, the first element of its axis —
+  the same rule that puts a scalar's single cell at k = 0 (SPEC-03 §9.1). One key axis
+  per node (§6) spans every table set of the node: the next `k` is one past the greatest
+  `k` of ANY of the node's vectors.
+- **DEC-04 (2026-11-28, architect pair — proposed on the decision queue (BACKLOG), owner's go-ahead):** a point append at exactly `k == current_max` is refused
+  `NOT_APPENDABLE` — the axis is append-only (§6, §18.2).
+- **DEC-05 (2026-11-28, architect pair — proposed on the decision queue (BACKLOG), owner's go-ahead):** `DropGraph` is rejected `R13_IN_USE` while the graph has live nodes
+  (§16: deprecate → drain → remove). The check runs where node counts live (the kernel).
+- **DEC-06 (2026-11-28, architect pair — proposed on the decision queue (BACKLOG), owner's go-ahead, pending detailed wording — SQ-18/19/20):** `required` means "has a value
+  before the node leaves its initial state"; `default` is returned by reads when the cell
+  is absent and is never stored; `write_scope` names one of the five kernel scopes; an
+  action payload must conform to its transition's `payload_type`. Implementation: T-317/318.

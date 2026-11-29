@@ -37,23 +37,23 @@ Any v2 replication design starts from this seam; no V1 work is authorized.
 > the architect pair's recommendation; the entry below it has the reasoning. Nothing in
 > this queue may be implemented as if it were settled.
 
-| # | SQ | Blocks | One line | Rec. |
+| # | SQ | Blocks | One line | Status / recommendation |
 |---|---|---|---|---|
-| 1 | SQ-17 | T-317 | record field position taken from the key's digits, not declaration order | declaration order |
-| 2 | SQ-23 | now | journal frame cap only on recovery → large records become unreadable | reject at append, cap from config |
-| 3 | SQ-24 | T-317 | `DropGraph` ignores live nodes | `R13_IN_USE` while nodes live |
-| 4 | SQ-14 | T-315 | first `k` of a vector axis | 1 (k = 0 is the scalar cell) |
-| 5 | SQ-15 | T-317 | point append at `k == current_max` | refuse (append-only) |
-| 6 | SQ-18 | T-317 | `required` / `default` undefined | required before leaving initial state; default at read |
-| 7 | SQ-20 | T-317 | `payload_type` not enforced | enforce with `SCHEMA` |
-| 8 | SQ-19 | T-318 | `write_scope` vocabulary | kernel scopes only |
+| 1 | SQ-17 | T-317 | record field position taken from the key's digits, not declaration order | DECIDED — DEC-02; FIXED |
+| 2 | SQ-23 | now | journal frame cap only on recovery → large records become unreadable | DECIDED — SPEC-03 §9.10; FIXED |
+| 3 | SQ-24 | T-317 | `DropGraph` ignores live nodes | DECIDED — DEC-05; FIXED |
+| 4 | SQ-14 | T-315 | first `k` of a vector axis | DECIDED — DEC-03: first k = 0 (row's earlier advice of 1 was wrong) |
+| 5 | SQ-15 | T-317 | point append at `k == current_max` | DECIDED — DEC-04: refuse |
+| 6 | SQ-18 | T-317 | `required` / `default` undefined | DECIDED in principle — DEC-06; implement T-317 |
+| 7 | SQ-20 | T-317 | `payload_type` not enforced | DECIDED in principle — DEC-06; implement T-317 |
+| 8 | SQ-19 | T-318 | `write_scope` vocabulary | DECIDED in principle — DEC-06; implement T-318 |
 | 9 | SQ-01 | T-317 | no RemoveAttribute / DeprecateAttribute op | add both |
 | 10 | SQ-02 | T-317 | no AlterNodeType (attach a set to a live type) | add `AlterNodeType` |
 | 11 | SQ-09, SQ-27 | T-317/318 | no journal record for time; timer path has no task | `ADVANCE_TIME` record + a task row |
-| 12 | SQ-16 | T-314 review | unit of the global epoch marker | COMMIT LSN |
-| 13 | SQ-42 | T-313 review | lineage of codes / ids not in the specs | first appearance, pinned in SPEC-03 |
-| 14 | SQ-28 | T-313 review | cascade delete vs outside edges and refs | confirm as implemented |
-| 15 | SQ-29 | T-319 | one explicit txn per database, optimistic commit | confirm for v1 |
+| 12 | SQ-16 | T-314 review | unit of the global epoch marker | DECIDED — SPEC-02 §12.10 |
+| 13 | SQ-42 | T-313 review | lineage of codes / ids not in the specs | DECIDED — SPEC-03 §9.11 |
+| 14 | SQ-28 | T-313 review | cascade delete vs outside edges and refs | DECIDED — SPEC-02 §12.10 |
+| 15 | SQ-29 | T-319 | one explicit txn per database, optimistic commit | DECIDED — SPEC-02 §12.10 |
 | 16 | SQ-30 | T-319 | watch buffer drops oldest vs "never drops" | per-subscriber credit-bounded queues |
 | 17 | SQ-13 | T-315 | `shared_key` cursor parameters | key_type · columns? · scope |
 | 18 | SQ-33 | T-315 | Arrow schemas, `order`, `window` undefined | decide with T-315 |
@@ -62,13 +62,13 @@ Any v2 replication design starts from this seam; no V1 work is authorized.
 | 21 | SQ-26 | T-316 | when checkpoints and merges run | explicit + one size trigger, synchronous |
 | 22 | SQ-25 | T-316 | zstd ON in spec, OFF in build | ON, as the spec says |
 | 23 | SQ-22 | T-316, T-319 | who creates subjects and verifiers | CLI commands + pinned secrets file |
-| 24 | SQ-21 | T-318 | logging facility DELIVERED (ARCH §12.1); allow/deny journal record still open | `AUTHZ` record |
+| 24 | SQ-21 | T-318 | logging facility DELIVERED (ARCH §12.1); allow/deny journal record still open | logging DELIVERED; AUTHZ record still open |
 | 25 | SQ-31 | T-316 | CLI command set and output | see entry |
 | 26 | SQ-07 | T-316, T-319 | Host → Database has no task | V1: multi-Database |
 | 27 | SQ-32 | T-319 | tag and record registries only in code | write into the specs by DEC |
 | 28 | SQ-04 | T-319 | control-frame wire contract unpinned | DEC in SPEC-02 §12 |
 | 29 | SQ-10 | T-317 | no code for a state-locked write | add `ATTR_LOCKED` |
-| 30 | SQ-11 | T-319 | `CURSOR_EXPIRED` has no code | add the code |
+| 30 | SQ-11 | T-319 | `CURSOR_EXPIRED` has no code | DECIDED — SPEC-02 §12.11 |
 | 31 | SQ-05 | T-319 | PROXY v2 length read little-endian | upstream network order |
 | 32 | SQ-34 | T-402 | TLS design | rustls, pin frame + config |
 | 33 | SQ-35 | T-401 | admin gRPC has no proto | design together |
@@ -201,7 +201,7 @@ told to request a grant for a lock. Options: (a) keep `FORBIDDEN` + hint; (b) DE
 dedicated code (e.g. `ATTR_LOCKED`).
 
 **SQ-11 · `CURSOR_EXPIRED` has no code in the closed registry · found T-314 · owner
-decision required.** SPEC-02 §8 says an idle cursor is server-side GC'd and a later fetch
+decision required.** **DECIDED 2026-11-28 (SPEC-02 §12.11):** `NOT_FOUND` + hint; no new code. SPEC-02 §8 says an idle cursor is server-side GC'd and a later fetch
 gets `CURSOR_EXPIRED` — but the §7 registry (closed) lists no such code, and T-308's
 private value for it collides (ED-20). The kernel reports an expired or unknown cursor as
 `NOT_FOUND` with an "expired after N µs idle" hint and a malformed cursor request as
@@ -233,25 +233,25 @@ attributes effective for those nodes) · node scope (one node / subtree / every 
 that key type) · filter · order. To be pinned in SPEC-02 §8 by DEC.
 
 **SQ-14 · First `k` of a vector axis · found on the model re-read 2026-11-28 · owner
-decision required.** The kernel numbers a vector's first row `k = 0`; scalars sit at
+decision required.** **DECIDED 2026-11-28 (DEC-03):** first `k` = 0 — SPEC-03 §9.1 puts a vector's first element at k = 0 just as a scalar's single cell is at k = 0; the queue's earlier advice (1) was wrong. The kernel numbers a vector's first row `k = 0`; scalars sit at
 `k = 0` too (SPEC-03 §9.1). The contract does not say whether the first vector row shares
 `k = 0` with the scalar row or starts at `k = 1`. Options: (a) keep 0 and state it; (b)
 vectors start at 1 so `k = 0` is only ever the scalar row.
 
 **SQ-15 · Point append at exactly `k == current_max` · found on the model re-read
-2026-11-28 · owner decision required.** SPEC-01 §6 rejects ks "below current max" and
+2026-11-28 · owner decision required.** **DECIDED 2026-11-28 (DEC-04):** refused `NOT_APPENDABLE`. SPEC-01 §6 rejects ks "below current max" and
 allows "explicit `k > current_max`"; `k == max` is unnamed. `Validators::r12_append_only`
 rejects only `k < max`; the kernel refuses `k <= max` (append-only: the top cell is never
 overwritten). Decide and pin one rule.
 
 **SQ-16 · The global epoch marker's unit · found on the model re-read 2026-11-28 · owner
-decision required.** "Epoch" is both the per-node change counter and "the global snapshot
+decision required.** **DECIDED 2026-11-28 (SPEC-02 §12.10):** COMMIT LSN. "Epoch" is both the per-node change counter and "the global snapshot
 marker" (ARCHITECTURE §4). The contract does not name the marker's unit; the kernel uses
 the COMMIT LSN of the last unit a read saw. Confirm, and pin it in SPEC-02 §8
 (`at_epoch` takes an LSN).
 
 **SQ-17 · Record field position: declaration order vs the key's trailing digits · found
-on the model re-read 2026-11-28 · defect, owner confirmation.** SPEC-01 §5: a record cell
+on the model re-read 2026-11-28 · defect, owner confirmation.** **RESOLVED 2026-11-28:** DEC-02 (SPEC-01 §19) — position = declaration order; fixed in the engine; test `record_fields_are_addressed_by_declaration_order`. SPEC-01 §5: a record cell
 carries "a presence bitmask (u64, one bit per declared field position)"; fields added
 later read as absent. The engine (`dispatch.rs::field_index`) takes a field's position
 from the digits at the END OF ITS KEY (`f0`, `f1`) — a bundle convention — and returns
@@ -293,14 +293,14 @@ plane or file format is defined for creating a user / setting a password. Blocks
 the secrets file; file format pinned in SPEC-02 §4.
 
 **SQ-23 · Journal frame cap is enforced only on recovery · found on the model re-read
-2026-11-28 · defect.** `journal::recover` treats a frame over 64 MiB as corrupt/torn; the
+2026-11-28 · defect.** **RESOLVED 2026-11-28:** fixed — the writer refuses (`FrameTooLarge`) before any byte reaches the segment; the kernel refuses the command `LIMIT_EXCEEDED` before anything is journaled; host limit `journal_max_record_bytes` ≤ the format constant. SPEC-03 §9.10. `journal::recover` treats a frame over 64 MiB as corrupt/torn; the
 writer has no cap. A record over 64 MiB (e.g. a row-append batch of large `bytes` values)
 is written and then unreadable at the next open — silent data loss. The cap is also a
 hardcoded parameter. Recommendation: reject at append with `LIMIT_EXCEEDED`, cap from
 `storage` config, batch split in the row-append planner.
 
 **SQ-24 · `DropGraph` ignores live nodes · found on the model re-read 2026-11-28 ·
-defect.** The op rejects only when grants reference the graph; nodes of that graph stay
+defect.** **RESOLVED 2026-11-28:** DEC-05 — the kernel rejects `DropGraph` with `R13_IN_USE` while the graph has live nodes; test `a_graph_with_live_nodes_cannot_be_dropped`. The op rejects only when grants reference the graph; nodes of that graph stay
 with a `graph_id` that no longer exists. Recommendation: R13 `R13_IN_USE` while the graph
 has live nodes (deprecate → drain → remove).
 
@@ -326,13 +326,13 @@ thread on a monotonic clock, journaled), and where the work lands (T-317, T-318 
 row).
 
 **SQ-28 · Cascade delete: what happens to edges and references from outside · found on
-the model re-read 2026-11-28 · owner confirmation.** T-313 removes the subtree's
+the model re-read 2026-11-28 · owner confirmation.** **DECIDED 2026-11-28 (SPEC-02 §12.10):** as implemented. T-313 removes the subtree's
 dependency edges (both directions) and refuses the delete while any node outside the
 subtree holds a `node_ref` into it. The contract says only "subtree removed". Confirm or
 change.
 
 **SQ-29 · Explicit transactions as implemented · found on the model re-read 2026-11-28 ·
-owner confirmation.** One explicit txn per database; its commands run on a private clone
+owner confirmation.** **DECIDED 2026-11-28 (SPEC-02 §12.10):** confirmed for v1. One explicit txn per database; its commands run on a private clone
 of the engine state; commit is refused `ORDER_CONFLICT` when another writer changed the
 database meanwhile (ED-25). SPEC-02 §5 does not say whether two sessions may hold explicit
 txns at once. Confirm for v1.
@@ -405,7 +405,7 @@ owner decision required (blocks T-504).** "Index-module seam validated (ANN/BM25
 stubs)": no seam — trait, registration point, or lifecycle — is written anywhere.
 
 **SQ-42 · Lineage of node-type codes, graph ids and attribute ids is not in the specs ·
-found on the model re-read 2026-11-28 · owner confirmation.** Snapshots store a type code
+found on the model re-read 2026-11-28 · owner confirmation.** **DECIDED 2026-11-28 (SPEC-03 §9.11):** first appearance, pinned. Snapshots store a type code
 per node and parts store attribute ids, so the assignment must be rebuildable. T-313
 implemented "index of first appearance in the schema-op history" (ED-14). Confirm and pin
 it in SPEC-03 §3.

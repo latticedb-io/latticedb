@@ -38,6 +38,7 @@ pub fn limits() -> KernelLimits {
         watch_buffer_events: 4096,
         reader_grace_secs: 0,
         node_read_preview_cells: 4,
+        journal_max_record_bytes: lattice_storage::journal::MAX_RECORD_BYTES,
     }
 }
 
@@ -425,13 +426,21 @@ pub fn fresh_schema() -> SchemaState {
     SchemaState::new(Catalog::fresh())
 }
 
-/// Capture the `tracing` events emitted on this thread as JSON lines — the
-/// process subscriber (if any) is not touched.
-pub fn capture_events(run: impl FnOnce()) -> String {
+/// Process-wide capture of `tracing` events as JSON lines.
+///
+/// `tracing` caches callsite interest for the whole process: a thread-local
+/// capture subscriber loses events when another test thread registers a
+/// callsite first. So the capture subscriber is installed as the PROCESS
+/// subscriber, once, and every test selects its own lines by a unique marker
+/// (for example its `database_id`).
+type SharedLog = std::sync::Arc<std::sync::Mutex<String>>;
+static CAPTURED: std::sync::OnceLock<SharedLog> = std::sync::OnceLock::new();
+
+pub fn install_capture_subscriber() {
     use std::io::Write;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     use tracing_subscriber::layer::SubscriberExt;
-    struct Sink(Arc<Mutex<String>>);
+    struct Sink(SharedLog);
     impl Write for Sink {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             let mut out = self
@@ -445,18 +454,33 @@ pub fn capture_events(run: impl FnOnce()) -> String {
             Ok(())
         }
     }
-    let buffer = Arc::new(Mutex::new(String::new()));
-    let sink = Arc::clone(&buffer);
-    let layer = tracing_subscriber::fmt::layer()
-        .json()
-        .flatten_event(true)
-        .with_target(true)
-        .with_writer(move || Sink(Arc::clone(&sink)));
-    tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
-        // Callsite interest is cached PROCESS-wide: a callsite first hit on a
-        // thread without a subscriber stays disabled unless rebuilt here.
-        tracing::callsite::rebuild_interest_cache();
-        run();
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    let buffer = CAPTURED.get_or_init(|| std::sync::Arc::new(Mutex::new(String::new())));
+    let sink = std::sync::Arc::clone(buffer);
+    INSTALLED.call_once(|| {
+        let layer = tracing_subscriber::fmt::layer()
+            .json()
+            .flatten_event(true)
+            .with_target(true)
+            .with_writer(move || Sink(std::sync::Arc::clone(&sink)));
+        // A subscriber installed elsewhere is left in place; this binary's
+        // tests then read nothing here and fail loudly.
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer));
     });
-    buffer.lock().map(|out| out.clone()).unwrap_or_default()
+    // Every callsite re-registers against the process subscriber.
+    tracing::callsite::rebuild_interest_cache();
+}
+
+/// The captured lines that contain `marker`.
+pub fn captured_lines(marker: &str) -> Vec<String> {
+    CAPTURED
+        .get()
+        .and_then(|log| log.lock().ok())
+        .map(|out| {
+            out.lines()
+                .filter(|l| l.contains(marker))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }

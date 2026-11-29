@@ -278,6 +278,7 @@ impl EngineState {
                 payload,
             } => self.plan_action(*node, transition, *actor, payload.as_ref(), subject),
             Command::SchemaTxn { ops } => {
+                check_live_references(&self.schema, self.arrays(), ops)?;
                 let outcomes = self.schema.plan(ops);
                 if let Some(bad) = outcomes.iter().find(|o| !o.accepted) {
                     return Err(schema_rejection(bad));
@@ -1534,4 +1535,34 @@ fn schema_rejection(bad: &lattice_schema::txn::OpResult) -> KernelError {
             format!("op[{}]: {error}", bad.op_index),
         ),
     }
+}
+
+/// R13 live-reference checks the catalog cannot see (ED-08): a graph with
+/// live nodes cannot be dropped. The catalog layer guards catalog references;
+/// node counts live here.
+fn check_live_references(
+    schema: &SchemaState,
+    arrays: &GraphArrays,
+    ops: &[SchemaOp],
+) -> Result<(), KernelError> {
+    let graphs = schema.graph_ids();
+    for (index, op) in ops.iter().enumerate() {
+        let SchemaOp::DropGraph { key } = op else {
+            continue;
+        };
+        let Some(graph) = graphs.get(key).copied() else {
+            continue; // unknown graph: the schema layer reports it
+        };
+        let live = (0..arrays.len() as u32)
+            .filter(|n| arrays.is_alive(NodeId(*n)) && arrays.graph_of(NodeId(*n)).0 == graph)
+            .count();
+        if live > 0 {
+            return Err(KernelError::new(
+                codes::R13_IN_USE,
+                format!("graph `{key}` has {live} live nodes — deprecate, drain, then drop"),
+                format!("op[{index}]: DropGraph `{key}` with live nodes"),
+            ));
+        }
+    }
+    Ok(())
 }

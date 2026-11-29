@@ -261,6 +261,9 @@ pub struct Machine {
     /// The timer wheel (P8: the only clock). Armed on state entry for
     /// transitions with timing; fired by `advance_time`.
     pub wheel: crate::timer::TimerWheel,
+    /// Record attribute → its record type's field names in DECLARATION order
+    /// (SPEC-01 §5: a field's position is its declared position).
+    record_fields: BTreeMap<Key, Vec<Key>>,
 }
 
 impl Machine {
@@ -311,7 +314,30 @@ impl Machine {
             guard_params: BTreeMap::new(),
             next_guard_param_id: 0,
             wheel: crate::timer::TimerWheel::new(),
+            record_fields: catalog
+                .attributes
+                .iter()
+                .filter_map(|(attr, def)| match &def.attr_type {
+                    AttrType::Record(record) => catalog.records.get(record).map(|r| {
+                        (
+                            attr.clone(),
+                            r.fields.iter().map(|(name, _)| name.clone()).collect(),
+                        )
+                    }),
+                    _ => None,
+                })
+                .collect(),
         }
+    }
+
+    /// A record field's position is its DECLARATION order in the record type
+    /// (SPEC-01 §5: "one bit per declared field position") — never derived
+    /// from the field's key text.
+    fn field_position(&self, attr: &Key, field: &Key) -> Option<usize> {
+        self.record_fields
+            .get(attr)?
+            .iter()
+            .position(|name| name == field)
     }
 
     /// Advance journal time and fire due timers (T-205 — P8: the wheel is
@@ -496,13 +522,12 @@ impl Machine {
                 value,
                 min,
             } => {
-                // count occurrences of `value` at record field index `field`
-                // across the attr's cells; field index = position in field
-                // name order is schema-level — at engine level the field is
-                // addressed by its declared index (compiled order). We treat
-                // `field` as the field INDEX key parsed from the name for v1
-                // (record fields carry their index in the field name grammar).
-                let target = field_index(field);
+                // Count occurrences of `value` at the record's declared field
+                // position across the attr's cells. A field the record type
+                // does not declare never matches.
+                let Some(target) = self.field_position(attr, field) else {
+                    return false;
+                };
                 let mut count = 0usize;
                 for (_, cell) in self.cells_of(node, attr) {
                     if let Value::Record(rec) = &cell.value
@@ -1314,23 +1339,6 @@ fn unreachable_key() -> ! {
 fn key_of_code(_code: u16) -> Key {
     Key::parse("__unknown_node_type__")
         .unwrap_or_else(|_| Key::parse("unknown_node_type").unwrap_or_else(|_| unreachable_key()))
-}
-
-fn field_index(field: &Key) -> usize {
-    // v1: record fields are addressed by their declared index encoded in the
-    // field key grammar as a decimal suffix (field grammar is schema-level;
-    // the engine needs only a stable index). Keys are snake_case names — the
-    // trailing numeric suffix IS the index by bundle convention.
-    let name = field.as_str();
-    let idx: String = name
-        .chars()
-        .rev()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    idx.parse().unwrap_or(usize::MAX)
 }
 
 /// Order-sensitive comparison for predicate forms (same-variant only; a

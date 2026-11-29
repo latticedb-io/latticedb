@@ -18,6 +18,7 @@
 //! after a reopen — never "the call returned Ok".
 
 mod common;
+use lattice_tx::KernelOptions;
 
 use common::*;
 use lattice_core::ids::NodeId;
@@ -1198,4 +1199,120 @@ fn one_key_axis_per_node_spans_every_table_set() {
         live,
         "the shared axis replays identically"
     );
+}
+
+/// SQ-23 at the kernel: a command whose journal record exceeds the limit is
+/// REFUSED with `LIMIT_EXCEEDED` before any byte is journaled — auto-commit
+/// and inside an explicit txn (where it also aborts the txn).
+#[test]
+fn an_oversized_record_is_refused_before_anything_is_journaled() {
+    let dir = test_dir("record_limit");
+    let mut limits = limits();
+    limits.journal_max_record_bytes = 4 * 1024;
+    let limited = KernelOptions {
+        limits,
+        ..options()
+    };
+    let mut kernel = Kernel::create(&dir, 1, limited.clone()).expect("create database");
+    kernel
+        .execute(0, &subject(), &Command::SchemaTxn { ops: schema_ops() })
+        .expect("install schema");
+    let project = create(&mut kernel, "project", None, vec![]);
+    let task = create(&mut kernel, "task", Some(project.0), vec![]);
+    let batch = |rows: usize| Command::RowAppend {
+        node: task,
+        set: key("task_table"),
+        rows: (0..rows)
+            .map(|i| Row {
+                k_skip: 0,
+                cells: vec![(key("log"), Value::I64(i as i64))],
+            })
+            .collect(),
+    };
+    let lsn0 = kernel.last_lsn();
+
+    kernel
+        .execute(0, &subject(), &batch(50))
+        .expect("a small batch fits");
+    let lsn1 = kernel.last_lsn();
+    let err = kernel
+        .execute(0, &subject(), &batch(1000))
+        .expect_err("too large");
+    assert_eq!(err.code, codes::LIMIT_EXCEEDED, "{err}");
+    assert!(err.detail.contains("journal record limit"), "{err}");
+    assert_eq!(kernel.last_lsn(), lsn1, "nothing journaled");
+    assert_eq!(
+        kernel.state().machine().cells().count(),
+        50,
+        "nothing applied"
+    );
+
+    // Inside an explicit txn the command is refused and the txn aborted.
+    kernel.begin_txn(0).expect("begin");
+    kernel.execute(0, &subject(), &batch(10)).expect("fits");
+    let err = kernel
+        .execute(0, &subject(), &batch(1000))
+        .expect_err("too large");
+    assert_eq!(err.code, codes::LIMIT_EXCEEDED);
+    assert!(!kernel.in_txn(0), "the failing command aborts the txn");
+    assert_eq!(
+        kernel.last_lsn(),
+        lsn1,
+        "the aborted txn was never journaled"
+    );
+    let _ = lsn0;
+    let live = digest(kernel.state());
+    kernel.close().expect("close");
+    let (reopened, _) = Kernel::open(&dir, options()).expect("reopen");
+    assert_eq!(
+        digest(reopened.state()),
+        live,
+        "the journal holds exactly the accepted work"
+    );
+}
+
+/// SQ-24: a graph with live nodes cannot be dropped (R13); once drained it can.
+#[test]
+fn a_graph_with_live_nodes_cannot_be_dropped() {
+    let dir = test_dir("drop_graph");
+    let mut kernel = Kernel::create(&dir, 1, options()).expect("create database");
+    kernel
+        .execute(0, &subject(), &Command::SchemaTxn { ops: schema_ops() })
+        .expect("install schema");
+    let project = create(&mut kernel, "project", None, vec![]);
+    let task = create(&mut kernel, "task", Some(project.0), vec![]);
+    let drop_pm = || Command::SchemaTxn {
+        ops: vec![lattice_schema::txn::SchemaOp::DropGraph { key: key("pm") }],
+    };
+    let err = kernel
+        .execute(0, &subject(), &drop_pm())
+        .expect_err("live nodes");
+    assert_eq!(err.code, codes::R13_IN_USE, "{err}");
+    assert!(
+        err.hint.contains("2 live nodes") && err.detail.contains("DropGraph `pm`"),
+        "{err}"
+    );
+    assert!(kernel.state().arrays().is_alive(task));
+    assert_eq!(
+        kernel.state().schema.catalog.graphs.len(),
+        1,
+        "the catalog is unchanged"
+    );
+
+    kernel
+        .execute(
+            0,
+            &subject(),
+            &Command::DeleteNode {
+                node: project,
+                cascade: true,
+            },
+        )
+        .expect("drain");
+    kernel
+        .execute(0, &subject(), &drop_pm())
+        .expect("drained: the drop succeeds");
+    assert!(kernel.state().schema.catalog.graphs.is_empty());
+    // The refused drop bumped nothing: install (1), then the accepted drop (2).
+    assert_eq!(kernel.state().schema.catalog.schema_epoch, 2);
 }

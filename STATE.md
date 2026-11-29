@@ -32,19 +32,18 @@ for `k`; a scalar is one value stored internally as the k = 0 cell. Full gap aud
 - **Sequence (owner):** workable DB core + full CLI first → listeners → external
   surfaces last (SDK, MCP, gRPC admin, REST/WS, SPA, pooler).
 
-## Pending owner decisions — the decision queue
+## Decisions — the queue (BACKLOG "Spec questions")
 
-**Every open decision is queued in BACKLOG.md** ("Spec questions" → the table at the
-top): SQ-01…SQ-43, ordered by the milestone each blocks, recommendation per row. The
-owner is working through the queue so that tasks never stop for a decision. When a row
-is decided: record the decision in its SQ entry, turn it into a DEC / task row if it
-changes the contract, and strike it from the queue.
-
-Defects that need no decision (fix next, before T-315): SQ-23 journal frame cap not
-enforced on write; SQ-24 `DropGraph` with live nodes; SQ-17 record field position.
-
-**Logging is delivered** (ARCHITECTURE §12.1; `latticedb::logging`; tests in three
-crates). Post-v1 items and the config gap: ED-31.
+The owner gave a blanket go-ahead on the decision queue (2026-11-28). Rows 1–8, 12–15, 24
+(logging half), 30 are DECIDED and recorded as DECs: SPEC-01 §19 DEC-02…DEC-06, SPEC-03
+§9.10–9.11, SPEC-02 §12.10–12.11. Implemented and tested: SQ-17, SQ-23, SQ-24 (defects);
+logging (ARCHITECTURE §12.1). Decided but NOT yet implemented: DEC-06 (`required`,
+`default`, `write_scope`, `payload_type` → T-317/T-318).
+Still open: SQ-01/02 (schema ops), SQ-09/27 (time), SQ-13 (shared_key params), SQ-43 (scale
+targets) → SQ-12 (memory model), SQ-26 (checkpoint policy), SQ-25 (zstd), SQ-22 (subjects),
+SQ-21 (AUTHZ journal record), SQ-31 (CLI), SQ-07, SQ-32–33, SQ-04/05/10, and all M4/M5 rows.
+The next session reads the queue top-down and keeps deciding; every DEC goes into its SQ
+entry + the owning spec + `docs/MODEL.md`.
 
 ## Next (in order = TASKS.md M3 ID order)
 
