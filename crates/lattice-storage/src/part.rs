@@ -917,6 +917,13 @@ impl Part {
         entry.zone_hi >= zlo && entry.zone_lo <= zhi
     }
 
+    /// The first run whose node is ≥ `node` (`None` = past the last run) —
+    /// a resume point, found by binary search: runs are node-ascending.
+    pub fn run_index_at_or_after(&self, node: NodeId) -> Option<usize> {
+        let i = self.runs.partition_point(|r| r.node.0 < node.0);
+        (i < self.runs.len()).then_some(i)
+    }
+
     /// Binary-search the run for `node` (runs are node-ordered).
     pub fn run_of(&self, node: NodeId) -> Option<usize> {
         // runs are node-ascending and unique: partition_point lands ON the

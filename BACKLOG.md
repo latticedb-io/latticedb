@@ -836,30 +836,41 @@ cell. Persisting an image for open speed, with the CRC handling SGT-12.2 describ
 SQ-53 (needs a DEC for its home in SPEC-03).
 
 **ED-33 · Column cursor read the staged cells of EVERY graph, once per graph · T-314, found
-and FIXED in T-315.** `ColumnReader::new` took the staging tail's runs of an attribute
+and FIXED in T-315; its order and resume-cost halves FIXED in the T-315 follow-up.** `ColumnReader::new` took the staging tail's runs of an attribute
 without regard to the node's graph, while a column cursor walks its graphs one after
 another — so an attribute held by nodes in two graphs returned each staged cell once per
 graph (WPT-8.3 "no dup/loss" broken for multi-graph columns with a staged tail). Invisible
 in every T-314 test: the fixture has one graph. Fixed: a reader takes the staged runs of
 its own graph only (`shared_key_cursor.rs`
 `a_column_shared_by_two_graphs_is_read_once_per_cell` fails on the old reader — verified by
-mutation). Two facts kept as they are and recorded: (a) the column cursor's order across
-graphs is `(graph, node, k)` — the `Batch` doc now says so; which order the wire promises
-is SQ-33 (`order`); (b) readers are rebuilt per node at a cost of O(runs + staging
-entries) — the T-314 cost model, unchanged; a cursor keeps a reader alive would be the
-optimisation, with evidence.
-**(c) Measured (2026-11-29, release build), for the record.** A reader is rebuilt for
+mutation). Two residuals were recorded with it — (a) the column cursor walked graph by
+graph, (b) a reader was rebuilt per fetched node — and both are FIXED in the follow-up
+below.
+****(a) + (b) FIXED (2026-11-29, owner's angle: "one lazy reader per cursor — treat the
+root").** Every cursor is now one set of aligned columns over a node set — a column
+cursor is the one-column case — read by ONE lazy reader per (column, graph) whose STATE
+lives in the cursor (`StreamPosition`: part id, run index, the first staging key not yet
+examined). A fetch re-attaches it to the live part and the staging tail in O(1) + O(log);
+nothing is stepped over or collected twice; only a stream whose part a checkpoint
+replaced seeks again, by binary search on the run directory (`Part::run_index_at_or_after`)
+and by key on the staging map. The reader OBJECT cannot live in the cursor — it borrows
+the part and the staging tail, which the kernel must mutate between fetches — so its
+state does; that is what "a reader living inside the cursor" comes to in Rust. Order:
+one ascending `(node_id, k)` sequence for every cursor kind, across graphs (the DEC for
+SQ-33 makes it the wire's promise). Tests: `cursor_readers.rs` (3) — one seek per stream
+however many fetches, a re-seek exactly once after a checkpoint with the drain still
+exact, `(node, k)` order across graphs; T-314's suite unchanged and green through the
+new reader. Mutation-checked (5 breaks, each caught; the sixth hangs a test — which is
+the detection — and is not re-run).
+
+**(c) Measured (2026-11-29, release build), for the record — the cost the fix removes.** A reader is rebuilt for
 every node a fetch starts and then steps over every earlier run and scans the staging map:
 from parts, 2.9 µs → 2.9 µs → 3.8 µs per fetch at 500 / 1 000 / 2 000 nodes (≈ 1 ns per
 stepped run); from a staging tail, 4.8 → 6.2 → 12.5 µs per fetch (≈ 6 ns per staged run) —
 a full drain in one-node pages is quadratic in the node count: 25 ms at 2 000 staged nodes,
 about a minute at 10⁵, hours at 10⁶. Large pages hide it (a 10⁹-cell drain in 8 MiB pages
-costs ≈ 1 s of stepping in total). **Recommendation:** keep resume positions in the cursor —
-`part id` + `run_idx` per stream and the last staged key consumed — so a fetch resumes in
-O(log n); a checkpoint that replaces the part falls back to one resume scan. A scaling
-test (per-fetch time flat in the node count) is the acceptance. **When:** T-319, with the
-rest of the cursor v1 limits (ED-26/27/28 are all "revisit with the listener"); if T-319
-overflows, T-501 with the CLI's measured page sizes (T-316) as the gate.
+costs ≈ 1 s of stepping in total). Removed by (b): a reader is opened when the cursor
+moves to a node — once per node, never per fetch, whatever the page size.
 
 **ED-34 · A GUARD edge linked while its source already sits in σ does not fire · found
 T-315 · FIXED in the T-315 follow-up (DEC-10); the lag path is T-317's.** Propagation evaluates a GUARD on

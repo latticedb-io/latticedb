@@ -150,6 +150,7 @@ fn shared_drain(
     let mut sizes = Vec::new();
     let mut fingerprints = BTreeSet::new();
     let schema = loop {
+        assert!(sizes.len() < 10_000, "a cursor reaches its end");
         let AlignedBatch {
             schema: batch_schema,
             rows: batch,
@@ -823,32 +824,18 @@ fn a_column_shared_by_two_graphs_is_read_once_per_cell() {
             vec![row(vec![("log", Value::I64(1))])],
         );
     }
-    // The column cursor walks graph by graph (graph-major order — ED-33), so
-    // compare it order-free but NOT as a set: a duplicate must still show.
-    let sorted = |mut cells: Vec<Cell>| {
-        cells.sort();
-        cells
-    };
+    // ONE ascending `(node, k)` sequence: a duplicate or a loss shows, and
+    // so does the graph-major order the column cursor used to have (ED-33).
     let check = |kernel: &mut Kernel, phase: &str| {
         assert_eq!(
-            sorted(column_cells(&column_rows(
-                kernel,
-                "title",
-                CursorFilter::default(),
-                2,
-            ))),
-            sorted(engine_cells(kernel, "title")),
-            "{phase}: the column cursor reads each title cell exactly once"
+            column_cells(&column_rows(kernel, "title", CursorFilter::default(), 2)),
+            engine_cells(kernel, "title"),
+            "{phase}: each title cell exactly once, in (node, k) order"
         );
         assert_eq!(
-            sorted(column_cells(&column_rows(
-                kernel,
-                "log",
-                CursorFilter::default(),
-                5
-            ))),
-            sorted(engine_cells(kernel, "log")),
-            "{phase}: the column cursor reads each log cell exactly once"
+            column_cells(&column_rows(kernel, "log", CursorFilter::default(), 5)),
+            engine_cells(kernel, "log"),
+            "{phase}: each log cell exactly once, in (node, k) order"
         );
         let (schema, rows) = shared_rows(
             kernel,

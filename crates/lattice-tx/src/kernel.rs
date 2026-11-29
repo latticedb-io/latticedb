@@ -38,8 +38,8 @@ use crate::index::IndexStats;
 use crate::read::{
     AlignedBatch, AlignedCell, AlignedFilter, AlignedRow, AlignedSchema, Batch, Budget, CellRow,
     ColumnReader, ColumnSchema, CursorFilter, HistoryEvent, KeyScope, Read, ReadReply, Selection,
-    Selector, blockers_of, column_schema, graph_view, history_events, node_view, select_nodes_from,
-    value_bytes,
+    Selector, StreamPosition, StreamSpec, blockers_of, column_schema, graph_view, history_events,
+    node_view, select_nodes_from, value_bytes,
 };
 use crate::records::{Record, RecordData};
 use crate::state::{EngineState, Event, Subject};
@@ -141,56 +141,54 @@ struct Cursor {
     last_touch_us: u64,
 }
 
-enum CursorBody {
+/// What a fetch returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
     /// One attribute's cells — `CURSOR_OPEN {attr, index, filter}`.
-    Column(ColumnCursor),
-    /// The key-aligned cursor — `CURSOR_OPEN {index: shared_key}`
-    /// (SPEC-02 §12.12).
-    Aligned(AlignedCursor),
+    Column,
+    /// Key-aligned rows — `CURSOR_OPEN {index: shared_key}` (SPEC-02 §12.12).
+    Aligned,
 }
 
-/// A column cursor: a column, the node set it covers, its filters, and where
-/// the last fetched batch stopped.
-struct ColumnCursor {
-    attr: AttrId,
-    schema: ColumnSchema,
-    /// `None` = every live node.
-    nodes: Option<BTreeSet<u32>>,
-    filter: CursorFilter,
-    /// Graphs holding this column, ascending — walked in order.
-    graphs: Vec<u16>,
-    graph_pos: usize,
-    /// The column's declared element type: part cells of I64 storage are
-    /// re-typed to it (`node_ref`, `timestamp`, `duration`).
-    elem: Option<ElemType>,
-    /// The node being paged: its cells, decoded once, and the next position.
-    buffer: Option<(u32, crate::read::RunCells, usize)>,
-    /// The last node fully drained in the current graph — the reader starts
-    /// after it.
-    done_through: Option<u32>,
-}
-
-/// A `shared_key` cursor: several vector attributes over the nodes of one
-/// key type, aligned per node on `k` — one reader per (column, graph).
-struct AlignedCursor {
-    schema: AlignedSchema,
-    /// Attribute id per column, aligned with `schema.columns`.
+/// Every cursor is a set of aligned columns over a node set: a column cursor
+/// is the one-column case, the `shared_key` cursor the general one. Either
+/// way ONE lazy reader per (column, graph) lives in the cursor — its state
+/// does — and the rows come out as ONE ascending `(node_id, k)` sequence
+/// over every graph.
+struct CursorBody {
+    shape: Shape,
+    /// The key the columns share (`shared_key` cursors).
+    key_type: Option<Key>,
+    /// One per column, in the cursor's column order.
+    columns: Vec<ColumnSchema>,
+    /// Attribute id per column.
     attrs: Vec<AttrId>,
     /// Element type per column (re-typing of part cells).
     elems: Vec<Option<ElemType>>,
-    /// The nodes in scope — always a concrete set: the key type's nodes,
-    /// narrowed by the scope. The key type selects; nothing widens it.
-    nodes: BTreeSet<u32>,
+    /// The nodes in scope; `None` = every live node. A `shared_key` cursor
+    /// always holds a concrete set: the key type's nodes, narrowed by the
+    /// scope — the key type selects, nothing widens it.
+    nodes: Option<BTreeSet<u32>>,
     filter: AlignedFilter,
     /// What each column's readers push down: the `k` range plus this
     /// column's own value range.
     column_filters: Vec<CursorFilter>,
-    /// Streams still being read: `(column, graph)`.
-    streams: Vec<(usize, u16)>,
+    /// The streams still being read.
+    streams: Vec<Stream>,
     /// The node being paged.
     buffer: Option<AlignedBuffer>,
-    /// The last node fully drained — the readers start after it.
+    /// The last node fully drained — a stream without a usable position
+    /// seeks to the node after it.
     done_through: Option<u32>,
+}
+
+/// One column of one graph: what it reads, and where its reader stopped.
+struct Stream {
+    col: usize,
+    graph: u16,
+    /// The reader's state at the end of the last fetch; `None` until the
+    /// stream is first opened.
+    position: Option<StreamPosition>,
 }
 
 /// One node's cells of every column, decoded once and drained across
@@ -224,6 +222,10 @@ pub struct Kernel {
     next_cursor_id: u64,
     /// How index-kind selectors were answered since open.
     index_stats: IndexStats,
+    /// Column readers opened since open: seeks (first read, or after a part
+    /// was replaced) and resumes (a stream continued where it stopped).
+    reader_seeks: u64,
+    reader_resumes: u64,
 }
 
 fn journal_dir(dir: &Path) -> PathBuf {
@@ -372,6 +374,8 @@ impl Kernel {
             cursors: BTreeMap::new(),
             next_cursor_id: 1,
             index_stats: IndexStats::default(),
+            reader_seeks: 0,
+            reader_resumes: 0,
         };
         kernel.manifest.snapshot_id = 1;
         kernel.write_snapshot(1)?;
@@ -422,6 +426,8 @@ impl Kernel {
             cursors: BTreeMap::new(),
             next_cursor_id: 1,
             index_stats: IndexStats::default(),
+            reader_seeks: 0,
+            reader_resumes: 0,
         };
         kernel.seed_columns(loaded.parts)?;
         // SPEC-03 §6: a torn tail is "dropped with warning".
@@ -999,17 +1005,31 @@ impl Kernel {
             id,
             Cursor {
                 session,
-                body: CursorBody::Column(ColumnCursor {
-                    attr: attr_id,
-                    schema,
+                body: CursorBody {
+                    shape: Shape::Column,
+                    key_type: None,
+                    columns: vec![schema],
+                    attrs: vec![attr_id],
+                    elems: vec![elem],
                     nodes,
-                    filter: filter.clone(),
-                    graphs: graphs.into_iter().collect(),
-                    graph_pos: 0,
-                    elem,
+                    filter: AlignedFilter {
+                        k: filter.k,
+                        values: filter.value.clone().map_or_else(BTreeMap::new, |range| {
+                            BTreeMap::from([(attr.clone(), range)])
+                        }),
+                    },
+                    column_filters: vec![filter.clone()],
+                    streams: graphs
+                        .into_iter()
+                        .map(|graph| Stream {
+                            col: 0,
+                            graph,
+                            position: None,
+                        })
+                        .collect(),
                     buffer: None,
                     done_through: None,
-                }),
+                },
                 last_touch_us: now,
             },
         );
@@ -1091,114 +1111,20 @@ impl Kernel {
             ));
         }
         let mut cursor = self.take_cursor(session, id)?;
-        let outcome = match &mut cursor.body {
-            CursorBody::Column(column) => self.stream(column, budget).map(Fetched::Column),
-            CursorBody::Aligned(aligned) => {
-                self.stream_aligned(aligned, budget).map(Fetched::Aligned)
-            }
-        };
+        let outcome = self.stream_aligned(&mut cursor.body, budget).and_then(
+            |(rows, remaining)| match cursor.body.shape {
+                Shape::Column => column_batch(&cursor.body, rows, remaining).map(Fetched::Column),
+                Shape::Aligned => {
+                    aligned_batch(&cursor.body, rows, remaining).map(Fetched::Aligned)
+                }
+            },
+        );
         cursor.last_touch_us = (self.options.clock)();
         self.cursors.insert(id, cursor);
         match outcome {
             Ok(fetched) => Ok(fetched),
             Err(e) => Err(self.fatal(e)),
         }
-    }
-
-    /// Pull the next batch out of the column (parts ⊕ staging) in
-    /// `(graph, node, k)` order. A node's cells are decoded ONCE per cursor
-    /// and drained across fetches, whatever the page size; a run that
-    /// liveness, selection or a filter excludes is never decoded.
-    fn stream(&mut self, cursor: &mut ColumnCursor, budget: Budget) -> Result<Batch, TxError> {
-        let mut rows: Vec<CellRow> = Vec::new();
-        let mut bytes = 0usize;
-        let mut remaining = false;
-        'fill: while cursor.graph_pos < cursor.graphs.len() {
-            let graph = cursor.graphs[cursor.graph_pos];
-            if cursor.buffer.is_none() {
-                self.ensure_column(graph, cursor.attr)?;
-                let part = self
-                    .columns
-                    .get(&(graph, cursor.attr.0))
-                    .and_then(|id| self.parts.get(id));
-                let after = cursor.done_through.map(|node| node.saturating_add(1));
-                let mut reader = ColumnReader::new(
-                    part,
-                    self.state.staging(),
-                    self.state.arrays(),
-                    cursor.attr,
-                    graph,
-                    after,
-                    cursor.elem.as_ref(),
-                );
-                loop {
-                    // Pushdown: a run of a dead or unselected node, or one
-                    // the filters exclude by directory / zone map, is left
-                    // undecoded. (Staged cells are merged in regardless.)
-                    let skip = |part: &Part, idx: usize| {
-                        let run_node = part.run_node(idx).0;
-                        !self.state.arrays().is_alive(NodeId(run_node))
-                            || cursor
-                                .nodes
-                                .as_ref()
-                                .is_some_and(|set| !set.contains(&run_node))
-                            || run_excluded(part, idx, &cursor.filter)
-                    };
-                    let Some((node, cells)) = reader.next_run(skip)? else {
-                        break;
-                    };
-                    // Staged cells arrive even when the part run was skipped:
-                    // liveness and selection hold for them too.
-                    let live = self.state.arrays().is_alive(NodeId(node));
-                    let selected = cursor.nodes.as_ref().is_none_or(|set| set.contains(&node));
-                    if !live || !selected || cells.is_empty() {
-                        continue;
-                    }
-                    cursor.buffer = Some((node, cells, 0));
-                    break;
-                }
-                if cursor.buffer.is_none() {
-                    // This graph's column is exhausted.
-                    cursor.graph_pos += 1;
-                    cursor.done_through = None;
-                    continue 'fill;
-                }
-            }
-            let mut drained = None;
-            if let Some((node, buffer, pos)) = cursor.buffer.as_mut() {
-                while let Some((k, lsn, value)) = buffer.get(*pos).cloned() {
-                    *pos += 1;
-                    if !admits(&cursor.filter, k, &value) {
-                        continue;
-                    }
-                    let size = value_bytes(&value);
-                    let over = rows.len() >= budget.rows
-                        || (!rows.is_empty() && bytes + size > budget.bytes);
-                    if over {
-                        // Not emitted: step back so the next fetch starts here.
-                        *pos -= 1;
-                        remaining = true;
-                        break 'fill;
-                    }
-                    bytes += size;
-                    rows.push(CellRow {
-                        node: *node,
-                        attr: cursor.attr,
-                        k,
-                        lsn,
-                        value,
-                    });
-                }
-                drained = Some(*node);
-            }
-            cursor.done_through = drained;
-            cursor.buffer = None;
-        }
-        Ok(Batch {
-            schema: cursor.schema.clone(),
-            rows,
-            remaining,
-        })
     }
 
     /// Open the key-aligned cursor (SPEC-02 §12.12; `docs/MODEL.md` §5): the
@@ -1238,7 +1164,11 @@ impl Kernel {
                 }
             }
             for graph in graphs {
-                streams.push((attrs.len(), graph));
+                streams.push(Stream {
+                    col: attrs.len(),
+                    graph,
+                    position: None,
+                });
             }
             columns.push(schema);
             attrs.push(id);
@@ -1251,80 +1181,109 @@ impl Kernel {
             id,
             Cursor {
                 session,
-                body: CursorBody::Aligned(AlignedCursor {
-                    schema: AlignedSchema {
-                        key_type: key_type.clone(),
-                        columns,
-                    },
+                body: CursorBody {
+                    shape: Shape::Aligned,
+                    key_type: Some(key_type.clone()),
+                    columns,
                     attrs,
                     elems,
-                    nodes: plan.nodes,
+                    nodes: Some(plan.nodes),
                     filter: filter.clone(),
                     column_filters: plan.column_filters,
                     streams,
                     buffer: None,
                     done_through: None,
-                }),
+                },
                 last_touch_us: now,
             },
         );
         Ok(id)
     }
 
-    /// Advance a key-aligned cursor to the next node that yields rows and
-    /// buffer that node's cells of every column — each run decoded ONCE per
-    /// cursor, whatever the page size. The value-filtered columns are read
-    /// first: a node where one of them has no matching cell has no row, and
-    /// the other columns' runs are left undecoded. `Ok(false)`: every stream
-    /// is exhausted.
-    fn next_aligned_node(&mut self, cursor: &mut AlignedCursor) -> Result<bool, TxError> {
-        for (col, graph) in &cursor.streams {
-            self.ensure_column(*graph, cursor.attrs[*col])?;
+    /// Advance a cursor to the next node that yields rows and buffer that
+    /// node's cells of every column — each run decoded ONCE per cursor,
+    /// whatever the page size.
+    ///
+    /// ONE LAZY READER PER STREAM. Every reader CONTINUES from the position
+    /// the last fetch left: it is re-attached to the live part and the
+    /// staging tail in O(1) + O(log n) and never re-reads the column from
+    /// its start. Only a stream without a usable position seeks — a fresh
+    /// one, or one whose part a checkpoint replaced — and it seeks by binary
+    /// search on the run directory and by key on the staging map. When this
+    /// returns, each stream's position is back in the cursor.
+    fn next_aligned_node(&mut self, cursor: &mut CursorBody) -> Result<bool, TxError> {
+        for stream in &cursor.streams {
+            self.ensure_column(stream.graph, cursor.attrs[stream.col])?;
         }
         let after = cursor.done_through.map(|node| node.saturating_add(1));
-        let mut readers: Vec<Option<ColumnReader<'_>>> = cursor
+        let staging = self.state.staging();
+        let arrays = self.state.arrays();
+        let (mut seeks, mut resumes) = (0u64, 0u64);
+        let mut readers: Vec<ColumnReader<'_>> = cursor
             .streams
             .iter()
-            .map(|(col, graph)| {
+            .map(|stream| {
+                let attr = cursor.attrs[stream.col];
                 let part = self
                     .columns
-                    .get(&(*graph, cursor.attrs[*col].0))
-                    .and_then(|id| self.parts.get(id));
-                Some(ColumnReader::new(
+                    .get(&(stream.graph, attr.0))
+                    .and_then(|id| self.parts.get(id).map(|part| (*id, part)));
+                if stream
+                    .position
+                    .is_some_and(|position| position.continues_in(part.map(|(id, _)| id)))
+                {
+                    resumes += 1;
+                } else {
+                    seeks += 1;
+                }
+                ColumnReader::open(
+                    StreamSpec {
+                        attr,
+                        graph: stream.graph,
+                        elem: cursor.elems[stream.col].clone(),
+                    },
                     part,
-                    self.state.staging(),
-                    self.state.arrays(),
-                    cursor.attrs[*col],
-                    *graph,
+                    staging,
+                    arrays,
+                    stream.position,
                     after,
-                    cursor.elems[*col].as_ref(),
-                ))
+                )
             })
             .collect();
+        let found = Self::advance_aligned(arrays, cursor, &mut readers)?;
+        drop(readers);
+        self.reader_seeks += seeks;
+        self.reader_resumes += resumes;
+        Ok(found)
+    }
+
+    /// The walk of [`Kernel::next_aligned_node`]: pull the least node among
+    /// the readers — every reader is node-ascending, so it is the next in
+    /// ONE `(node_id, k)` sequence across every graph — and buffer its cells.
+    /// The value-filtered columns are read first: a node where one of them
+    /// has no matching cell has no row, and the other columns' runs are left
+    /// undecoded. `Ok(false)`: every stream is exhausted.
+    fn advance_aligned(
+        arrays: &GraphArrays,
+        cursor: &mut CursorBody,
+        readers: &mut Vec<ColumnReader<'_>>,
+    ) -> Result<bool, TxError> {
         loop {
-            // Every reader is node-ascending: the least node among them is
-            // the next one in `(node_id, k)` order, across every graph.
-            let next = readers
-                .iter_mut()
-                .flatten()
-                .filter_map(ColumnReader::peek_node)
-                .min();
+            let next = readers.iter().filter_map(ColumnReader::peek_node).min();
             let Some(node) = next else {
                 break;
             };
             // Staged cells arrive even when a part run was skipped: liveness
             // and selection hold for them too.
-            let admit = self.state.arrays().is_alive(NodeId(node)) && cursor.nodes.contains(&node);
+            let admit = arrays.is_alive(NodeId(node))
+                && cursor.nodes.as_ref().is_none_or(|set| set.contains(&node));
             let mut cols: Vec<Option<crate::read::RunCells>> = vec![None; cursor.attrs.len()];
             // Phase 1 — the value-filtered columns decide whether the node
             // has a row at all.
             let mut has_row = admit;
             for (i, reader) in readers.iter_mut().enumerate() {
-                let (col, _) = cursor.streams[i];
+                let (col, _) = (cursor.streams[i].col, cursor.streams[i].graph);
                 let Some(range) = cursor.column_filters[col].value.clone() else {
-                    continue;
-                };
-                let Some(reader) = reader else {
                     continue;
                 };
                 if reader.peek_node() != Some(node) {
@@ -1349,13 +1308,10 @@ impl Kernel {
             // Phase 2 — the remaining columns, only for a node that has a
             // row; runs outside the key range are left undecoded.
             for (i, reader) in readers.iter_mut().enumerate() {
-                let (col, _) = cursor.streams[i];
+                let col = cursor.streams[i].col;
                 if cursor.column_filters[col].value.is_some() {
                     continue;
                 }
-                let Some(reader) = reader else {
-                    continue;
-                };
                 if reader.peek_node() != Some(node) {
                     continue;
                 }
@@ -1370,10 +1326,7 @@ impl Kernel {
             // Streams that ran dry leave the cursor.
             let mut i = 0;
             while i < readers.len() {
-                if readers[i]
-                    .as_mut()
-                    .is_none_or(|reader| reader.peek_node().is_none())
-                {
+                if readers[i].peek_node().is_none() {
                     readers.remove(i);
                     cursor.streams.remove(i);
                 } else {
@@ -1390,6 +1343,9 @@ impl Kernel {
             if ks.is_empty() {
                 continue;
             }
+            for (stream, reader) in cursor.streams.iter_mut().zip(readers.iter()) {
+                stream.position = Some(reader.position());
+            }
             cursor.buffer = Some(AlignedBuffer {
                 node,
                 cols,
@@ -1398,16 +1354,17 @@ impl Kernel {
             });
             return Ok(true);
         }
+        cursor.streams.clear();
         Ok(false)
     }
 
-    /// Pull the next batch out of a key-aligned cursor: rows in
-    /// `(node_id, k)` order over every node in scope.
+    /// Pull the next rows out of a cursor: ONE `(node_id, k)` sequence over
+    /// every node in scope — `(rows, more are waiting)`.
     fn stream_aligned(
         &mut self,
-        cursor: &mut AlignedCursor,
+        cursor: &mut CursorBody,
         budget: Budget,
-    ) -> Result<AlignedBatch, TxError> {
+    ) -> Result<(Vec<AlignedRow>, bool), TxError> {
         let mut rows: Vec<AlignedRow> = Vec::new();
         let mut bytes = 0usize;
         let mut remaining = false;
@@ -1419,8 +1376,7 @@ impl Kernel {
             if let Some(buffer) = cursor.buffer.as_mut() {
                 let node = buffer.node;
                 while let Some(&k) = buffer.ks.get(buffer.pos) {
-                    let Some(cells) =
-                        aligned_row(buffer, k, &cursor.filter, &cursor.schema.columns)
+                    let Some(cells) = aligned_row(buffer, k, &cursor.filter, &cursor.columns)
                     else {
                         buffer.pos += 1;
                         continue;
@@ -1429,7 +1385,6 @@ impl Kernel {
                     let over = rows.len() >= budget.rows
                         || (!rows.is_empty() && bytes + size > budget.bytes);
                     if over {
-                        // Not emitted: the next fetch starts at this row.
                         remaining = true;
                         break 'fill;
                     }
@@ -1446,11 +1401,15 @@ impl Kernel {
                 cursor.buffer = None;
             }
         }
-        Ok(AlignedBatch {
-            schema: cursor.schema.clone(),
-            rows,
-            remaining,
-        })
+        Ok((rows, remaining))
+    }
+
+    /// How many column readers were opened since open: `(seeks, resumes)`. A
+    /// seek is a stream's first read, or its re-read after a checkpoint
+    /// replaced its part; a resume continues a stream where its previous
+    /// reader stopped — the only kind a paged drain should produce.
+    pub fn cursor_reader_stats(&self) -> (u64, u64) {
+        (self.reader_seeks, self.reader_resumes)
     }
 
     /// How index-kind selectors (`by_state`, `attr_presence`,
@@ -2150,6 +2109,58 @@ fn aligned_row(
         }
     }
     Some(cells)
+}
+
+/// A one-column cursor's page: the cells of its single column. A row of a
+/// one-column cursor has exactly one cell — its `k` exists because the
+/// column has a cell there — so anything else is an invariant.
+fn column_batch(
+    body: &CursorBody,
+    rows: Vec<AlignedRow>,
+    remaining: bool,
+) -> Result<Batch, TxError> {
+    let attr = body.attrs[0];
+    let mut cells = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(cell) = row.cells[0].as_ref() else {
+            return Err(invariant(format!(
+                "a one-column cursor row at ({}, {}) without a cell",
+                row.node, row.k
+            )));
+        };
+        cells.push(CellRow {
+            node: row.node,
+            attr,
+            k: row.k,
+            lsn: cell.lsn,
+            value: cell.value.clone(),
+        });
+    }
+    Ok(Batch {
+        schema: body.columns[0].clone(),
+        rows: cells,
+        remaining,
+    })
+}
+
+/// A `shared_key` cursor's page.
+fn aligned_batch(
+    body: &CursorBody,
+    rows: Vec<AlignedRow>,
+    remaining: bool,
+) -> Result<AlignedBatch, TxError> {
+    let key_type = body
+        .key_type
+        .clone()
+        .ok_or_else(|| invariant("a shared_key cursor names its key type"))?;
+    Ok(AlignedBatch {
+        schema: AlignedSchema {
+            key_type,
+            columns: body.columns.clone(),
+        },
+        rows,
+        remaining,
+    })
 }
 
 /// A conservative in-memory size of an aligned row — the `bytes` half of a

@@ -131,6 +131,7 @@ fn drain(
     let mut schemas = Vec::new();
     let mut rows = Vec::new();
     loop {
+        assert!(schemas.len() < 100_000, "a cursor reaches its end");
         match read(kernel, &Read::CursorFetch { cursor, budget }) {
             ReadReply::Batch(batch) => {
                 schemas.push(batch.schema.fingerprint());

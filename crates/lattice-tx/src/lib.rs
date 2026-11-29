@@ -39,8 +39,8 @@ pub use lock::SubtreeLockTable;
 pub use read::{
     AlignedBatch, AlignedCell, AlignedFilter, AlignedRow, AlignedSchema, Batch, BlockerEntry,
     Budget, CellRow, ColumnSchema, CursorFilter, EdgeRow, GraphView, HistoryEvent, KeyScope,
-    NodeRow, NodeView, Read, ReadReply, Selection, Selector, VectorPreview, blockers_of,
-    graph_view, node_view, select_nodes, select_nodes_from,
+    NodeRow, NodeView, Read, ReadReply, Selection, Selector, StreamPosition, StreamSpec,
+    VectorPreview, blockers_of, graph_view, node_view, select_nodes, select_nodes_from,
 };
 pub use records::{Record, RecordData, RecordError, Row};
 pub use state::{EngineState, Event, EventKind, Planned, Subject};

@@ -35,7 +35,7 @@ use lattice_engine::blockers::Blocker;
 use lattice_schema::entities::{AttrType, ElemType, IndexKind, ScalarType};
 use lattice_schema::key::Key;
 use lattice_storage::part::Part;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 
 /// Which nodes a cursor covers. Every selector picks a NODE SET. The
 /// `shared_key` cursor of SPEC-02 §8 is not here: it is not a node-set
@@ -233,10 +233,8 @@ impl ColumnSchema {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Batch {
     pub schema: ColumnSchema,
-    /// Ascending by `(node, k)` inside a graph. A column held in several
-    /// graphs is walked graph by graph, so across graphs the order is
-    /// `(graph, node, k)` — unlike a key-aligned batch, which is one
-    /// `(node_id, k)` sequence (BACKLOG ED-33).
+    /// ONE ascending `(node, k)` sequence over every graph — the same order
+    /// as a key-aligned batch (BACKLOG ED-33).
     pub rows: Vec<CellRow>,
     /// More rows are waiting behind this batch.
     pub remaining: bool,
@@ -926,84 +924,149 @@ pub fn value_bytes(v: &Value) -> usize {
 
 /// One node's merged cells of a column: `(k, lsn, value)`, k-ascending.
 pub type RunCells = Vec<(u64, u64, Value)>;
+/// A node's staged cells of one attribute: `k → (lsn, value)`.
+type StagedCells = BTreeMap<u64, (u64, Value)>;
 
-/// A node's staged cells of one column: `(node id, k → (lsn, value))`.
-type StagedRun<'a> = (u32, &'a BTreeMap<u64, (u64, Value)>);
+/// The staging key right after `(node, attr)` — the first key not yet
+/// examined once that one is done with.
+fn key_after(node: u32, attr: u16) -> (u32, u16) {
+    match attr.checked_add(1) {
+        Some(attr) => (node, attr),
+        None => (node.saturating_add(1), 0),
+    }
+}
 
-/// A column as node-ascending runs: the part's runs merged with the staging
-/// tail (staged cells win — they are newer). Built per fetch; cheap. One
-/// column of ONE graph: the part is keyed `(graph, attribute)` and the
+/// Where a column stream stopped. The cursor keeps it between fetches: a
+/// stream is never re-read from the start of a column, it CONTINUES — the
+/// next fetch re-attaches this state to the live part and the staging tail
+/// in O(1) + O(log n), whatever went on before (BACKLOG ED-33).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamPosition {
+    /// The part the stream was reading (`None` = the column had none).
+    pub part: Option<u64>,
+    /// The next part run to read — valid while the column's live part is
+    /// still `part`; a replaced part re-seeks by node instead.
+    pub run_idx: usize,
+    /// The first staging key not yet examined, as `(node, attr)`.
+    pub staged_from: (u32, u16),
+}
+
+impl StreamPosition {
+    /// Can a stream over `part` (the column's live part id) continue from
+    /// this position? False for a fresh stream, and after a checkpoint
+    /// replaced the part.
+    pub fn continues_in(&self, part: Option<u64>) -> bool {
+        self.part == part
+    }
+}
+
+/// What a column stream reads: one attribute, in one graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamSpec {
+    pub attr: AttrId,
+    pub graph: u16,
+    /// The column's declared element type: part cells of I64 storage are
+    /// re-typed to it (`node_ref`, `timestamp`, `duration`). `None` for
+    /// record columns (they decode whole).
+    pub elem: Option<ElemType>,
+}
+
+/// One column of one graph as node-ascending runs: the part's runs merged
+/// with the staging tail (staged cells win — they are newer).
+///
+/// ONE LAZY READER PER STREAM. The part is keyed `(graph, attribute)` and the
 /// staged runs are the cells of that attribute written to nodes of that
 /// graph — an attribute shared by types that live in several graphs has one
-/// reader per graph, and every staged cell belongs to exactly one of them.
+/// stream per graph, and every staged cell belongs to exactly one of them.
+/// [`ColumnReader::position`] hands the stream's state back when a fetch
+/// ends and [`ColumnReader::open`] continues from it; only a stream without
+/// a usable position — a fresh one, or one whose part a checkpoint replaced
+/// — seeks by node: by binary search on the run directory, by key on the
+/// staging map. Nothing is ever stepped over a second time.
 pub struct ColumnReader<'a> {
-    part: Option<&'a Part>,
+    spec: StreamSpec,
+    /// The column's live part, by id.
+    part: Option<(u64, &'a Part)>,
     run_idx: usize,
-    staged: Vec<StagedRun<'a>>,
-    staged_pos: usize,
-    /// Resume point: nothing before this node is read — nor decoded.
-    after: Option<u32>,
-    /// The column's declared element type: part cells of I64 storage are
-    /// re-typed to it. `None` for record columns (they decode whole).
-    elem: Option<&'a ElemType>,
+    /// Staging entries from `staged_from` on, examined lazily — each one at
+    /// most once in the life of the stream.
+    staged: btree_map::Range<'a, (u32, u16), StagedCells>,
+    /// The staged run the reader is parked on: this column's, unread.
+    staged_current: Option<(u32, &'a StagedCells)>,
+    staged_from: (u32, u16),
+    arrays: &'a GraphArrays,
 }
 
 impl<'a> ColumnReader<'a> {
-    /// `after_node`: start at the first node ≥ it (a resumed cursor).
-    pub fn new(
-        part: Option<&'a Part>,
+    /// Open a stream for one fetch. A position taken over the SAME part
+    /// continues the stream; anything else seeks to the first node ≥ `after`
+    /// (`None` = the first node).
+    pub fn open(
+        spec: StreamSpec,
+        part: Option<(u64, &'a Part)>,
         staging: &'a Staging,
         arrays: &'a GraphArrays,
-        attr: AttrId,
-        graph: u16,
-        after_node: Option<u32>,
-        elem: Option<&'a ElemType>,
+        position: Option<StreamPosition>,
+        after: Option<u32>,
     ) -> Self {
-        let staged = staging
-            .iter()
-            .filter(|((n, a), _)| {
-                *a == attr.0
-                    && arrays.graph_of(NodeId(*n)).0 == graph
-                    && after_node.is_none_or(|after| *n >= after)
-            })
-            .map(|((n, _), cells)| (*n, cells))
-            .collect();
-        Self {
+        let (run_idx, staged, staged_from) = match position {
+            Some(position) if position.continues_in(part.map(|(id, _)| id)) => (
+                position.run_idx,
+                staging.range(position.staged_from..),
+                position.staged_from,
+            ),
+            _ => {
+                let run_idx = match (part, after) {
+                    (Some((_, part)), Some(node)) => part
+                        .run_index_at_or_after(NodeId(node))
+                        .unwrap_or(part.run_count()),
+                    _ => 0,
+                };
+                match after {
+                    Some(node) => (run_idx, staging.range((node, 0u16)..), (node, 0)),
+                    None => (run_idx, staging.range(..), (0, 0)),
+                }
+            }
+        };
+        let mut reader = Self {
+            spec,
             part,
-            run_idx: 0,
+            run_idx,
             staged,
-            staged_pos: 0,
-            after: after_node,
-            elem,
+            staged_current: None,
+            staged_from,
+            arrays,
+        };
+        reader.park_staged();
+        reader
+    }
+
+    /// Park on the next staged run of this column: the first entry not yet
+    /// examined that is this attribute's, written to a node of this graph.
+    /// Other columns' entries on the way are done with for good.
+    fn park_staged(&mut self) {
+        for ((node, attr), cells) in self.staged.by_ref() {
+            if *attr == self.spec.attr.0 && self.arrays.graph_of(NodeId(*node)).0 == self.spec.graph
+            {
+                self.staged_current = Some((*node, cells));
+                return;
+            }
+            self.staged_from = key_after(*node, *attr);
         }
+        self.staged_current = None;
     }
 
     /// The node the next run belongs to, `None` when the column is
-    /// exhausted. Everything before the resume point is stepped over,
-    /// decoding nothing.
-    pub fn peek_node(&mut self) -> Option<u32> {
-        loop {
-            let part_node = self
-                .part
-                .filter(|p| self.run_idx < p.run_count())
-                .map(|p| p.run_node(self.run_idx).0);
-            let staged_node = self.staged.get(self.staged_pos).map(|(n, _)| *n);
-            let node = match (part_node, staged_node) {
-                (None, None) => return None,
-                (Some(p), Some(s)) => p.min(s),
-                (Some(p), None) | (None, Some(p)) => p,
-            };
-            // Before the resume point: step over the node, decoding nothing.
-            if self.after.is_some_and(|after| node < after) {
-                if part_node == Some(node) {
-                    self.run_idx += 1;
-                }
-                if staged_node == Some(node) {
-                    self.staged_pos += 1;
-                }
-                continue;
-            }
-            return Some(node);
+    /// exhausted.
+    pub fn peek_node(&self) -> Option<u32> {
+        let part_node = self.part.and_then(|(_, part)| {
+            (self.run_idx < part.run_count()).then(|| part.run_node(self.run_idx).0)
+        });
+        let staged_node = self.staged_current.map(|(node, _)| node);
+        match (part_node, staged_node) {
+            (None, None) => None,
+            (Some(part), Some(staged)) => Some(part.min(staged)),
+            (Some(node), None) | (None, Some(node)) => Some(node),
         }
     }
 
@@ -1017,22 +1080,17 @@ impl<'a> ColumnReader<'a> {
         let Some(node) = self.peek_node() else {
             return Ok(None);
         };
-        let part_node = self
-            .part
-            .filter(|p| self.run_idx < p.run_count())
-            .map(|p| p.run_node(self.run_idx).0);
-        let staged_node = self.staged.get(self.staged_pos).map(|(n, _)| *n);
         let mut cells: RunCells = Vec::new();
-        if part_node == Some(node) {
-            let part = self
-                .part
-                .ok_or_else(|| crate::error::invariant("part run without a part"))?;
+        if let Some((_, part)) = self.part
+            && self.run_idx < part.run_count()
+            && part.run_node(self.run_idx).0 == node
+        {
             if !skip_part_run(part, self.run_idx) {
                 for cell in part.run_cells(self.run_idx)? {
                     let Some(value) = cell.value else {
                         continue;
                     };
-                    let value = match self.elem {
+                    let value = match self.spec.elem.as_ref() {
                         Some(elem) => crate::kernel::retype(elem, value)?,
                         None => value,
                     };
@@ -1041,16 +1099,29 @@ impl<'a> ColumnReader<'a> {
             }
             self.run_idx += 1;
         }
-        if staged_node == Some(node) {
-            for (k, (lsn, value)) in self.staged[self.staged_pos].1 {
-                match cells.iter_mut().find(|(ck, _, _)| ck == k) {
+        if let Some((staged_node, staged)) = self.staged_current
+            && staged_node == node
+        {
+            for (k, (lsn, value)) in staged {
+                match cells.iter_mut().find(|(run_k, _, _)| run_k == k) {
                     Some(slot) => *slot = (*k, *lsn, value.clone()),
                     None => cells.push((*k, *lsn, value.clone())),
                 }
             }
-            self.staged_pos += 1;
+            self.staged_current = None;
+            self.staged_from = key_after(node, self.spec.attr.0);
+            self.park_staged();
         }
         cells.sort_by_key(|(k, _, _)| *k);
         Ok(Some((node, cells)))
+    }
+
+    /// The stream's state — keep it, and the next fetch continues here.
+    pub fn position(&self) -> StreamPosition {
+        StreamPosition {
+            part: self.part.map(|(id, _)| id),
+            run_idx: self.run_idx,
+            staged_from: self.staged_from,
+        }
     }
 }
