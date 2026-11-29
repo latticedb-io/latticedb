@@ -2,6 +2,12 @@
 
 > Updated: 2026-11-29 · Read this first after any restart, then continue from "Next".
 
+> **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
+> Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
+> The previous session broke this four times in a row by mirroring the owner's language and
+> was restarted for it. Check the language of every reply before sending it. No exceptions,
+> no "for this session": the rule is binding on every agent and every session.
+
 ## Where we are
 
 M0–M2 tagged. M3 in progress under the re-cut order (MANIFEST §10 "Sequence re-cut",
@@ -17,8 +23,9 @@ M0–M2 tagged. M3 in progress under the re-cut order (MANIFEST §10 "Sequence r
   - `ce16c5f` one lazy reader per cursor: column cursors ride the `(node_id, k)` reader,
     reader STATE lives in the cursor, a checkpoint re-seeks by binary search (ED-33).
   - `ac3dfe8` + `b6e765a` grant/revoke-only schema txns skip the IndexDef rebuild (ED-35).
-  - the ledger commit after that: DEC-13/14 (SPEC-02 §12.13–14: read shapes, cursor
-    kernels), T-321 opened between T-318 and T-319.
+  - `1765cfd` DEC-13/14 (SPEC-02 §12.13–14: read shapes, cursor kernels), T-321 opened
+    between T-318 and T-319.
+  - `c071813` AGENTS.md rule 8 made strict and project-wide (English only).
   Whole workspace at `b6e765a`: **303 tests green, `cargo fmt --check` clean,
   `cargo clippy --workspace --all-targets -- -D warnings` clean.**
   Tests: `lattice-tx` kernel_indices (8), shared_key_cursor (8), cursor_readers (3),
