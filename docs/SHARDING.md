@@ -209,41 +209,12 @@ expensive to retrofit:
 
 ## 7. Decisions and research tasks
 
-### 7.0 What "lifting the materialized-view non-goal" means
+### 7.0 The OLAP graph and the v1 non-goal — no conflict
 
-A **non-goal** is something the v1 contract deliberately does not build — MANIFEST §4,
-"Do not build". One of them: "No materialized rollups / continuous aggregates in v1
-(parked: future computed-attribute kind)". A **materialized view** is data derived from
-other data but *stored*, and kept up to date whenever its source changes. The OLAP graph
-of proposal 5 — the attributes of OLTP nodes recorded as long vectors in another graph —
-is exactly that: a stored, continuously updated derivation. So the contract as written
-says "do not build this in v1". "Lifting the non-goal" means making it allowed on
-purpose: a decision entry (MANIFEST §10 + the owning spec) approved by the architect
-pair, instead of the feature drifting in. It was parked for complexity, not impossibility:
-nothing technical blocks it in M6; it only has to be decided.
+"No materialized rollups / continuous aggregates in v1" (MANIFEST §4) is a **v1**
+non-goal, and v1 ends with M5. Sharding — the derived OLAP graph included — is M6+, so
+nothing in v1 conflicts with it and nothing is "lifted": it becomes M6 scope when that
+milestone is planned. (An earlier version of this section called it a blocker; that
+conflated v1 scope with M6 scope.)
 
-### 7.1 Decided by the owner (2026-11-28)
-
-- **Scale targets (SQ-43)** — the proposed numbers stand, and they are **database
-  configuration with defaults, nothing hardcoded** (SPEC-02 §10 law): 10 M nodes and
-  10⁹ cells per database; 10⁶ cells in one vector before a segment split matters; p99
-  under 10 ms for node reads and single-command writes (laptop profile); at least
-  10 k committed commands per second on one sequencer.
-- **Cuts live on the composition axis only (SQ-46).** The dependency DAG is never cut:
-  sharding must *implement* that restriction, not assume it. Phase 1 therefore cuts only
-  where no dependency edge crosses; making a dependency edge cross shards is a later,
-  explicit feature.
-
-### 7.2 Research tasks — options + a recommendation each, due before M6 opens
-
-| # | Question | First-pass recommendation | To compare against |
-|---|---|---|---|
-| R-1 | How a split sequence records its order (SQ-44) | an explicit sequence key on the segment type — a sequence id plus an index, never creation order (a re-run instance breaks creation order) | Kafka partition numbering; TimescaleDB chunk ranges |
-| R-2 | Automatic vs manual segmentation (SQ-45) | both, as two policies over one mechanism: automatic by a configured size threshold; manual placement by the database maintainer ("this graph belongs to shard X"). Manual decisions are journaled exactly like automatic ones | MongoDB zone sharding; Vitess VSchema; YugabyteDB placement rules |
-| R-3 | Vertical sharding on attribute sets + one shared key (SQ-13 follow-up) | yes — the placement unit is the **attribute set**, not the node instance: a node is the set of attribute sets sharing its KeyType; vertical sharding places different attribute sets of one KeyType on different shard groups, aligned by `shared_key` | Bigtable/Cassandra column families; Vitess vtables; column-group partitioning |
-| R-4 | The derived OLAP graph (SQ-48) | a journal-following replica that *projects*: the same change feed (watches, BL-01) feeds a graph whose nodes hold long vectors — without touching the v1 model; requires lifting the materialized-view non-goal | ClickHouse replicating from PostgreSQL; Citus columnar; TimescaleDB continuous aggregates |
-| R-5 | Replication protocol (SQ-49) | start with journal shipping on the BL-101 seam (leader epoch for failover), evaluate a Raft library per shard group for M6 | PostgreSQL synchronous replication; FoundationDB; CockroachDB ranges |
-| R-6 | Placement metadata (SQ-50) | an internal meta group inside the cluster (no external dependency such as etcd), bootstrapped from the host config | CockroachDB meta1/meta2; MongoDB config servers; Spanner placement |
-
-Each task ends in a short options paper in this document and a recommendation the owner
-accepts or changes. Nothing in M6 starts before all six are closed.
+#
