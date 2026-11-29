@@ -900,15 +900,16 @@ CLI would let a user arm a guard that silently never fires.
 
 
 **ED-35 · Every schema txn rebuilds every IndexDef view — grants included · T-315, measured
-on the research pass 2026-11-29 · fix proposed now, the precise form with evidence.**
+on the research pass 2026-11-29 · the grant skip FIXED in the T-315 follow-up; the precise
+per-op form waits for evidence.**
 `apply_schema_ops` rebuilds all views after ANY committed schema txn. Measured (release
 build): 55 ms per 100 000 nodes and 0.61 s per 1 M nodes for 4 views — and one `GRANT`
 record costs exactly the same. Linear: ≈ 6 s per schema txn at the SQ-43 target of 10 M
 nodes with 4 views, ≈ 12 s with 8 — for an operation that changed nothing a view reads.
-**Recommendation.** Now: skip the rebuild when every op of the txn is a `GrantOp` or
-`Revoke` (the common no-op case; five lines, plus a test that a grant leaves
-`Kernel::index_rebuilds` unchanged and the views identical). With evidence (T-501, SQ-43
-scale): rebuild only what a txn can touch — a `CreateIndex` fills its own view, a
+**Done (2026-11-29).** A txn whose every op is a `GrantOp` or `Revoke` skips the rebuild
+(`kernel_indices.rs` `grants_do_not_rebuild_the_index_views`: no rebuild, no rebuild event,
+views byte-identical; a txn carrying a grant AND another op rebuilds once). **With
+evidence (T-501, SQ-43 scale):** rebuild only what a txn can touch — a `CreateIndex` fills its own view, a
 `DropIndex` drops it, and the full rebuild stays the default for every op not proven
 view-irrelevant, so a new op kind (DEC-07/08) can never go stale by omission. Never by
 op-by-op whitelist of the relevant ones: stale-by-default is the safe direction.

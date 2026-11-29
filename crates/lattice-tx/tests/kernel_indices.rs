@@ -166,6 +166,17 @@ fn populated(name: &str, tasks: usize) -> (Kernel, NodeId, Vec<NodeId>) {
 
 // -- manual filters: the oracle, read straight off the base data ------------
 
+fn roster_task(kernel: &mut Kernel, project: NodeId) -> NodeId {
+    create(kernel, "task", Some(project.0), title("t"))
+}
+
+fn single_roster(project: NodeId, task: NodeId) -> Roster {
+    let mut roster = Roster::default();
+    roster.add("project", project);
+    roster.add("task", task);
+    roster
+}
+
 fn attr_id(kernel: &Kernel, attr: &str) -> u16 {
     kernel.state().machine().compiled_ref().attr_ids[&key(attr)].0
 }
@@ -1540,6 +1551,99 @@ fn sgt_12_2_an_index_is_a_derived_view_and_every_rebuild_is_logged() {
         "the checkpoint holds the schema txns now: {}",
         opened[1]
     );
+    assert_rebuild_is_identity(&mut kernel);
+    kernel.close().expect("close");
+}
+
+/// ED-35: a grant changes nothing an IndexDef view reads, so a txn of grants
+/// alone leaves the views exactly as they were — no rebuild, no rebuild
+/// event. Any other schema txn still rebuilds (an op kind not known to be
+/// view-irrelevant always does).
+#[test]
+fn grants_do_not_rebuild_the_index_views() {
+    const DB: u32 = 3_155;
+    install_capture_subscriber();
+    let dir = test_dir("ed35_grants");
+    let mut kernel = Kernel::create(&dir, DB, options()).expect("create database");
+    let mut ops = schema_ops();
+    ops.extend(index_ops());
+    schema(&mut kernel, ops);
+    let project = create(&mut kernel, "project", None, vec![]);
+    let task = roster_task(&mut kernel, project);
+    let views_before = views(&kernel);
+    let rebuilds = kernel.index_rebuilds();
+    let marker = format!("\"database_id\":{DB}");
+    let rebuild_events = || {
+        captured_lines(&marker)
+            .into_iter()
+            .filter(|l| l.contains("\"event\":\"kernel.index_rebuilt\""))
+            .count()
+    };
+    let events_before = rebuild_events();
+
+    schema(
+        &mut kernel,
+        vec![lattice_schema::entities::Role {
+            key: key("reader"),
+            scopes: vec![lattice_schema::entities::Scope::ReadSubtree],
+        }]
+        .into_iter()
+        .map(|role| SchemaOp::CreateRole(role))
+        .collect(),
+    );
+    let after_role = (kernel.index_rebuilds(), rebuild_events());
+    let views_after_role = views(&kernel);
+
+    let grant = lattice_schema::entities::Grant {
+        role: key("reader"),
+        subject: "agent-7".into(),
+        target: lattice_schema::entities::GrantTarget::Graph(key("pm")),
+    };
+    for _ in 0..3 {
+        kernel
+            .execute(
+                0,
+                &subject(),
+                &Command::Grant {
+                    grant: grant.clone(),
+                },
+            )
+            .expect("grant");
+    }
+    kernel
+        .execute(
+            0,
+            &subject(),
+            &Command::Revoke {
+                role: key("reader"),
+                subject: "agent-7".into(),
+                target: lattice_schema::entities::GrantTarget::Graph(key("pm")),
+            },
+        )
+        .expect("revoke");
+    assert_eq!(
+        kernel.index_rebuilds(),
+        after_role.0,
+        "no grant rebuilt the views"
+    );
+    assert_eq!(rebuild_events(), after_role.1, "no grant logged a rebuild");
+    assert_eq!(views(&kernel), views_after_role, "the views are untouched");
+    assert_eq!(
+        views_after_role, views_before,
+        "… and a role did not change them either"
+    );
+
+    // A txn that carries a grant AND a real op rebuilds — once.
+    schema(
+        &mut kernel,
+        vec![
+            SchemaOp::GrantOp(grant),
+            by_state("idx_project_state", "project"),
+        ],
+    );
+    assert_eq!(kernel.index_rebuilds(), after_role.0 + 1);
+    assert_eq!(rebuild_events(), after_role.1 + 1);
+    assert_views_equal_the_manual_filters(&kernel, &single_roster(project, task));
     assert_rebuild_is_identity(&mut kernel);
     kernel.close().expect("close");
 }

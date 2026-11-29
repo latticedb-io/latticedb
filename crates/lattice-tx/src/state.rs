@@ -1505,14 +1505,22 @@ impl EngineState {
     }
 
     fn apply_schema_ops(&mut self, ops: Vec<SchemaOp>) -> Result<u64, TxError> {
+        // Grants are the one op family no IndexDef view reads (BACKLOG
+        // ED-35): a txn of nothing else leaves the views alone. Every other
+        // schema txn rebuilds them — it may declare or drop an IndexDef, and
+        // may re-key what a view is built over: nothing is carried across
+        // the epoch, and an op kind not known to be view-irrelevant rebuilds.
+        let touches_views = ops
+            .iter()
+            .any(|op| !matches!(op, SchemaOp::GrantOp(_) | SchemaOp::Revoke { .. }));
         let epoch = self
             .schema
             .commit(ops)
             .map_err(|e| invariant(format!("committed schema txn rejected on apply: {e}")))?;
         self.recompile()?;
-        // A schema txn may declare or drop an IndexDef, and may re-key what
-        // a view is built over: nothing is carried across the epoch.
-        self.rebuild_indices()?;
+        if touches_views {
+            self.rebuild_indices()?;
+        }
         Ok(epoch)
     }
 
