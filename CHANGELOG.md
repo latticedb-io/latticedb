@@ -67,6 +67,12 @@ and, where a contract decision is involved, its DEC.
   `aggregate {sum | avg | min | max | count | first | latest}` — and folds each node's
   cells instead of listing them, one node at a time whatever the vector's size.
   `latticedb-cli cursor --attr a --kernel latest | top:<k>:<greatest|least> | agg:<fn>`.
+- **`latticedb release`** — the release check of `docs/VERSIONING.md` §9. The next
+  version is derived from the changelog and the previous tag and anything else is
+  refused: a `Cargo.toml` not at the derived version, a golden test changed with no
+  `BREAKING` line, a stage going backwards, a stable cut without the 1.0.0 gates
+  confirmed, a crate with a version of its own. `--cut` tags, `--verify-tag` is the
+  CI form (job `release-tag`, on every `v…` tag).
 - **T-323 scheduled**: the access-control research (grants on a graph, a subtree,
   a node), between T-317 and T-318.
 - **Versioning**: `docs/VERSIONING.md`, this changelog, README badges;

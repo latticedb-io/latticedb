@@ -13,4 +13,6 @@ pub mod host;
 pub mod kernel_options;
 /// Process logging (ARCHITECTURE §12.1) — the Host owns the subscriber.
 pub mod logging;
+/// The release check (`docs/VERSIONING.md` §9): the version is derived, never chosen.
+pub mod release;
 pub mod smoke;

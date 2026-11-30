@@ -134,7 +134,17 @@ entry + the owning spec + `docs/MODEL.md`.
   `latest_per_node`, `top_k` (by key), `aggregate` (one node at a time; refusals at
   open; an overflowing sum refused, the cursor kept); CLI `--kernel`. Found and fixed
   ED-43: a quadratic merge in the column reader (100 000 cells: 52 s → 2.6 s). Tests:
-  `lattice-tx` cursor_kernels 7; CLI acceptance 15. Twelve mutations killed. Also lands there: the
+  `lattice-tx` cursor_kernels 7; CLI acceptance 15. Twelve mutations killed.
+- **T-319's release check — landed early** (2026-11-30): `latticedb::release` +
+  `latticedb release [--cut [--push]] [--verify-tag v…] [--stage …] [--gates-confirmed]`,
+  CI job `release-tag` on every `v…` tag; VERSIONING §9 in force. Tests:
+  `latticedb` release_check 11; nine mutations killed. The listeners themselves wait
+  on SQ-04 / SQ-05 / SQ-30 / SQ-32 (owner decisions).
+- **Stopped here (2026-11-30)**: everything that waits on no owner decision is done
+  — T-317 (review), T-318's first half, T-321, T-323's paper, T-324, T-325, the
+  release check. Waiting on the owner: `docs/ACCESS-CONTROL.md` §9 (D1–D9) for
+  T-318's authorization half; SQ-04/05/30/32 for T-319's listeners; ED-15's durable
+  home. 471 workspace tests green. Also lands there: the
    override NAME validated at schema commit (today: refused when a part is written —
    ED-09).
    Then **T-323 access-control research** (owner request 2026-11-30; BACKLOG SQ-57 has

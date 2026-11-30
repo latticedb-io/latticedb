@@ -4,7 +4,8 @@
 //!
 //! Surface: `config validate <file>` and `config autodetect` (SPEC-02 §10
 //! names the verb form), `--smoke <dir>` / `--verify <dir>` — T-111's M1 exit
-//! smoke. The listeners (`serve`) come with T-319.
+//! smoke; `release` — the release check of `docs/VERSIONING.md` §9, run from
+//! the repository root. The listeners (`serve`) come with T-319.
 
 use std::fs;
 use std::path::Path;
@@ -12,6 +13,7 @@ use std::process::ExitCode;
 
 use latticedb::config::autodetect::{DiskClass, HostSpecs, autodetect};
 use latticedb::config::parse_config;
+use latticedb::release::{self, Stage};
 use latticedb::smoke;
 
 fn main() -> ExitCode {
@@ -57,6 +59,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        ["release", rest @ ..] => release_command(rest),
         ["--verify", dir] => match smoke::verify(Path::new(dir)) {
             Ok(last_lsn) => {
                 println!(
@@ -71,7 +74,7 @@ fn main() -> ExitCode {
         },
         _ => {
             println!(
-                "latticedb {} — usage:\n  latticedb config validate <path.toml>   validate a host config (strict)\n  latticedb config autodetect              print a tuned config for this host\n  latticedb --smoke <dir>                   run the M1 exit-criteria workload twice and verify\n  latticedb --verify <dir>                  re-open a smoke database and verify consistency",
+                "latticedb {} — usage:\n  latticedb config validate <path.toml>   validate a host config (strict)\n  latticedb config autodetect              print a tuned config for this host\n  latticedb --smoke <dir>                   run the M1 exit-criteria workload twice and verify\n  latticedb --verify <dir>                  re-open a smoke database and verify consistency\n  latticedb release [--cut [--push]]        the release check (docs/VERSIONING.md §9): derive the next version, refuse anything else\n      [--stage alpha|beta|rc|stable] [--gates-confirmed] [--verify-tag <v…>]",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
@@ -110,4 +113,74 @@ fn probe_ram_gib() -> u32 {
         }
     }
     1
+}
+
+/// `latticedb release …` — the release check, from the repository root
+/// (`docs/VERSIONING.md` §9). `--check` (the default) derives the next
+/// version and verifies the repository; `--cut` tags `HEAD` with it;
+/// `--push` pushes the tag; `--verify-tag <v…>` is the CI form — the tag
+/// names this commit's version.
+fn release_command(args: &[&str]) -> ExitCode {
+    let mut cut = false;
+    let mut push = false;
+    let mut stage: Option<Stage> = None;
+    let mut gates_confirmed = false;
+    let mut verify_tag: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--check" => {}
+            "--cut" => cut = true,
+            "--push" => push = true,
+            "--gates-confirmed" => gates_confirmed = true,
+            "--stage" if i + 1 < args.len() => {
+                i += 1;
+                stage = Some(match Stage::parse(args[i]) {
+                    Some(stage) => stage,
+                    None => {
+                        eprintln!(
+                            "release: `--stage {}` is not alpha | beta | rc | stable",
+                            args[i]
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                });
+            }
+            "--verify-tag" if i + 1 < args.len() => {
+                i += 1;
+                verify_tag = Some(args[i]);
+            }
+            other => {
+                eprintln!("release: unknown argument `{other}`; see `latticedb` for the usage");
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+    if !cut && push {
+        eprintln!("release: `--push` pushes the tag `--cut` makes");
+        return ExitCode::FAILURE;
+    }
+    match run_release(release::Options {
+        cut,
+        push,
+        stage,
+        gates_confirmed,
+        verify_tag,
+    }) {
+        Ok(report) => {
+            print!("{report}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("release: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_release(options: release::Options) -> Result<String, release::ReleaseError> {
+    let dir = std::env::current_dir()
+        .map_err(|e| release::ReleaseError::Refused(format!("the working directory: {e}")))?;
+    release::run(&dir, options)
 }

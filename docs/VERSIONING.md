@@ -1,8 +1,7 @@
 # Versioning and releases
 
-> **Status: in force (owner, 2026-11-30).** §1–§8 are decided as written; §9's
-> enforcement lands as stated there — the AGENTS.md rule now, the command and the CI
-> job with T-319. The normative meaning of each version axis is the spec that defines
+> **Status: in force (owner, 2026-11-30).** §1–§9 are decided as written; §9's
+> enforcement is implemented (`latticedb release`, CI `release-tag`). The normative meaning of each version axis is the spec that defines
 > it; this page is how we use them.
 
 ## 1. Two different things called "v1"
@@ -160,7 +159,7 @@ Compatibility promises per stage:
 | 4 | A rule for AGENTS.md | agreed — AGENTS.md rule 13, "Version discipline" |
 | 5 | The dogfooding project | named after v1 (M5 passed), when the owner picks the project; until then gate 3 of §7 is open by design |
 
-## 9. Making it binding — agreed 2026-11-30 (the owner's question: "how to strongly implement it")
+## 9. Making it binding — in force 2026-11-30 (the owner's question: "how to strongly implement it")
 
 A version rule that depends on remembering is not a rule. Six steps turn §2–§6 into
 things a machine refuses to violate:
@@ -185,9 +184,24 @@ things a machine refuses to violate:
 6. **A rule in AGENTS.md** ("Version discipline", §8 #4) so every session follows it
    between releases: a changelog line per visible change, `main` always releasable.
 
-Steps 2–5 are one script and one CI job; they land with T-319, the first release
-that ships binaries (T-319's row carries them). Step 6 is in force from today
-(AGENTS.md rule 13).
+Steps 2–5 are one command and one CI job, **in force since 2026-11-30** (landed
+ahead of the listeners, which it waits on nothing for):
+
+```
+latticedb release                 # the check: derive the next version, verify the repository
+latticedb release --cut [--push]  # tag HEAD with it (the notes as the tag message), push
+latticedb release --verify-tag v… # CI's form: the tag names this commit and its version
+    [--stage alpha|beta|rc|stable] [--gates-confirmed]
+```
+
+It reads `CHANGELOG.md` and the previous `v…` tag, derives the version, and refuses:
+a `Cargo.toml` that is not the derived version; a golden test changed with no
+`**BREAKING …**` line; a stage going backwards; a stable cut without
+`--gates-confirmed` (the four gates of §7 are a human's to confirm); a dirty tree
+at a cut; a crate carrying a version of its own; a tag naming another commit's
+version (the CI job `release-tag`, on every `v…` tag). Tests:
+`crates/latticedb/tests/release_check.rs` (11, over a temporary git repository).
+Step 6 is AGENTS.md rule 13.
 
 **When minors start.** After `1.0.0` — the owner's reading, confirmed. Until then X and
 Y stay `0.1` (§2a): a breaking change costs a `BREAKING` line, nothing more, which is
