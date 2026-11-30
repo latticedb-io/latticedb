@@ -34,6 +34,9 @@ pub enum Dirty {
     Cell(NodeId, AttrId),
     /// State motion: node.
     State(NodeId),
+    /// A lag elapsed on the node (SPEC-03 §9.12): every guard pointing at
+    /// it is evaluated again.
+    Lag(NodeId),
 }
 
 #[derive(Debug)]
@@ -129,6 +132,13 @@ impl Propagator {
         self.queue.push(Dirty::State(node));
     }
 
+    /// Mark a lag elapsed on `node`: an armed guard blocked by its τ's lag
+    /// is evaluated again and fires now (SPEC-01 §19 DEC-10 — "the moment
+    /// the block clears").
+    pub fn mark_lag(&mut self, node: NodeId) {
+        self.queue.push(Dirty::Lag(node));
+    }
+
     /// Move onto a new schema epoch: recompile the machine in place and
     /// rebuild the inverted read-set index (read-sets are per-epoch).
     pub fn recompile(
@@ -160,6 +170,7 @@ impl Propagator {
             match item {
                 Dirty::Cell(node, attr) => self.on_cell(node, attr)?,
                 Dirty::State(node) => self.on_state(node)?,
+                Dirty::Lag(node) => self.fire_incoming_guards(node)?,
             }
         }
         Ok(steps)
@@ -289,6 +300,10 @@ impl Propagator {
             // Unmet requirements mean the guard is armed but blocked — the
             // stall detector (T-206) reports it; not a propagation error.
             Err(DispatchError::RequirementsUnmet { .. }) => Ok(()),
+            // Nor is τ's own lag: the guard is armed and waits for it
+            // (DEC-10: the lag is measured from arming, §9 — entering the
+            // from-state); the lag elapsing re-evaluates it (`mark_lag`).
+            Err(DispatchError::LagNotElapsed { .. }) => Ok(()),
             Err(DispatchError::StateMismatch { .. }) => Ok(()),
             Err(e) => Err(e.into()),
         }

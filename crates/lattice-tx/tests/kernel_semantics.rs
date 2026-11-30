@@ -2068,7 +2068,7 @@ fn within(deadline_ms: u64, on_deadline: &str) -> TransitionTiming {
 ///   engine fires `escalate` — to `running`, with a `subtask` spawned
 ///   (parent type `task`); a re-run instance keeps ranks strictly forward
 ///   (SGT-8.4), so a deadline never lands in a terminal a later state shares.
-///   The spawn is declared, not executed: BACKLOG SQ-60.
+///   The spawn is declared; its execution on a deadline is T-324 (DEC-11).
 fn timed_ops() -> Vec<SchemaOp> {
     vec![
         SchemaOp::CreateRule(NamedRule {
@@ -2505,12 +2505,12 @@ fn a_deleted_node_s_timers_die_with_it() {
     reopened.close().expect("close");
 }
 
-/// What the code does today, pinned so it cannot drift silently: the
-/// engine's derived path fires a transition as STATE MOTION ONLY — the
-/// declared effects of an engine-fired transition are not executed
-/// (BACKLOG SQ-60; the same holds for guard-fired transitions). When that
-/// question is decided this test changes with it, and a timer-fired spawn
-/// must then meet ED-17 containment like any other.
+/// What the code does until T-324 lands, pinned so it cannot drift silently:
+/// the engine's derived path fires a transition as STATE MOTION ONLY — the
+/// declared effects of an engine-fired transition are not executed yet
+/// (DEC-11, SPEC-01 §19, says they apply to every firing; the same holds for
+/// guard-fired transitions today). T-324 changes this test with it, and a
+/// timer-fired spawn must then meet ED-17 containment like any other.
 #[test]
 fn a_deadline_fires_every_due_node_in_one_unit_as_state_motion_only() {
     let (mut kernel, dir) = open_timed("jt-spawn");

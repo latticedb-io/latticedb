@@ -108,6 +108,25 @@ fn pending_guards(kernel: &mut Kernel, node: NodeId) -> BTreeSet<String> {
     }
 }
 
+/// The lag-pending blockers of a node: `(transition, detail)`.
+fn lag_pending(kernel: &mut Kernel, node: NodeId) -> Vec<(String, String)> {
+    match kernel.read(0, &Read::Blockers { node }).expect("blockers") {
+        ReadReply::Blockers(list) => list
+            .into_iter()
+            .filter(|b| b.kind == "lag_pending")
+            .map(|b| {
+                (
+                    b.transition
+                        .map(|k| k.as_str().to_string())
+                        .unwrap_or_default(),
+                    b.detail,
+                )
+            })
+            .collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// A project with `n` titled tasks, all `running`.
 fn running_tasks(kernel: &mut Kernel, n: usize) -> (NodeId, Vec<NodeId>) {
     let project = create(kernel, "project", None, "p");
@@ -404,4 +423,94 @@ fn a_guard_armed_at_the_link_survives_a_restart() {
         .expect_err("σ must be a state of the source's model");
     assert_eq!(err.code, codes::SCHEMA);
     kernel.close().expect("close");
+}
+
+/// τ's own lag gates a guard firing too — DEC-10: "`lag_ms` is measured from
+/// arming (§9)", and arming is entering the from-state. A guard armed while
+/// its τ's lag has not elapsed is armed but blocked; the lag elapsing is an
+/// evaluation point ("fires the moment the block clears"), and replay agrees.
+#[test]
+fn a_guard_fired_transition_respects_its_lag_and_fires_when_the_lag_elapses() {
+    let dir = test_dir("guard_lag");
+    let mut kernel = Kernel::create(&dir, 1, options()).expect("create database");
+    kernel
+        .execute(0, &subject(), &Command::SchemaTxn { ops: schema_ops() })
+        .expect("install schema");
+    // `settle_later`: engine-armed, running → done, a 100 ms lag.
+    kernel
+        .execute(
+            0,
+            &subject(),
+            &Command::SchemaTxn {
+                ops: vec![SchemaOp::AddTransition(
+                    Transition::new(
+                        key("settle_later"),
+                        key("task_flow"),
+                        key("running"),
+                        key("done"),
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                        TransitionTiming {
+                            lag_ms: Some(100),
+                            deadline_ms: None,
+                            on_deadline: None,
+                        },
+                        Vec::new(),
+                    )
+                    .expect("an engine-armed transition with a lag"),
+                )],
+            },
+        )
+        .expect("engine-armed transition with a lag");
+    let (project, tasks) = running_tasks(&mut kernel, 1);
+    let task = tasks[0];
+    let advance = |kernel: &mut Kernel, to_us: u64| {
+        kernel
+            .execute(0, &subject(), &Command::AdvanceTime { to_us })
+            .unwrap_or_else(|e| panic!("advance to {to_us}: {e}"));
+    };
+    // The source reaches σ (`failed`) at 20 ms: the guard is armed at once
+    // and blocked — the target entered `running` at 0, its lag ends at 100 ms.
+    advance(&mut kernel, 20_000);
+    action(&mut kernel, project, "start");
+    action(&mut kernel, project, "fail");
+    link(
+        &mut kernel,
+        project,
+        task,
+        kinds::GUARD,
+        Some(("failed", "settle_later")),
+    );
+    assert_eq!(
+        state_of(&kernel, task),
+        "running",
+        "armed, blocked by the lag — not an error"
+    );
+    // BLOCKERS says why it waits: the lag, with what remains of it.
+    assert_eq!(
+        lag_pending(&mut kernel, task),
+        vec![(
+            String::from("settle_later"),
+            String::from("lag pending for `settle_later`: 80ms remaining")
+        )]
+    );
+    advance(&mut kernel, 99_000);
+    assert_eq!(state_of(&kernel, task), "running", "still inside the lag");
+    assert_eq!(
+        lag_pending(&mut kernel, task).len(),
+        1,
+        "1 ms left: still pending"
+    );
+    advance(&mut kernel, 100_000);
+    assert_eq!(state_of(&kernel, task), "done", "the lag elapsed: it fires");
+    assert!(
+        lag_pending(&mut kernel, task).is_empty(),
+        "nothing is pending once it fired"
+    );
+
+    kernel.close().expect("close");
+    let reopened = Kernel::open(&dir, options()).expect("reopen").0;
+    assert_eq!(state_of(&reopened, task), "done", "replay agrees");
+    reopened.close().expect("close");
 }

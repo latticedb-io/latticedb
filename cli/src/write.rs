@@ -195,9 +195,9 @@ fn link(session: &mut Session<'_>, words: &[String]) -> Result<Reply, CliError> 
     };
     let guard = match args.flag("guard") {
         Some(pair) => {
-            let (sigma, tau) = pair
-                .split_once(',')
-                .ok_or_else(|| usage("--guard takes `<sigma>,<tau>` — two state keys"))?;
+            let (sigma, tau) = pair.split_once(',').ok_or_else(|| {
+                usage("--guard takes `<sigma>,<tau>` — a state key and a transition key")
+            })?;
             Some((parse_key(sigma)?, parse_key(tau)?))
         }
         None => None,

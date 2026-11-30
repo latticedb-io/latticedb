@@ -160,7 +160,41 @@ Compatibility promises per stage:
 | 4 | A rule for AGENTS.md | add "Version discipline" beside rule 9: one version in `Cargo.toml`, a changelog line per visible change, a version tag per cut, `main` always releasable |
 | 5 | The dogfooding project | which project, and when it may start (at beta.1?) |
 
-## 9. Done on 2026-11-30
+## 9. Making it binding — proposed (owner's question 2026-11-30: "how to strongly implement it")
+
+A version rule that depends on remembering is not a rule. Six steps turn §2–§6 into
+things a machine refuses to violate:
+
+1. **One number, one place** — done: `[workspace.package] version`, every crate
+   `version.workspace = true`. A test asserts no crate carries a version of its own.
+2. **The number is derived, never chosen.** One command (`cargo run -p latticedb --
+   release`, or an xtask) computes the next version from `CHANGELOG.md` *Unreleased*
+   and the previous tag, and refuses to tag anything else: before 1.0.0 the line stays
+   `0.1.0`, the stage is the one §2 says we are in, the cut grows by one; from 1.0.0 on,
+   a `BREAKING` line or a *Removed* section ⇒ `X+1.0.0`, an *Added* section ⇒
+   `X.Y+1.0`, otherwise ⇒ `X.Y.Z+1`.
+3. **A golden file is a compatibility contract.** Any change under a `*golden*` test
+   since the previous tag (the CLI grammar, value literals, record layouts) requires a
+   `BREAKING` line — the command refuses otherwise. "Z is only a fix" becomes
+   checkable.
+4. **A tag names its own commit.** CI, on every `v*` tag, builds and checks that
+   `latticedb --version` and `latticedb-cli --version` print the tag; a mismatch fails
+   the tag.
+5. **The checklist is the command.** §6's steps 1–3 and 5–7 are what it runs; a human
+   cannot skip them, only decide to run it.
+6. **A rule in AGENTS.md** ("Version discipline", §8 #4) so every session follows it
+   between releases: a changelog line per visible change, `main` always releasable.
+
+Steps 2–5 are one script and one CI job. Proposed to land with the first release
+that ships binaries (T-319), or at once if the owner wants it binding today.
+
+**When minors start.** After `1.0.0` — the owner's reading is right. Until then X and
+Y stay `0.1` (§2a): a breaking change costs a `BREAKING` line, nothing more, which is
+exactly what the pre-1.0 stage is for. The first compatible addition after 1.0.0 is
+`1.1.0`; the first fix after it is `1.1.1`; anything we already know will break
+compatibility should therefore land before 1.0.0, where it is free.
+
+## 10. Done on 2026-11-30
 
 This page; `CHANGELOG.md`; the README badges; the product version set to
 `0.1.0-alpha.1` and the first version tag `v0.1.0-alpha.1` cut at that commit.

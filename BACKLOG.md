@@ -115,6 +115,10 @@ plus a `.checkpoint` — from memory).
 | 53 | SQ-59 | T-317 review | SGT-13.1 names a code the §7 registry does not have (`NON_MONOTONE_PREDICATE`) | RECORDED 2026-11-30 — the kernel refuses with `SCHEMA`, the CLI grammar with exit 2; recommendation: reword the test row |
 | 47 | ED-36 | T-501 | the whole host config is parsed and read by nothing; three `storage` keys can have no effect in v1 | RECORDED 2026-11-29 — T-316 wires the kernel limits; the rest lands with its task |
 | 48 | ED-37 | T-322 | a database directory has no single-writer lock — two opens corrupt the journal | RECORDED 2026-11-29 — FIXED in T-322 (kernel-held `LOCK`, ARCH §4) |
+| 54 | SQ-60 | T-318, T-324 | engine-fired transitions execute no effects — state motion only | DECIDED 2026-11-30 — SPEC-01 §19 DEC-11: effects apply to every firing; implement T-324 (after T-318) |
+| 55 | SQ-61 | T-318 | a GUARD edge's `lag_ms` / `deadline_ms` / `predicate` have no kernel surface | owner asked for the detailed description 2026-11-30 — written; recommendation (b) |
+| 56 | ED-38 | T-317 review | three defects on the engine's timer path, hidden while journal time never moved | FIXED in T-317 |
+| 57 | ED-39 | T-317 review | a guard on a τ with a lag poisoned the kernel; a lag elapsing was no evaluation point | FIXED in T-317 (SPEC-01 §19 DEC-12) |
 
 
 **SQ-01 · RemoveAttribute op missing from the §16 registry · found T-209 ·
@@ -1249,7 +1253,8 @@ take writes to their other attributes. Removal stays the step that needs the
 drain to be finished. `docs/MODEL.md` §6 says the same.
 
 **SQ-60 · Engine-fired transitions execute no effects · found on the T-317 journal-time
-pass 2026-11-30 · owner decision required (not blocking T-317).** The engine's derived
+pass 2026-11-30 · DECIDED 2026-11-30 (owner: agreed with the recommendation) — SPEC-01
+§19 DEC-11; implementation T-324.** The finding, as recorded before the decision: The engine's derived
 path — `on_deadline` (T-205) and guard-fired τ (T-204) — moves the state and returns
 `engine_facts: []`: a transition that declares `spawn` / `select_branch` /
 `cancel_siblings` executes them when a user invokes it and not when the engine fires
@@ -1268,16 +1273,69 @@ and what a schema author expects of an escalation deadline; decide it together w
 SQ-61 before T-318, since both touch the derived path.
 
 **SQ-61 · A GUARD edge's lag / deadline / predicate have no kernel surface · found on
-the T-317 pass 2026-11-30 · owner decision required (not blocking).** SPEC-01 §10
-gives a GUARD `{sigma, tau, lag_ms?, deadline_ms?, predicate: rule_key?}` and DEC-10
-(SPEC-01 §19) makes the lag run from the arming event. The kernel's
-`Command::Link { guard: Option<(Key, Key)> }` carries only (σ, τ); the engine's
-`KindParams::Guard { lag_ms, deadline_ms, predicate }` exists and nothing fills it, so
-every GUARD edge fires the moment σ is reached. Options: (a) extend `LINK`'s GUARD
-params to the full §10 shape (wire grammar + record layout 3 + ED-15's recovery
-scan); (b) DEC: v1 GUARD edges carry timing on the TRANSITION τ only (SPEC-01 §9
-`timing`), and the edge-level fields are removed from the entity. Recommendation: (b)
-for v1 — one place for timing — unless T-323's research needs per-edge slack.
+the T-317 pass 2026-11-30 · owner decision required (the owner asked for a detailed
+description the same day; not blocking T-317).**
+
+*What the contract says.* SPEC-01 §10 gives a GUARD edge the params
+`{sigma: state_key, tau: transition_key, lag_ms?, deadline_ms?, predicate: rule_key?}`
+(validated R1); §13 says a NamedRule is "referenced by transitions, GUARD …". DEC-10
+(§19) makes the guard's truth depend on "σ's predicate" and closes with "`lag_ms` is
+measured from arming (§9)". Nothing says what a GUARD's `deadline_ms` does: §9's
+deadline belongs to a transition and names an `on_deadline` transition to fire — an
+edge has no such field.
+
+*What the code does today, layer by layer.*
+- Wire and CLI: `LINK {src, dst, kind, params}` (SPEC-02 §7); the grammar is
+  `link <src> <dst> --kind guard --guard <sigma>,<tau>` — two keys and nothing else.
+- Kernel: `Command::Link { guard: Option<(Key, Key)> }`.
+- Journal: `ADD_EDGE` (record layout 3) carries `guard: Option<(Key, Key)>`; open
+  rebuilds the params by scanning the journal for those records (ED-15).
+- Engine: `KindParams::Guard { sigma, tau, lag_ms, deadline_ms, predicate }` exists;
+  `validate_guard_params` is always called with `predicate = None` and returns
+  `lag_ms: None, deadline_ms: None`; the machine stores `(sigma, tau)` per edge.
+- Firing: propagation compares the source's current state key with σ by equality
+  (`guard_tau_for`); a predicate on the source is never evaluated, and a guard fires
+  the moment σ is reached.
+- Lag: the only lag a guard can honour is τ's OWN `timing.lag_ms` (SPEC-01 §9),
+  measured from the target entering τ's from-state. DEC-12 + ED-39 (T-317) make that
+  path work: armed-but-blocked at the link, `BLOCKERS` reports `lag_pending`, and the
+  lag elapsing re-evaluates the guards on the node.
+
+*What cannot be expressed today.*
+1. `predicate` — "fire τ when the source is in σ AND rule P holds on the source". τ's
+   own `requirements` are evaluated on the TARGET, so a source-side condition has no
+   other home; the workaround is an extra state in the source's model, reached by a
+   transition that requires P.
+2. A per-edge delay — two guards from different sources onto the same τ cannot wait
+   different times. The workaround is one τ per source (a second transition with the
+   same from → to and its own `timing`; the schema allows several per pair), which
+   puts the delay on the TARGET transition, counted from the target's state entry —
+   not from σ being reached.
+3. `deadline_ms` — neither expressible nor defined.
+
+*Options.*
+(a) The full §10 shape on the edge: `LINK` GUARD params `{sigma, tau, lag_ms?,
+    deadline_ms?, predicate?}`. Costs: record layout 3 gains optional fields (a
+    `BREAKING` line while in alpha); the wire grammar and the CLI flag; R1 validation;
+    full params stored per edge; propagation evaluates the predicate at DEC-10's
+    points (the source's state and every cell the predicate reads on the source — the
+    read-set index exists); the arming moment is recorded on the edge (asserted while
+    σ holds, or the source moving into σ) and the lag counts from it; ED-15's scan
+    widens. `deadline_ms` needs a DEC first — there is nothing for it to fire.
+(b) Timing stays on the transition τ — one arming rule for the whole engine (§9:
+    entering the from-state); the edge carries `{sigma, tau, predicate?}`; `lag_ms`
+    and `deadline_ms` leave the GUARD entity by DEC. Costs: the predicate only — one
+    optional key in record layout 3, the R1 validation that already exists, one rule
+    evaluated on the source at DEC-10's points. Lost against (a): a delay counted
+    from "σ reached" instead of from "the target entered its state" — (a) waits
+    longer whenever the target was already waiting before σ was reached.
+(c) v1 keeps exactly `(sigma, tau)`; the three fields leave the entity by DEC.
+    Cheapest; loses the source-side predicate.
+
+*Recommendation: (b).* It leaves one clock and one arming rule in the engine, and keeps
+the one part of §10 that cannot be had any other way — the predicate. (a) is the right
+shape the day someone needs "wait N after σ, not after the target's state entry", and
+that DEC should then also define the edge's deadline.
 
 **ED-36 · The host config is validated and read by nothing; three keys cannot act in v1 ·
 found on the T-316 re-read 2026-11-29 · T-316 wires the kernel limits; the rest lands with
@@ -1319,3 +1377,5 @@ nothing cancelled a deleted node's timers — a dead node's deadline would fire;
 wheel held ONE slot per (node, transition), so a transition with both a lag and a
 deadline (§9 `timing`) could not arm the second. All three are fixed, each with a
 kernel test, and recorded in `docs/MODEL.md` §11.
+
+**ED-39 · A guard on a transition with a lag poisoned the kernel, and a lag elapsing was no evaluation point · found T-317 · FIXED in T-317 (SPEC-01 §19 DEC-12).** STATE.md asked T-317's lag path to honour DEC-10's arming rule, and no test covered a guard onto a τ that carries `timing.lag_ms`. Probed: `LINK` of such a GUARD while the lag had not elapsed failed with "kernel invariant broken: propagation failed: … lag 100ms not elapsed" and poisoned the database — `fire_guard_if_armed` mapped every dispatch error but `RequirementsUnmet` and `StateMismatch` onto a propagation error, and the kernel treats one as a post-sequencing fault. Had the link succeeded, the guard would never have fired either: DEC-10's evaluation points are the edge, the source's motion and cell writes — not time — so nothing re-evaluated the guard when its lag elapsed. Both fixed: a lag-blocked guard is armed and waits (`BLOCKERS`: `lag_pending` with what remains), and the `ADVANCE_TIME` unit that pops a lag marker puts the node on the worklist as `Dirty::Lag`, which re-evaluates the guards pointing at it — live and replay alike. Test: `guard_arming::a_guard_fired_transition_respects_its_lag_and_fires_when_the_lag_elapses` (four mutations killed). Before T-317 nothing could hit it twice over: `logical_us` never moved, so a lag never elapsed.

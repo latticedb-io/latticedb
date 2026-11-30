@@ -407,21 +407,20 @@ impl EngineState {
         let mut records = vec![Record::new(RecordData::AdvanceTime { to_us })];
         let mut fired = Vec::new();
         for due in dues {
-            let lattice_engine::timer::TimerKind::Deadline { on_deadline } = due.kind else {
-                continue; // a lag marker: eligibility only, nothing fires
-            };
-            // `DEL_VERTEX` cancels a node's timers; a timer on a dead node
-            // is a model bug, surfaced loudly — never fired, never skipped.
+            // `DEL_VERTEX` cancels a node's timers; a timer on a dead node is
+            // a model bug, surfaced loudly — never fired, never skipped.
             if !scratch.arrays().is_alive(due.node) {
                 return Err(KernelError::new(
                     codes::INTERNAL,
                     "",
-                    format!(
-                        "deadline `{on_deadline}` is due on node {}, which is deleted",
-                        due.node.0
-                    ),
+                    format!("a timer is due on node {}, which is deleted", due.node.0),
                 ));
             }
+            let lattice_engine::timer::TimerKind::Deadline { on_deadline } = due.kind else {
+                // A lag marker only elapsed: the guards pointing at the node
+                // are re-evaluated when the unit is applied (`mark_lag`).
+                continue;
+            };
             let first = scratch.prop.machine.peek_next_node_id().0;
             let graph = scratch.arrays().graph_of(due.node).0;
             match scratch.fire_timer(due.node, &on_deadline) {
@@ -1748,10 +1747,19 @@ impl EngineState {
                 }
             }
             RecordData::AdvanceTime { to_us } => {
-                // The dues are NOT fired here: the timer-authored ACTION
+                // The deadlines are NOT fired here: the timer-authored ACTION
                 // records that follow in this txn do it (SPEC-03 §9.12), so
                 // replay applies exactly the records the planner wrote.
-                self.prop.machine.advance_journal_time(*to_us);
+                let due = self.prop.machine.advance_journal_time(*to_us);
+                // A lag that elapsed is an evaluation point for the guards
+                // pointing at the node (SPEC-01 §19 DEC-10: an armed guard
+                // blocked by its τ's lag fires the moment the block clears).
+                // The unit's quiesce evaluates them — live and replay alike.
+                for d in due {
+                    if matches!(d.kind, lattice_engine::timer::TimerKind::Lag) {
+                        self.prop.mark_lag(d.node);
+                    }
+                }
             }
             RecordData::SchemaTxn { ops } => {
                 self.apply_schema_ops(ops.clone())?;

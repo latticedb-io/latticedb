@@ -27,9 +27,13 @@ M0–M2 tagged. M3 in progress under the re-cut order (MANIFEST §10 "Sequence r
 - **T-317 kernel semantics I — `review`** (2026-11-30): live-data R13, deprecation
   semantics, DEC-07/08 ops, DEC-06 in the kernel, ED-17/ED-19, journal time (SPEC-03
   §9.12: `ADVANCE_TIME` kind 14, timer-authored `ACTION`s, recovery of `logical_us` +
-  `written_us`, Host clock `latticedb::clock`), engine timer-path fixes (ED-38). Tests:
-  `lattice-tx` kernel_semantics 31, records_golden 8; `lattice-schema` opslog_dec 2;
-  `latticedb` journal_clock 3; CLI acceptance 13. Open for the owner: SQ-58/59/60/61.
+  `written_us`, Host clock `latticedb::clock`), engine timer-path fixes (ED-38), the
+  guard-lag path (DEC-12, ED-39: a lag-blocked guard is armed, the lag elapsing is an
+  evaluation point). Tests: `lattice-tx` kernel_semantics 31, records_golden 8,
+  guard_arming 6; `lattice-schema` opslog_dec 2; `latticedb` journal_clock 3; CLI
+  acceptance 13. Decided: SQ-60 → DEC-11 (T-324 proposed). Open for the owner: SQ-58,
+  SQ-59 (descriptions sent 2026-11-30), SQ-61 (detailed description sent), the
+  versioning questions (strong enforcement; §8).
 - **T-316 full CLI — `review`** (`docs/CLI.md`, SPEC-02 §12.16): the command
   registry (writes, reads, cursors, watch, schema plan/apply/bundle/dump, ops, script
   mode + txn), the config completion it is the first consumer of (53 parameters), the
@@ -97,9 +101,10 @@ entry + the owning spec + `docs/MODEL.md`.
 
 1. **T-323 access-control research** is next (T-317 is in review); then **T-318**
    (R11 scope checks + grants — its authorization half waits on T-323's DEC;
-   `children_state` aggregation; cross-graph dependency edges). T-318 touches the
-   derived path: SQ-60 (effects on engine-fired transitions) and SQ-61 (GUARD edge
-   timing vs DEC-10's arming rule) should be decided before it. Also lands there: the
+   `children_state` aggregation; cross-graph dependency edges), then **T-324**
+   (DEC-11: effects on engine-fired transitions — proposed row, placement to confirm).
+   SQ-61 (GUARD edge params) should be decided before T-318: it changes record layout 3
+   and the propagation's evaluation points. Also lands there: the
    override NAME validated at schema commit (today: refused when a part is written —
    ED-09).
    Then **T-323 access-control research** (owner request 2026-11-30; BACKLOG SQ-57 has

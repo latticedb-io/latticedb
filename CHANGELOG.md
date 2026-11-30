@@ -61,6 +61,10 @@ and, where a contract decision is involved, its DEC.
   `on_deadline` fires whatever actors it declares (SPEC-01 §9); a deleted node's
   timers die with it; a transition may carry both a lag and a deadline. A timer
   found on a dead node is now an invariant violation — never fired, never skipped.
+- **A guard on a transition that carries a lag poisoned the database (ED-39, DEC-12).**
+  The link failed with "kernel invariant broken" and nothing could re-evaluate the
+  guard when the lag elapsed. Now the guard is armed and waits, `BLOCKERS` reports
+  `lag_pending` with the time remaining, and it fires when journal time passes the lag.
 
 ## [0.1.0-alpha.1] — 2026-11-30
 

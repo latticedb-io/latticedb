@@ -229,7 +229,9 @@ checkpoint makes a stream seek again.
   §19): when the edge is asserted, when the source moves, and when a cell that σ's
   predicate or τ's requirements read is written — on the source or on the target. So an
   edge asserted while its condition already holds is evaluated at once, a guard blocked
-  at arming fires when the block clears, and lag counts from arming. A MIRROR copies when
+  at arming fires when the block clears, and lag counts from arming. **[S]** A guard
+  blocked by its τ's own lag is armed, not an error (DEC-12): the lag elapsing is an
+  evaluation point. A MIRROR copies when
   the edge is asserted and when the source moves. `BLOCKERS` and the firing path are the
   same level-triggered rule — never one pending and the other silent.
 - Validation happens at the sequencing point and is node-local; propagation is confluent
@@ -258,9 +260,14 @@ checkpoint makes a stream seek again.
 - **[D] The engine fires `on_deadline` by its own authority**, whatever actors that
   transition declares (SPEC-01 §9: "the engine fires the `on_deadline` transition"); the
   actor gate is for invocations.
-- **[D] A firing is state motion only today**: the declared effects of an engine-fired
-  transition (timer or guard) are not executed — **[O]** BACKLOG SQ-60, pinned by a test
-  until decided.
+- **[S] Effects apply to every firing** — user-invoked, timer-fired, guard-fired
+  (SPEC-01 §19 DEC-11). A timer-fired `spawn` is journaled as an engine-authored
+  `ADD_VERTEX` after the `ACTION`; a guard-fired transition's effects are derived state,
+  recomputed at replay. **Not yet implemented:** until T-324 lands the engine fires
+  state motion only (the T-204/T-205 behaviour), pinned by a test.
+- **[O] A GUARD edge carries only (σ, τ) today** (SQ-61): §10's `lag_ms`,
+  `deadline_ms` and `predicate` have no kernel surface; a guard's only lag is τ's own
+  `timing.lag_ms` (DEC-12), and a source-side predicate cannot be expressed.
 - **[D] The Host clock**: journal time follows the Host's monotonic clock, one
   `ADVANCE_TIME` per timer-wheel tick (`engine.timer_wheel_tick_ms` is the configured
   interval; no new parameter). `to_us` = journal time at the clock's origin + monotonic
@@ -342,4 +349,5 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-205 engine | an `on_deadline` transition was fired through the derived path's ACTOR gate — only engine-armed transitions could be its target | SPEC-01 §9: the engine fires the `on_deadline` transition, whatever its actors | fixed in T-317: `Machine::apply_journaled` routes engine authors to `fire_engine` (no gate); test `the_engine_fires_an_on_deadline_transition_whatever_actors_it_declares`; ED-38 |
 | T-205 engine | `advance_time` fired the deadlines of deleted nodes too (nothing cancelled a node's timers) | a timer lives from entering a state; a dead node is in no state (§9) | fixed in T-317: `DEL_VERTEX` cancels the node's timers; test `a_deleted_node_s_timers_die_with_it`; ED-38 |
 | T-205 wheel | one index slot per (node, transition) — a transition with BOTH a lag and a deadline could not arm the second | SPEC-01 §9: `timing: {lag_ms?, deadline_ms?, on_deadline?}` — both may be present | fixed in T-317: `TimerClass` in the index; test `a_transition_may_carry_both_a_lag_and_a_deadline`; ED-38 |
-| T-204/T-205 engine | an engine-fired transition executes no effects — state motion only | never written down: SPEC-01 §9 defines effects on the transition, not on who fires it | **not changed** — open: SQ-60; pinned by `a_deadline_fires_every_due_node_in_one_unit_as_state_motion_only` |
+| T-204/T-205 engine | an engine-fired transition executes no effects — state motion only | never written down: SPEC-01 §9 defines effects on the transition, not on who fires it | DEC-11: effects apply to every firing; T-324 implements; until then pinned by `a_deadline_fires_every_due_node_in_one_unit_as_state_motion_only` |
+| T-315 propagation | a guard on a τ whose lag had not elapsed was raised as a propagation error — a kernel invariant, so the link poisoned the database | DEC-10: an armed guard blocked at arming waits; the lag is one more block, and its elapsing is an evaluation point | fixed in T-317 (DEC-12, ED-39); test `a_guard_fired_transition_respects_its_lag_and_fires_when_the_lag_elapses` |

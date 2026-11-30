@@ -506,3 +506,24 @@ exception.
   `ADD_EDGE` of a GUARD or MIRROR puts the source on the propagation worklist; a dirty node
   re-evaluates the guards it touches on both sides (T-315 follow-up). The lag / deadline
   arming path (T-317) builds on this rule.
+- **DEC-11 (2026-11-30, architect pair — found on the T-317 pass (BACKLOG SQ-60), owner's
+  go-ahead):** effects are a property of the TRANSITION, not of who fires it: `spawn`,
+  `select_branch` and `cancel_siblings` (§9) apply to every firing — invoked by a user or
+  an agent, fired by a timer (`on_deadline`) or by a guard. A firing by the engine is
+  authored by the engine: a timer-fired transition's `spawn` is an engine-authored
+  `ADD_VERTEX` journaled after the `ACTION` record and meets R2 containment like any
+  other creation; a guard-fired transition's effects are derived state (P7, P9) —
+  recomputed by the propagation fixpoint, never journaled, and replay reproduces them
+  exactly (SPEC-03 D1–D4). Rationale: §9 defines effects on the transition entity and
+  says of timing only "the engine fires the `on_deadline` transition"; the engine (T-204,
+  T-205) fired engine-authored transitions as state motion only, and nothing recorded
+  that as a decision — an escalation deadline that declares a spawn silently spawned
+  nothing. Implementation: T-324. Until it lands the kernel keeps the T-204/T-205
+  behaviour, pinned by a test.
+- **DEC-12 (2026-11-30, architect pair — found on the T-317 pass (BACKLOG ED-39), owner's
+  go-ahead):** a guard blocked by its τ's lag is an armed, blocked guard: `LINK` succeeds,
+  `BLOCKERS` reports `lag_pending`, and the lag elapsing — an `ADVANCE_TIME` unit — is an
+  evaluation point for every guard pointing at the node, so it fires the moment the block
+  clears (DEC-10). The lag in question is τ's own `timing.lag_ms`, measured from the
+  target entering τ's from-state (§9: arming = entering the from-state) — the only lag a
+  guard has until the edge-level fields are decided (SQ-61). Implementation: T-317.
