@@ -1,5 +1,9 @@
 # Profile `analytics` — vector-heavy reads: larger part budgets and cursor
 # windows (SPEC-02 §10). v1.
+# Read by the kernel (T-316): network.cursor_*, engine.watch_buffer_events,
+# engine.node_read_preview_cells, storage.journal_*, checkpoint_journal_bytes,
+# reader_grace_s, zstd_*, observability.log_*. The other keys take effect with the
+# listener (T-319) and the background assembler (T-501) - BACKLOG ED-36.
 [network]
 max_frame_bytes = 16777216
 credit_frames = 128
@@ -10,6 +14,8 @@ resume_ttl_s = 300
 cursor_idle_ttl_s = 600
 session_cap_per_subject = 128
 listen_backlog = 4096
+cursor_window_rows = 4194304
+cursor_window_bytes = 67108864
 
 [auth]
 policy_table_path = "policies.toml"
@@ -22,6 +28,8 @@ worklist_batch_depth = 4096
 timer_wheel_tick_ms = 1
 stall_grace_ms = 500
 propagation_queue_cap = 65536
+watch_buffer_events = 262144
+node_read_preview_cells = 16
 
 [storage]
 group_commit_window_ms = 1
@@ -33,6 +41,12 @@ merge_staging_bytes = 68719476736
 arena_structure_bytes = 2147483648
 arena_parts_bytes = 68719476736
 arena_sessions_bytes = 536870912
+journal_max_segment_bytes = 268435456
+journal_max_record_bytes = 67108864
+checkpoint_journal_bytes = 4294967296
+reader_grace_s = 60
+zstd_level = 3
+zstd_min_part_bytes = 4096
 
 [resources]
 worker_threads = 64
@@ -55,3 +69,6 @@ eager_commit = true
 metrics_interval_ms = 1000
 log_level = "warn"
 slow_cursor_trace_ms = 1000
+log_dest = "stderr"
+log_format = "json"
+log_rotation = "daily"

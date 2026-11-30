@@ -3,7 +3,10 @@
 //! Safe class (applies live): keepalive interval/misses, credit windows,
 //! failure cooldown, metrics interval, log level, slow-cursor trace threshold.
 //! Everything else is restart-required: listed by [`plan_reload`] but never
-//! applied to the live config.
+//! applied to the live config — a cursor's window, the kernel limits, the
+//! checkpoint trigger and the codec parameters are read when a database
+//! opens; the log destination, format and rotation when the subscriber is
+//! installed.
 
 use super::HostConfig;
 
@@ -98,6 +101,18 @@ pub fn plan_reload(live: &mut HostConfig, next: &HostConfig) -> ReloadOutcome {
         ln.listen_backlog,
         nn.listen_backlog
     );
+    f!(
+        "network",
+        "cursor_window_rows",
+        ln.cursor_window_rows,
+        nn.cursor_window_rows
+    );
+    f!(
+        "network",
+        "cursor_window_bytes",
+        ln.cursor_window_bytes,
+        nn.cursor_window_bytes
+    );
 
     let (la, na) = (&mut live.auth, &next.auth);
     f!(
@@ -144,6 +159,18 @@ pub fn plan_reload(live: &mut HostConfig, next: &HostConfig) -> ReloadOutcome {
         "propagation_queue_cap",
         le.propagation_queue_cap,
         ne.propagation_queue_cap
+    );
+    f!(
+        "engine",
+        "watch_buffer_events",
+        le.watch_buffer_events,
+        ne.watch_buffer_events
+    );
+    f!(
+        "engine",
+        "node_read_preview_cells",
+        le.node_read_preview_cells,
+        ne.node_read_preview_cells
     );
 
     let (ls, ns) = (&mut live.storage, &next.storage);
@@ -195,6 +222,37 @@ pub fn plan_reload(live: &mut HostConfig, next: &HostConfig) -> ReloadOutcome {
         "arena_sessions_bytes",
         ls.arena_sessions_bytes,
         ns.arena_sessions_bytes
+    );
+    f!(
+        "storage",
+        "journal_max_segment_bytes",
+        ls.journal_max_segment_bytes,
+        ns.journal_max_segment_bytes
+    );
+    f!(
+        "storage",
+        "journal_max_record_bytes",
+        ls.journal_max_record_bytes,
+        ns.journal_max_record_bytes
+    );
+    f!(
+        "storage",
+        "checkpoint_journal_bytes",
+        ls.checkpoint_journal_bytes,
+        ns.checkpoint_journal_bytes
+    );
+    f!(
+        "storage",
+        "reader_grace_s",
+        ls.reader_grace_s,
+        ns.reader_grace_s
+    );
+    f!("storage", "zstd_level", ls.zstd_level, ns.zstd_level);
+    f!(
+        "storage",
+        "zstd_min_part_bytes",
+        ls.zstd_min_part_bytes,
+        ns.zstd_min_part_bytes
     );
 
     let (lr, nr) = (&mut live.resources, &next.resources);
@@ -278,6 +336,14 @@ pub fn plan_reload(live: &mut HostConfig, next: &HostConfig) -> ReloadOutcome {
         "slow_cursor_trace_ms",
         lo.slow_cursor_trace_ms,
         no.slow_cursor_trace_ms
+    );
+    f!("observability", "log_dest", lo.log_dest, no.log_dest);
+    f!("observability", "log_format", lo.log_format, no.log_format);
+    f!(
+        "observability",
+        "log_rotation",
+        lo.log_rotation,
+        no.log_rotation
     );
 
     out

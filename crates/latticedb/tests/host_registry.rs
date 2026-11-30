@@ -402,7 +402,7 @@ fn drop_refuses_an_open_database_and_keeps_it_registered() {
 /// databases at once; under the Host lock every create lands with its own id.
 #[test]
 fn concurrent_creates_under_the_host_lock_lose_no_update() {
-    const N: u32 = 8;
+    const N: u32 = 16;
     let dir = test_dir("concurrent");
     let mut handles = Vec::new();
     for i in 0..N {
@@ -422,13 +422,11 @@ fn concurrent_creates_under_the_host_lock_lose_no_update() {
     created.sort();
     // Which thread wins the lock first is not the law; these three are.
     let keys: Vec<String> = created.iter().map(|(key, _)| key.clone()).collect();
+    let mut expected_keys: Vec<String> = (0..N).map(|i| format!("db{i}")).collect();
+    expected_keys.sort();
+    assert_eq!(keys, expected_keys, "every key created exactly once");
     let mut ids: Vec<u32> = created.iter().map(|(_, id)| *id).collect();
     ids.sort_unstable();
-    assert_eq!(
-        keys,
-        (0..N).map(|i| format!("db{i}")).collect::<Vec<_>>(),
-        "every key created exactly once"
-    );
     assert_eq!(
         ids,
         (1..=N).collect::<Vec<_>>(),
@@ -469,16 +467,20 @@ fn nothing_is_adopted_silently() {
     let stale = test_dir("stale-tmp");
     std::fs::create_dir_all(&stale).expect("dir");
     std::fs::write(stale.join(REGISTRY_TMP_FILE), "next_database_id = 7").expect("tmp");
-    let mut host = Host::open(&stale).expect("a stale tmp is garbage, not a registry");
+    let mut host = Host::open(&stale).expect("a tmp is not content: an uninitialized Host");
     assert!(
-        !stale.join(REGISTRY_TMP_FILE).exists(),
-        "garbage-collected at open"
+        stale.join(REGISTRY_TMP_FILE).exists(),
+        "opening removes nothing — the tmp may be another writer's, mid-rename"
     );
     assert!(host.list().is_empty());
     let created = host.create_database("pm", &options()).expect("pm");
     assert_eq!(
         created.database_id, 1,
         "the stale tmp's counter never counted"
+    );
+    assert!(
+        !stale.join(REGISTRY_TMP_FILE).exists(),
+        "collected under the lock, by the first mutation"
     );
 
     let mut host = Host::open(&test_dir("empty")).expect("host");

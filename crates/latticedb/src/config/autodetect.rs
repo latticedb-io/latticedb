@@ -11,9 +11,9 @@
 //! the conservative `Hdd` class when unknown.
 
 use super::{
-    AllocatorBackend, AllocatorConfig, AuthConfig, EngineConfig, HostConfig, LogLevel,
-    MemoryShares, NetworkConfig, ObservabilityConfig, ResourcesConfig, StorageConfig, SyncMethod,
-    ThpMode, parse_config,
+    AllocatorBackend, AllocatorConfig, AuthConfig, EngineConfig, HostConfig, LogFormat, LogLevel,
+    LogRotation, MemoryShares, NetworkConfig, ObservabilityConfig, ResourcesConfig, StorageConfig,
+    SyncMethod, ThpMode, parse_config,
 };
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +59,8 @@ pub fn autodetect(specs: &HostSpecs) -> Result<String, super::ConfigError> {
             cursor_idle_ttl_s: 60,
             session_cap_per_subject: 256,
             listen_backlog: 4096,
+            cursor_window_rows: 1_048_576,
+            cursor_window_bytes: 8 * 1024 * 1024,
         },
         auth: AuthConfig {
             policy_table_path: "policies.toml".into(),
@@ -71,6 +73,8 @@ pub fn autodetect(specs: &HostSpecs) -> Result<String, super::ConfigError> {
             timer_wheel_tick_ms: 1,
             stall_grace_ms: 500,
             propagation_queue_cap: 65_536,
+            watch_buffer_events: 262_144,
+            node_read_preview_cells: 16,
         },
         storage: StorageConfig {
             group_commit_window_ms: commit_window_ms,
@@ -82,6 +86,12 @@ pub fn autodetect(specs: &HostSpecs) -> Result<String, super::ConfigError> {
             arena_structure_bytes: structure_share,
             arena_parts_bytes: parts_share,
             arena_sessions_bytes: sessions_share,
+            journal_max_segment_bytes: 256 * 1024 * 1024,
+            journal_max_record_bytes: lattice_storage::journal::MAX_RECORD_BYTES,
+            checkpoint_journal_bytes: 1024 * 1024 * 1024,
+            reader_grace_s: 60,
+            zstd_level: 3,
+            zstd_min_part_bytes: 4096,
         },
         resources: ResourcesConfig {
             worker_threads: specs.cpu_cores.clamp(1, 1024),
@@ -104,6 +114,9 @@ pub fn autodetect(specs: &HostSpecs) -> Result<String, super::ConfigError> {
             metrics_interval_ms: 1_000,
             log_level: LogLevel::Warn,
             slow_cursor_trace_ms: 500,
+            log_dest: "stderr".into(),
+            log_format: LogFormat::Json,
+            log_rotation: LogRotation::Daily,
         },
     };
 

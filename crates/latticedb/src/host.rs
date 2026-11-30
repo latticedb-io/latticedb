@@ -301,39 +301,48 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), HostError> {
 impl Host {
     /// Open a Host: load and validate the registry. A directory without a
     /// registry is an uninitialized Host ONLY when it is absent or empty;
-    /// one with content is refused, never adopted. A stale `databases.toml.tmp`
-    /// (a crash mid-write) is garbage-collected.
+    /// one with content is refused, never adopted. Opening changes nothing
+    /// on disk: it takes no lock (it must not leave a lock file in a
+    /// directory that is not a Host) and removes nothing — a
+    /// `databases.toml.tmp` may belong to a writer mid-rename in another
+    /// process, so the stale ones are collected under the lock
+    /// ([`Host::with_lock`]).
     pub fn open(dir: &Path) -> Result<Self, HostError> {
         let file = registry_path(dir);
-        if file.exists() {
-            let text = fs::read_to_string(&file).map_err(io)?;
-            return Ok(Self {
-                dir: dir.to_path_buf(),
-                registry: RegistryFile::parse(&text)?,
-            });
-        }
-        let mut foreign = Vec::new();
-        if dir.exists() {
-            for entry in fs::read_dir(dir).map_err(io)? {
-                let entry = entry.map_err(io)?;
-                let name = entry.file_name();
-                if name == REGISTRY_TMP_FILE {
-                    fs::remove_file(entry.path()).map_err(io)?;
-                } else if name != HOST_LOCK_FILE {
-                    foreign.push(name.to_string_lossy().into_owned());
+        loop {
+            if file.exists() {
+                let text = fs::read_to_string(&file).map_err(io)?;
+                return Ok(Self {
+                    dir: dir.to_path_buf(),
+                    registry: RegistryFile::parse(&text)?,
+                });
+            }
+            let mut foreign = Vec::new();
+            if dir.exists() {
+                for entry in fs::read_dir(dir).map_err(io)? {
+                    let entry = entry.map_err(io)?;
+                    let name = entry.file_name();
+                    if name != REGISTRY_TMP_FILE && name != HOST_LOCK_FILE {
+                        foreign.push(name.to_string_lossy().into_owned());
+                    }
                 }
             }
+            if foreign.is_empty() {
+                return Ok(Self {
+                    dir: dir.to_path_buf(),
+                    registry: RegistryFile::fresh(),
+                });
+            }
+            // Content without a registry — unless another process is
+            // mid-way through the FIRST create, which registers before it
+            // creates anything: then the registry is here by now.
+            if !file.exists() {
+                foreign.sort();
+                return Err(HostError::NotAHost {
+                    dir: dir.to_path_buf(),
+                });
+            }
         }
-        if !foreign.is_empty() {
-            foreign.sort();
-            return Err(HostError::NotAHost {
-                dir: dir.to_path_buf(),
-            });
-        }
-        Ok(Self {
-            dir: dir.to_path_buf(),
-            registry: RegistryFile::fresh(),
-        })
     }
 
     /// The Host directory.
@@ -555,6 +564,12 @@ impl Host {
             .open(self.dir.join(HOST_LOCK_FILE))
             .map_err(io)?;
         guard.lock().map_err(io)?;
+        // Under the lock a leftover temporary is stale by definition: it is
+        // only ever created here, and never left behind by a completed write.
+        let tmp = self.dir.join(REGISTRY_TMP_FILE);
+        if tmp.exists() {
+            fs::remove_file(&tmp).map_err(io)?;
+        }
         let file = registry_path(&self.dir);
         let mut fresh = match fs::read_to_string(&file) {
             Ok(text) => RegistryFile::parse(&text)?,

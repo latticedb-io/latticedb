@@ -18,6 +18,15 @@
 //! All scalar parameters of the tree are inventoried in the tests
 //! (`tests/config_wpt10.rs`), which keeps the hot/restart classification and
 //! the clamp table from drifting out of sync with the types.
+//!
+//! Which code reads which key (BACKLOG ED-36 — a key promises an effect):
+//! the kernel takes `storage.journal_*`, `storage.checkpoint_journal_bytes`,
+//! `storage.reader_grace_s`, `storage.zstd_*`, `engine.watch_buffer_events`,
+//! `engine.node_read_preview_cells` and `network.cursor_*` through
+//! [`crate::kernel_options`]; the Host's logging takes
+//! `observability.log_*`. The listener (T-319) reads the rest of `network`
+//! and `auth`; the background assembler (T-501) reads `part_target_bytes`
+//! and `merge_*`.
 
 pub mod autodetect;
 pub mod profiles;
@@ -115,6 +124,11 @@ pub struct NetworkConfig {
     pub session_cap_per_subject: u32,
     /// Listener accept backlog.
     pub listen_backlog: u32,
+    /// Largest page a cursor returns, rows; 0 = no row bound (SPEC-02 §12.13).
+    pub cursor_window_rows: u32,
+    /// Largest page a cursor returns, bytes (SPEC-02 §6: the default window
+    /// is 8 MiB).
+    pub cursor_window_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +155,10 @@ pub struct EngineConfig {
     pub stall_grace_ms: u64,
     /// Propagation queue cap.
     pub propagation_queue_cap: u32,
+    /// Retained watch events; the oldest are dropped first and counted.
+    pub watch_buffer_events: u32,
+    /// NODE_READ head / tail cells per vector (SPEC-04 §4: 16).
+    pub node_read_preview_cells: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +182,22 @@ pub struct StorageConfig {
     pub arena_parts_bytes: u64,
     /// Arena budget: sessions.
     pub arena_sessions_bytes: u64,
+    /// Journal rotation threshold (SPEC-03 §6 `journal.max_segment_bytes`).
+    pub journal_max_segment_bytes: u64,
+    /// Largest journal record the kernel admits — never above the format
+    /// constant (SPEC-03 §9.10).
+    pub journal_max_record_bytes: u64,
+    /// Journal bytes appended since the last checkpoint that trigger the
+    /// next one; 0 = explicit checkpoints only (SPEC-03 §9.13).
+    pub checkpoint_journal_bytes: u64,
+    /// Reader-grace window before a superseded snapshot or part is
+    /// unlinked (SPEC-03 §2).
+    pub reader_grace_s: u64,
+    /// zstd level of a part's frame stage — a codec parameter (SPEC-03 §9.14).
+    pub zstd_level: u32,
+    /// Value-stage bytes above which a part gets its zstd frame; 0 = always
+    /// (SPEC-03 §9.14).
+    pub zstd_min_part_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,6 +272,27 @@ pub struct ObservabilityConfig {
     pub log_level: LogLevel,
     /// Slow-cursor trace threshold (hot-reloadable).
     pub slow_cursor_trace_ms: u64,
+    /// `stderr` (the twelve-factor default) or a log file path
+    /// (ARCHITECTURE §12.1).
+    pub log_dest: String,
+    /// `json` (the §12.1 default) or `text`.
+    pub log_format: LogFormat,
+    /// When a file destination starts a new file: `hourly` or `daily`.
+    pub log_rotation: LogRotation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    Json,
+    Text,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogRotation {
+    Hourly,
+    Daily,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,6 +422,22 @@ impl HostConfig {
             32_767,
             "connections",
         )?;
+        clamp_u32(
+            "network",
+            "cursor_window_rows",
+            n.cursor_window_rows,
+            0,
+            16_777_216,
+            "rows",
+        )?;
+        clamp_u64(
+            "network",
+            "cursor_window_bytes",
+            n.cursor_window_bytes,
+            4096,
+            1024 * 1024 * 1024,
+            "bytes",
+        )?;
 
         non_empty("auth", "policy_table_path", &self.auth.policy_table_path)?;
         non_empty("auth", "verifier_path", &self.auth.verifier_path)?;
@@ -412,6 +483,22 @@ impl HostConfig {
             1,
             16_777_216,
             "items",
+        )?;
+        clamp_u32(
+            "engine",
+            "watch_buffer_events",
+            e.watch_buffer_events,
+            16,
+            16_777_216,
+            "events",
+        )?;
+        clamp_u32(
+            "engine",
+            "node_read_preview_cells",
+            e.node_read_preview_cells,
+            1,
+            1024,
+            "cells",
         )?;
 
         let s = &self.storage;
@@ -483,6 +570,47 @@ impl HostConfig {
             s.arena_sessions_bytes,
             1_048_576,
             1024 * 1024 * 1024 * 1024,
+            "bytes",
+        )?;
+        clamp_u64(
+            "storage",
+            "journal_max_segment_bytes",
+            s.journal_max_segment_bytes,
+            1_048_576,
+            64 * 1024 * 1024 * 1024,
+            "bytes",
+        )?;
+        clamp_u64(
+            "storage",
+            "journal_max_record_bytes",
+            s.journal_max_record_bytes,
+            65_536,
+            lattice_storage::journal::MAX_RECORD_BYTES,
+            "bytes",
+        )?;
+        clamp_u64(
+            "storage",
+            "checkpoint_journal_bytes",
+            s.checkpoint_journal_bytes,
+            0,
+            1024 * 1024 * 1024 * 1024,
+            "bytes",
+        )?;
+        clamp_u64(
+            "storage",
+            "reader_grace_s",
+            s.reader_grace_s,
+            0,
+            86_400,
+            "s",
+        )?;
+        clamp_u32("storage", "zstd_level", s.zstd_level, 1, 19, "level")?;
+        clamp_u64(
+            "storage",
+            "zstd_min_part_bytes",
+            s.zstd_min_part_bytes,
+            0,
+            1024 * 1024 * 1024,
             "bytes",
         )?;
 
@@ -571,6 +699,7 @@ impl HostConfig {
             3_600_000,
             "ms",
         )?;
+        non_empty("observability", "log_dest", &o.log_dest)?;
         Ok(())
     }
 }

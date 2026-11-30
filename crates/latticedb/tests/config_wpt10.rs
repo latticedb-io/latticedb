@@ -8,8 +8,13 @@ use latticedb::config::profiles::{
     ANALYTICS_TOML, DEV_TOML, LAPTOP_TOML, SERVER_TOML, load_profile,
 };
 use latticedb::config::{
-    AllocatorBackend, HostConfig, LogLevel, SyncMethod, ThpMode, parse_config, reload::plan_reload,
+    AllocatorBackend, HostConfig, LogFormat, LogLevel, LogRotation, SyncMethod, ThpMode,
+    parse_config, reload::plan_reload,
 };
+
+/// The inventory: every scalar parameter of the tree, by section. The reload
+/// test asserts that hot ∪ restart covers exactly these.
+const INVENTORY: usize = 53;
 
 /// Inventory: legal-extreme config, every field at its clamp minimum.
 /// MUST differ from [`extremes_max`] in every field (reload completeness).
@@ -25,6 +30,8 @@ fn extremes_min() -> HostConfig {
             cursor_idle_ttl_s: 1,
             session_cap_per_subject: 1,
             listen_backlog: 1,
+            cursor_window_rows: 0,
+            cursor_window_bytes: 4096,
         },
         auth: latticedb::config::AuthConfig {
             policy_table_path: "min-policies.toml".into(),
@@ -37,6 +44,8 @@ fn extremes_min() -> HostConfig {
             timer_wheel_tick_ms: 1,
             stall_grace_ms: 0,
             propagation_queue_cap: 1,
+            watch_buffer_events: 16,
+            node_read_preview_cells: 1,
         },
         storage: latticedb::config::StorageConfig {
             group_commit_window_ms: 0,
@@ -48,6 +57,12 @@ fn extremes_min() -> HostConfig {
             arena_structure_bytes: 1_048_576,
             arena_parts_bytes: 2_097_152,
             arena_sessions_bytes: 3_145_728,
+            journal_max_segment_bytes: 1_048_576,
+            journal_max_record_bytes: 65_536,
+            checkpoint_journal_bytes: 0,
+            reader_grace_s: 0,
+            zstd_level: 1,
+            zstd_min_part_bytes: 0,
         },
         resources: latticedb::config::ResourcesConfig {
             worker_threads: 1,
@@ -70,6 +85,9 @@ fn extremes_min() -> HostConfig {
             metrics_interval_ms: 100,
             log_level: LogLevel::Trace,
             slow_cursor_trace_ms: 0,
+            log_dest: "stderr".into(),
+            log_format: LogFormat::Text,
+            log_rotation: LogRotation::Hourly,
         },
     }
 }
@@ -87,6 +105,8 @@ fn extremes_max() -> HostConfig {
             cursor_idle_ttl_s: 86_400,
             session_cap_per_subject: 65_535,
             listen_backlog: 32_767,
+            cursor_window_rows: 16_777_216,
+            cursor_window_bytes: 1024 * 1024 * 1024,
         },
         auth: latticedb::config::AuthConfig {
             policy_table_path: "max-policies.toml".into(),
@@ -99,6 +119,8 @@ fn extremes_max() -> HostConfig {
             timer_wheel_tick_ms: 1_000,
             stall_grace_ms: 3_600_000,
             propagation_queue_cap: 16_777_216,
+            watch_buffer_events: 16_777_216,
+            node_read_preview_cells: 1024,
         },
         storage: latticedb::config::StorageConfig {
             group_commit_window_ms: 1_000,
@@ -110,6 +132,12 @@ fn extremes_max() -> HostConfig {
             arena_structure_bytes: 1024 * 1024 * 1024 * 1024,
             arena_parts_bytes: 512 * 1024 * 1024 * 1024,
             arena_sessions_bytes: 128 * 1024 * 1024 * 1024,
+            journal_max_segment_bytes: 64 * 1024 * 1024 * 1024,
+            journal_max_record_bytes: 67_108_864,
+            checkpoint_journal_bytes: 1024 * 1024 * 1024 * 1024,
+            reader_grace_s: 86_400,
+            zstd_level: 19,
+            zstd_min_part_bytes: 1024 * 1024 * 1024,
         },
         resources: latticedb::config::ResourcesConfig {
             worker_threads: 1024,
@@ -132,6 +160,9 @@ fn extremes_max() -> HostConfig {
             metrics_interval_ms: 3_600_000,
             log_level: LogLevel::Error,
             slow_cursor_trace_ms: 3_600_000,
+            log_dest: "/var/log/latticedb/latticedb.log".into(),
+            log_format: LogFormat::Json,
+            log_rotation: LogRotation::Daily,
         },
     }
 }
@@ -283,7 +314,7 @@ fn wpt_10_3_legal_extremes_roundtrip() {
 /// WPT-10.6 (config level): reload applies the documented safe class live
 /// (keepalive, cooldown, credit caps, metrics, log level, trace threshold);
 /// `max_frame` and everything else is restart-required and untouched until
-/// restart. Completeness: with all 40 parameters differing, every one is
+/// restart. Completeness: with all 53 parameters differing, every one is
 /// classified exactly once (hot ∪ restart = the full tree, no drift).
 #[test]
 fn wpt_10_6_hot_reload_classes() {
@@ -312,8 +343,8 @@ fn wpt_10_6_hot_reload_classes() {
     );
     assert_eq!(
         outcome.restart_required.len(),
-        32,
-        "all restart-required keys listed"
+        INVENTORY - 8,
+        "all restart-required keys listed (everything but the 8 hot keys)"
     );
 
     // Live config: hot fields now equal `next`; restart-required unchanged.
@@ -338,13 +369,37 @@ fn wpt_10_6_hot_reload_classes() {
     );
 
     // Completeness / anti-drift: hot ∪ restart covers every parameter once
-    // (inventory: network 9 + auth 4 + engine 4 + storage 9 + resources 11 +
-    // observability 3 = 40).
+    // (inventory: network 11 + auth 4 + engine 6 + storage 15 + resources 11 +
+    // observability 6 = 53).
     let mut all = outcome.applied.clone();
     all.extend(outcome.restart_required.iter().cloned());
     all.sort();
     all.dedup();
-    assert_eq!(all.len(), 40, "every parameter classified exactly once");
+    assert_eq!(
+        all.len(),
+        INVENTORY,
+        "every parameter classified exactly once"
+    );
+    for key in [
+        "network.cursor_window_rows",
+        "network.cursor_window_bytes",
+        "engine.watch_buffer_events",
+        "engine.node_read_preview_cells",
+        "storage.journal_max_segment_bytes",
+        "storage.journal_max_record_bytes",
+        "storage.checkpoint_journal_bytes",
+        "storage.reader_grace_s",
+        "storage.zstd_level",
+        "storage.zstd_min_part_bytes",
+        "observability.log_dest",
+        "observability.log_format",
+        "observability.log_rotation",
+    ] {
+        assert!(
+            outcome.restart_required.contains(&key.to_string()),
+            "{key} is read when a database or the subscriber is opened — restart-required"
+        );
+    }
     assert!(
         outcome.restart_required.iter().all(|k| k.contains('.')),
         "restart keys are section.key paths"
