@@ -116,7 +116,10 @@ latticedb/                    (github.com/latticedb-io/latticedb)
 
 **Dependency rules:** strictly downward; `wire` never touches `storage` directly; `core`
 has zero I/O (keeps library mode pure and fuzzing fast); Kotlin side lives in a separate
-repo (`sdk-kotlin`, `gateway-mcp`, `gateway-rest`) consuming the wire protocol only.
+repo (`sdk-kotlin`, `gateway-mcp`, `gateway-rest`) consuming the wire protocol only —
+one repository per non-Rust SDK (SQ-62, owner 2026-11-30). The contract they consume is
+produced by THIS repository: the specs, a machine-readable frame schema and the
+conformance suite. A Rust client, if ever, is a workspace crate.
 No async runtime in kernel crates — `wire`/`admin` own tokio/tonic and hand commands to
 blocking kernel APIs via bounded queues (SPEC-02 §12.8); the global allocator is
 mimalloc by default behind a build feature, its tunables surfaced as §10 config

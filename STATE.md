@@ -34,8 +34,8 @@ M0–M2 tagged. M3 in progress under the re-cut order (MANIFEST §10 "Sequence r
   acceptance 13. Decided 2026-11-30: SQ-60 → DEC-11 (T-324 proposed), SQ-61 → DEC-13
   SQ-59 → DEC-14, SQ-58 → DEC-15 (a schema update never deletes data — AGENTS rule
   12), SQ-10 → SPEC-02 §12.17; order T-318 → T-325 → T-324 → T-321; versioning in
-  force (AGENTS rule 13; the release command and tag check in T-319). Open: SQ-62
-  (where the SDKs live — decide by M4).
+  force (AGENTS rule 13; the release command and tag check in T-319), SQ-62 → (b), one
+  repository per non-Rust SDK (ARCHITECTURE §3).
 - **T-316 full CLI — `review`** (`docs/CLI.md`, SPEC-02 §12.16): the command
   registry (writes, reads, cursors, watch, schema plan/apply/bundle/dump, ops, script
   mode + txn), the config completion it is the first consumer of (53 parameters), the
