@@ -11,6 +11,7 @@ use latticedb::config::{
     AllocatorBackend, HostConfig, LogFormat, LogLevel, LogRotation, SyncMethod, ThpMode,
     parse_config, reload::plan_reload,
 };
+use latticedb::logging::{LogDest, LogFormat as SinkFormat, Rotation};
 
 /// The inventory: every scalar parameter of the tree, by section. The reload
 /// test asserts that hot ∪ restart covers exactly these.
@@ -414,4 +415,60 @@ fn reload_identical_is_noop() {
     let outcome = plan_reload(&mut live, &snapshot);
     assert!(outcome.applied.is_empty() && outcome.restart_required.is_empty());
     assert_eq!(live, snapshot);
+}
+
+/// ED-31: the config fixes the log subscriber (ARCHITECTURE §12.1) — the
+/// level, the format, the destination and its rotation; a destination
+/// without a file name is refused by key.
+#[test]
+fn logging_config_comes_from_the_config() {
+    let dev = load_profile("dev").expect("dev");
+    let logging = dev.logging_config().expect("maps");
+    assert_eq!(logging.level, tracing::Level::INFO);
+    assert_eq!(logging.format, SinkFormat::Text, "dev reads text");
+    assert_eq!(logging.dest, LogDest::Stderr, "twelve-factor default");
+
+    let server = load_profile("server").expect("server");
+    let logging = server.logging_config().expect("maps");
+    assert_eq!(logging.level, tracing::Level::WARN);
+    assert_eq!(
+        logging.format,
+        SinkFormat::Json,
+        "JSON lines are the default"
+    );
+
+    let mut file = dev.clone();
+    file.observability.log_dest = "/var/log/latticedb/latticedb.log".into();
+    file.observability.log_rotation = LogRotation::Hourly;
+    file.observability.log_level = LogLevel::Error;
+    file.observability.log_format = LogFormat::Json;
+    let logging = file.logging_config().expect("maps");
+    assert_eq!(
+        logging.dest,
+        LogDest::File {
+            directory: "/var/log/latticedb".into(),
+            file_name: "latticedb.log".into(),
+            rotation: Rotation::Hourly,
+        }
+    );
+    assert_eq!(logging.level, tracing::Level::ERROR);
+    assert_eq!(logging.format, SinkFormat::Json);
+
+    file.observability.log_dest = "latticedb.log".into();
+    assert_eq!(
+        file.logging_config().expect("maps").dest,
+        LogDest::File {
+            directory: ".".into(),
+            file_name: "latticedb.log".into(),
+            rotation: Rotation::Hourly,
+        },
+        "a bare file name lives in the working directory"
+    );
+    file.observability.log_dest = "/".into();
+    let err = file.logging_config().expect_err("no file name");
+    assert!(
+        err.message.contains("observability.log_dest"),
+        "{}",
+        err.message
+    );
 }

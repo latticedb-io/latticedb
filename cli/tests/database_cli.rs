@@ -48,9 +48,10 @@ fn run(args: &[&str]) -> (i32, String, String) {
 fn ok(args: &[&str]) -> String {
     let (code, stdout, stderr) = run(args);
     assert_eq!(code, 0, "{args:?} must succeed; stderr: {stderr}");
+    // stderr carries the kernel's log lines (ARCHITECTURE §12.1); data is stdout.
     assert!(
-        stderr.is_empty(),
-        "success writes nothing to stderr: {stderr}"
+        !stderr.contains("latticedb-cli:"),
+        "success writes no diagnostic: {stderr}"
     );
     stdout
 }

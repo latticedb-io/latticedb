@@ -39,10 +39,14 @@ Global flags come **before** the command.
 | `--config <file.toml>` | host config from a file (`--profile` or `--config`) |
 | `--format text\|json` | `text` (default) or `json` — JSON Lines, one object per record |
 | `--subject <name>` | the author recorded in `ACTION` records (default `host`) |
+| `--secrets <file>` | the secrets file (default: the config's `auth.verifier_path`) |
 | `--help` | the usage text |
 
 The host config is **explicit** — there is no default profile. Every kernel
 tunable comes from it (SPEC-03 §9.13), and a default would be a silent one.
+Loading it also installs the log subscriber it fixes (`observability.log_*`,
+ARCHITECTURE §12.1): the kernel's and audit events go to **stderr** (text or
+JSON lines per the config), data to stdout.
 
 ## Commands
 
@@ -67,6 +71,35 @@ What is refused, and why:
 - `drop` of a database that is open in another writer — one writer per
   database (the kernel's `LOCK`); close it first;
 - a directory with content and no `databases.toml` — not a Host; never adopted.
+
+### Subjects
+
+Who may connect over the wire (SPEC-02 §12.15). Out of band by design —
+never over the data plane, never on the admin plane.
+
+| Command | Does |
+|---|---|
+| `user create <name>` | a new subject; the password is asked for twice |
+| `user passwd <name>` | a new verifier — a fresh salt, the same subject |
+| `user drop <name> --db <key>` | removes the subject; refused while the named database holds a grant for it |
+| `user list` | the subjects |
+
+The password is read from the tty, or from stdin with `--password-stdin`
+(scripts, tests). It is never an argument. `user drop` needs `--db <key>`:
+the database whose grants are checked — REVOKE first (the drain discipline).
+
+The secrets file is TOML, mode 0600, replaced atomically:
+
+```toml
+[subjects.alice]
+scram_sha_256 = "SCRAM-SHA-256$4096:<salt>$<StoredKey>:<ServerKey>"
+```
+
+— the verifier string PostgreSQL and libpq exchange. A file readable by
+group or other is refused. Every change is one audit event
+(`security.subject_created`, `security.subject_password_changed`,
+`security.subject_dropped`) naming the subject and the file — never a
+verifier.
 
 ## Output
 

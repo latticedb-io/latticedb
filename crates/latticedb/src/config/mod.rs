@@ -34,6 +34,7 @@ pub mod reload;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 /// TOML text of one host config file (SPEC-02 §12.4).
 pub fn parse_config(text: &str) -> Result<HostConfig, ConfigError> {
@@ -701,5 +702,56 @@ impl HostConfig {
         )?;
         non_empty("observability", "log_dest", &o.log_dest)?;
         Ok(())
+    }
+
+    /// The Host's logging as this config fixes it (ARCHITECTURE §12.1):
+    /// `observability.log_level` is the one level knob, `log_dest` is
+    /// `stderr` or a file path, `log_format` and `log_rotation` the rest.
+    pub fn logging_config(&self) -> Result<crate::logging::LoggingConfig, ConfigError> {
+        use crate::logging::{LogDest, LogFormat, LoggingConfig, Rotation};
+        let o = &self.observability;
+        let level = match o.log_level {
+            LogLevel::Trace => tracing::Level::TRACE,
+            LogLevel::Debug => tracing::Level::DEBUG,
+            LogLevel::Info => tracing::Level::INFO,
+            LogLevel::Warn => tracing::Level::WARN,
+            LogLevel::Error => tracing::Level::ERROR,
+        };
+        let format = match o.log_format {
+            self::LogFormat::Json => LogFormat::Json,
+            self::LogFormat::Text => LogFormat::Text,
+        };
+        let rotation = match o.log_rotation {
+            LogRotation::Hourly => Rotation::Hourly,
+            LogRotation::Daily => Rotation::Daily,
+        };
+        let dest =
+            if o.log_dest == "stderr" {
+                LogDest::Stderr
+            } else {
+                let path = PathBuf::from(&o.log_dest);
+                let file_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    err("parameter `observability.log_dest` names no file (use `stderr` or a path \
+                         ending in a file name)")
+                })?;
+                let directory = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+                LogDest::File {
+                    directory,
+                    file_name,
+                    rotation,
+                }
+            };
+        Ok(LoggingConfig {
+            level,
+            format,
+            dest,
+        })
     }
 }

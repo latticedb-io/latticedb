@@ -551,10 +551,13 @@ name = "lattice-wire"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "getrandom",
  "lattice-core",
  "lattice-engine",
  "lattice-schema",
  "lattice-tx",
+ "serde",
+ "toml",
  "tracing",
  "tracing-subscriber",
 ]
@@ -586,8 +589,11 @@ dependencies = [
  "lattice-schema",
  "lattice-storage",
  "lattice-tx",
+ "lattice-wire",
  "latticedb",
+ "libc",
  "serde_json",
+ "tracing",
 ]
 
 [[package]]

@@ -24,6 +24,10 @@ USAGE:
     latticedb-cli [GLOBAL] database list
     latticedb-cli [GLOBAL] database drop <key>
     latticedb-cli [GLOBAL] database status <key>
+    latticedb-cli [GLOBAL] user create <name> [--password-stdin]
+    latticedb-cli [GLOBAL] user passwd <name> [--password-stdin]
+    latticedb-cli [GLOBAL] user drop <name> --db <key>
+    latticedb-cli [GLOBAL] user list
 
 GLOBAL:
     --host <dir>        the Host directory (its registry: databases.toml)
@@ -32,10 +36,13 @@ GLOBAL:
     --config <file>     host config: a TOML file (--profile or --config)
     --format <f>        text (default) | json — JSON Lines, one object per record
     --subject <name>    the author recorded in ACTION records (default: host)
+    --secrets <file>    the secrets file (default: the config's auth.verifier_path)
     --help              this text
 
-Every command that creates or opens a database needs --host and a config.
-Exit status: 0 ok · 1 refused · 2 usage · 3 i/o or internal.
+Every command that creates or opens a database — and every `user` command,
+which is audited — needs a config. Database commands need --host too.
+A password is read from the tty, or from stdin with --password-stdin; never
+from an argument. Exit status: 0 ok · 1 refused · 2 usage · 3 i/o or internal.
 
 The subject is the trusted host process (library mode is `trust`, SPEC-02
 §4); `--subject` only names the author. `user …` commands manage who may
@@ -53,6 +60,8 @@ pub enum CliError {
     /// The Host refused (unknown key, open elsewhere…), or the kernel failed.
     Host(Box<latticedb::host::HostError>),
     Kernel(lattice_tx::TxError),
+    /// The secrets file refused (malformed, too open…).
+    Secrets(Box<lattice_wire::secrets::SecretsError>),
     /// I/O, or something the CLI did not expect.
     Internal(String),
 }
@@ -65,6 +74,7 @@ impl fmt::Display for CliError {
             Self::Refused(e) => write!(f, "{}: {} — {}", e.code_name(), e.hint, e.detail),
             Self::Host(e) => write!(f, "{e}"),
             Self::Kernel(e) => write!(f, "{e}"),
+            Self::Secrets(e) => write!(f, "{e}"),
             Self::Internal(message) => f.write_str(message),
         }
     }
@@ -78,6 +88,11 @@ impl CliError {
         match self {
             Self::Usage(_) | Self::Config(_) => 2,
             Self::Refused(_) | Self::Host(_) | Self::Kernel(_) => 1,
+            Self::Secrets(e) => match e.as_ref() {
+                lattice_wire::secrets::SecretsError::Io { .. }
+                | lattice_wire::secrets::SecretsError::Random { .. } => 3,
+                _ => 1,
+            },
             Self::Internal(_) => 3,
         }
     }
@@ -134,34 +149,69 @@ enum ConfigSource {
 #[derive(Debug, Clone)]
 pub struct Global {
     host: Option<PathBuf>,
-    #[allow(dead_code)]
     db: Option<String>,
+    // Read by the command verbs that follow (T-316.5).
+    #[allow(dead_code)]
     format: Format,
     #[allow(dead_code)]
-    subject: String,
+    subject: Option<String>,
     config: Option<ConfigSource>,
+    secrets: Option<PathBuf>,
 }
 
 impl Global {
-    fn host(&self) -> Result<&Path, CliError> {
+    pub fn host(&self) -> Result<&Path, CliError> {
         self.host.as_deref().ok_or_else(|| {
             CliError::Usage("this command needs --host <dir> (the Host directory)".into())
         })
     }
 
-    fn config(&self) -> Result<HostConfig, CliError> {
-        match &self.config {
-            None => Err(CliError::Usage(
-                "this command creates or opens a database and needs the host config: \
-                 --profile <dev|laptop|server|analytics> or --config <file.toml>"
-                    .into(),
-            )),
-            Some(ConfigSource::Profile(name)) => Ok(load_profile(name)?),
+    /// `--db <key>`, when given.
+    pub fn database(&self) -> Option<&str> {
+        self.db.as_deref()
+    }
+
+    /// `--subject <name>`; `host` when not given — a constant, never a value
+    /// derived from the environment (SPEC-02 §12.15).
+    #[allow(dead_code)]
+    pub fn subject(&self) -> &str {
+        self.subject.as_deref().unwrap_or("host")
+    }
+
+    /// `--secrets <file>`, when given.
+    pub fn secrets(&self) -> Option<PathBuf> {
+        self.secrets.clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    /// The host config — and, the first time it is asked for in this
+    /// process, the log subscriber it fixes (ARCHITECTURE §12.1), so the
+    /// kernel and audit events of the command go somewhere.
+    pub fn config(&self) -> Result<HostConfig, CliError> {
+        let config = match &self.config {
+            None => {
+                return Err(CliError::Usage(
+                    "this command needs the host config: --profile \
+                     <dev|laptop|server|analytics> or --config <file.toml>"
+                        .into(),
+                ));
+            }
+            Some(ConfigSource::Profile(name)) => load_profile(name)?,
             Some(ConfigSource::File(path)) => {
                 let text = std::fs::read_to_string(path)?;
-                Ok(parse_config(&text)?)
+                parse_config(&text)?
             }
+        };
+        match latticedb::logging::init(&config.logging_config()?) {
+            Ok(()) => {}
+            Err(latticedb::logging::LoggingError::AlreadyInitialized) => {}
+            Err(e) => return Err(CliError::Internal(format!("logging: {e}"))),
         }
+        Ok(config)
     }
 }
 
@@ -180,12 +230,8 @@ pub fn run(argv: Vec<String>) -> u8 {
 }
 
 fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
-    let leading = Args::parse(
-        &global_words(argv)?,
-        &["host", "db", "profile", "config", "format", "subject"],
-        &["help"],
-    )
-    .map_err(|e| CliError::Usage(e.to_string()))?;
+    let leading = Args::parse(&global_words(argv)?, &GLOBAL_VALUES, &["help"])
+        .map_err(|e| CliError::Usage(e.to_string()))?;
     if leading.has("help") {
         out.push_str(USAGE);
         return Ok(());
@@ -209,8 +255,9 @@ fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
         host: leading.flag("host").map(PathBuf::from),
         db: leading.flag("db").map(str::to_string),
         format,
-        subject: leading.flag("subject").unwrap_or("host").to_string(),
+        subject: leading.flag("subject").map(str::to_string),
         config,
+        secrets: leading.flag("secrets").map(PathBuf::from),
     };
     if !leading.positional().is_empty() {
         return Err(CliError::Usage(format!(
@@ -222,20 +269,26 @@ fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
     let Some((verb, rest)) = command.split_first() else {
         return Err(CliError::Usage(format!("no command; try --help\n{USAGE}")));
     };
+    if verb == "help" {
+        out.push_str(USAGE);
+        return Ok(());
+    }
+    let mut stream = Out::new(format);
     match verb.as_str() {
-        "database" => database(&global, rest, out),
-        "help" => {
-            out.push_str(USAGE);
-            Ok(())
-        }
+        "database" => database(&global, rest, &mut stream),
+        "user" => crate::user::run(&global, rest, &mut stream),
         other => Err(CliError::Usage(format!(
             "unknown command `{other}`; try --help"
         ))),
-    }
+    }?;
+    out.push_str(&stream.finish());
+    Ok(())
 }
 
 /// The global flags that take a value.
-const GLOBAL_VALUES: [&str; 6] = ["host", "db", "profile", "config", "format", "subject"];
+const GLOBAL_VALUES: [&str; 7] = [
+    "host", "db", "profile", "config", "format", "subject", "secrets",
+];
 
 /// How many leading words of `argv` are global flags (with their values).
 fn global_len(argv: &[String]) -> usize {
@@ -293,12 +346,11 @@ fn n(value: u64) -> Value {
     Value::from(value)
 }
 
-fn database(global: &Global, words: &[String], out: &mut String) -> Result<(), CliError> {
+fn database(global: &Global, words: &[String], o: &mut Out) -> Result<(), CliError> {
     const SUBS: &str = "database takes: create <key> | list | drop <key> | status <key>";
     let Some((sub, rest)) = words.split_first() else {
         return Err(CliError::Usage(SUBS.into()));
     };
-    let mut o = Out::new(global.format);
     match sub.as_str() {
         "create" => {
             let args = Args::parse(rest, &[], &[]).map_err(|e| CliError::Usage(e.to_string()))?;
@@ -374,6 +426,5 @@ fn database(global: &Global, words: &[String], out: &mut String) -> Result<(), C
             )));
         }
     }
-    out.push_str(&o.finish());
     Ok(())
 }

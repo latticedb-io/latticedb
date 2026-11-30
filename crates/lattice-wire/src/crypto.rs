@@ -199,6 +199,21 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// RFC 4648 base64 decode that also accepts a padding-less spelling (other
+/// implementations of the SCRAM verifier string strip the `=`); invalid
+/// characters and misplaced padding are still rejected.
+pub fn base64_decode_lenient(text: &str) -> Option<Vec<u8>> {
+    let trimmed = text.trim_end_matches('=');
+    let remainder = trimmed.len() % 4;
+    let padded = match remainder {
+        0 => trimmed.to_string(),
+        2 => format!("{trimmed}=="),
+        3 => format!("{trimmed}="),
+        _ => return None,
+    };
+    base64_decode(&padded)
+}
+
 /// Lowercase hex encoding (test oracle convenience + debug output).
 pub fn hex(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02x}")).collect()

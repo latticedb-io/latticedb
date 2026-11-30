@@ -12,6 +12,11 @@ lattice-schema = { path = "../crates/lattice-schema" }
 lattice-storage = { path = "../crates/lattice-storage" }
 lattice-tx = { path = "../crates/lattice-tx" }
 serde_json = "1"
+tracing = "0.1"
+lattice-wire = { path = "../crates/lattice-wire" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [lints]
 workspace = true

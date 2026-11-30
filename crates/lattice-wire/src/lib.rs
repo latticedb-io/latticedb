@@ -13,6 +13,7 @@ pub mod frame;
 pub mod handshake;
 pub mod reads;
 pub mod scram;
+pub mod secrets;
 pub mod session;
 pub mod tlv;
 pub mod watches;
