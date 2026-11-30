@@ -174,6 +174,15 @@ impl From<std::io::Error> for CliError {
     }
 }
 
+/// The usage text, with the version `--version` prints.
+fn usage_text() -> String {
+    USAGE.replacen(
+        "latticedb-cli — drives",
+        &format!("latticedb-cli {} — drives", env!("CARGO_PKG_VERSION")),
+        1,
+    )
+}
+
 /// Where the host config comes from.
 #[derive(Debug, Clone)]
 enum ConfigSource {
@@ -256,10 +265,14 @@ pub fn run(argv: Vec<String>) -> u8 {
 }
 
 fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
-    let leading = Args::parse(&global_words(argv)?, &GLOBAL_VALUES, &["help"])
+    let leading = Args::parse(&global_words(argv)?, &GLOBAL_VALUES, &["help", "version"])
         .map_err(|e| CliError::Usage(e.to_string()))?;
+    if leading.has("version") {
+        out.push_str(&format!("latticedb-cli {}\n", env!("CARGO_PKG_VERSION")));
+        return Ok(());
+    }
     if leading.has("help") {
-        out.push_str(USAGE);
+        out.push_str(&usage_text());
         return Ok(());
     }
     let format = match leading.flag("format") {
@@ -295,7 +308,7 @@ fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
         return Err(CliError::Usage(format!("no command; try --help\n{USAGE}")));
     };
     if verb == "help" {
-        out.push_str(USAGE);
+        out.push_str(&usage_text());
         return Ok(());
     }
     let mut stream = Out::new(format);

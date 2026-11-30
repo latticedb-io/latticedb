@@ -6,12 +6,19 @@
 >
 > By [Emergenta](https://emergenta.dev)
 
-**Status: M0–M2 delivered, M3 in progress.** The constitution (`MANIFEST.md` v0.3),
-architecture, and all four specs are frozen (v1.0); changes go through decision entries.
-The kernel crates (core, schema, storage, engine, validate, tx) are built and tested;
-M3 assembles them into a working database behind a full CLI before the wire listeners
-and any external surface are wired on (MANIFEST §10, sequence re-cut 2026-11-28).
-Progress is tracked in [`TASKS.md`](TASKS.md).
+[![CI](https://github.com/latticedb-io/latticedb/actions/workflows/ci.yml/badge.svg)](https://github.com/latticedb-io/latticedb/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/badge/version-0.1.0--alpha.1-blue)](CHANGELOG.md)
+[![Stage](https://img.shields.io/badge/stage-alpha-orange)](docs/VERSIONING.md)
+[![Spec](https://img.shields.io/badge/spec-v1.0%20frozen-blueviolet)](MANIFEST.md)
+[![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
+
+**Status: `0.1.0-alpha.1` — alpha; M0–M2 delivered, M3 in progress.** The constitution
+(`MANIFEST.md` v0.3), architecture, and all four specs are frozen (v1.0); changes go
+through decision entries. The kernel is assembled: a working database behind a full CLI,
+with the wire listeners and every external surface still to come (MANIFEST §10, sequence
+re-cut 2026-11-28). "Alpha" means the storage formats may still change between cuts — see
+[`docs/VERSIONING.md`](docs/VERSIONING.md) for what each stage promises. Progress is
+tracked in [`TASKS.md`](TASKS.md); what changed is in [`CHANGELOG.md`](CHANGELOG.md).
 
 ## What it is
 
@@ -64,21 +71,25 @@ no ANN/BM25 in core, no multi-master distribution. Full list: `MANIFEST.md` §4.
 | [`docs/specs/SPEC-04-mcp-surface.md`](docs/specs/SPEC-04-mcp-surface.md) | MCP tool surface for AI agents (frozen v1.0) |
 | [`docs/SHARDING.md`](docs/SHARDING.md) | Sharding and replication (M6, planned): proposals, prior art, phases, readiness seams |
 | [`docs/MODEL.md`](docs/MODEL.md) | The one reading of the contract — every statement labelled stated / derived / open; required reading before any task |
+| [`docs/CLI.md`](docs/CLI.md) | `latticedb-cli`: addressing, every command, values, output, exit statuses, the textual grammar |
+| [`docs/VERSIONING.md`](docs/VERSIONING.md) | Versioning and releases: stages (alpha → beta → rc → 1.0), what each version axis promises, the 1.0 gates |
+| [`CHANGELOG.md`](CHANGELOG.md) | What changed, per release |
 | [`research/`](research/) | Supporting surveys: column stores, schema evolution, identity/auth |
 | [`TASKS.md`](TASKS.md) | The task ledger — the only source of implementable work |
 | [`BACKLOG.md`](BACKLOG.md) | Ideas parked outside V1 scope |
 
 ## Roadmap
 
-| Milestone | Scope |
-|---|---|
-| **M0** | Bootstrap: repo skeleton, CI, config subsystem |
-| **M1** | Graph core + storage + schema graph; CLI smoke test |
-| **M2** | Semantics engine: full algebra, FSMs, timer wheel, R1–R13, determinism fuzz |
-| **M3** | Working database core: kernel assembly behind the library-mode API, full CLI, native wire listeners (UDS/TCP); concurrent writers |
-| **M4** | External surfaces (protocol clients only): gRPC admin plane, Kotlin SDK, MCP gateway, REST/WS gateway, SPA read views, pooler, Arrow bulk reads |
-| **M5** | Hardening (Supervisor-gated): compaction, fuzz expansion, audit export |
-| **M6** | Sharding and replication (planned): [`docs/SHARDING.md`](docs/SHARDING.md) |
+| Milestone | Scope | Status | Release stage |
+|---|---|---|---|
+| **M0** | Bootstrap: repo skeleton, CI, config subsystem | delivered | pre-alpha |
+| **M1** | Graph core + storage + schema graph; CLI smoke test | delivered | pre-alpha |
+| **M2** | Semantics engine: full algebra, FSMs, timer wheel, R1–R13, determinism fuzz | delivered | pre-alpha |
+| **M3** | Working database core: kernel assembly behind the library-mode API, full CLI, native wire listeners (UDS/TCP); concurrent writers; the comprehensive wire-protocol test pass | **in progress** — kernel + CLI delivered, listeners next | **alpha** (`0.1.0-alpha.N`) |
+| **M4** | External surfaces (protocol clients only): gRPC admin plane, Kotlin SDK, MCP gateway, REST/WS gateway, SPA read views, pooler, Arrow bulk reads | pending | alpha → **beta** once an outsider can install and use it |
+| **M5** | Hardening (Supervisor-gated): compaction, fuzz expansion, audit export; the full acceptance gate — every test id in the specs | pending | **rc** |
+| — | First stable release: the four gates of `docs/VERSIONING.md` §7 | — | **1.0.0** |
+| **M6** | Sharding and replication (planned): [`docs/SHARDING.md`](docs/SHARDING.md) | planned | after 1.0 |
 
 ## Repository layout
 

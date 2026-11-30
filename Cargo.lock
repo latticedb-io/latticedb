@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-admin"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "lattice-storage",
  "lattice-tx",
@@ -489,11 +489,11 @@ dependencies = [
 
 [[package]]
 name = "lattice-core"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 
 [[package]]
 name = "lattice-engine"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "lattice-core",
  "lattice-schema",
@@ -501,21 +501,21 @@ dependencies = [
 
 [[package]]
 name = "lattice-pooler"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "lattice-wire",
 ]
 
 [[package]]
 name = "lattice-schema"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "lattice-core",
 ]
 
 [[package]]
 name = "lattice-storage"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "lattice-core",
  "lattice-schema",
@@ -526,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-tx"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "lattice-core",
  "lattice-engine",
@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-validate"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "lattice-core",
  "lattice-engine",
@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-wire"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "arrow",
  "getrandom",
@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "latticedb"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "lattice-admin",
  "lattice-core",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "latticedb-cli"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "lattice-core",
  "lattice-engine",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "latticedb-tests"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 
 [[package]]
 name = "lazy_static"

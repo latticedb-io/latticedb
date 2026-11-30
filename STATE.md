@@ -33,6 +33,12 @@ M0–M2 tagged. M3 in progress under the re-cut order (MANIFEST §10 "Sequence r
   SGT-16.3, WPT-7.1/7.3/7.4, WPT-8.2, replay identity), `checkpoint_trigger` (5),
   `codec_chain` (5), `part_zstd_frame` (7), `secrets_file` (9), `value_golden` (10),
   `grammar_golden` (10), `user_cli` (6), `database_cli` (4), `kernel_options` (3).
+- **Versions** (owner request 2026-11-30): `docs/VERSIONING.md` is the strategy —
+  spec generation "v1" ≠ product version; stages `0.1.0-alpha.N → -beta.N → -rc.N →
+  1.0.0`; `main` carries the NEXT version in `Cargo.toml`; `CHANGELOG.md` per cut; README
+  badges. **Tag `v0.1.0-alpha.1`** = the first cut (this commit's parent). Its §8 lists
+  what still needs the owner's word (naming line, when beta starts, crates.io, an AGENTS
+  rule, the dogfooding project).
 - Workspace at the T-316 commit: **390 tests green, `cargo fmt --check` clean,
   `cargo clippy --workspace --all-targets -- -D warnings` clean.**
 - Workspace at the T-322 commit: **333 tests green, `cargo fmt --check` clean,

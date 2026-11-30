@@ -81,6 +81,10 @@ fn status(session: &mut Session<'_>, out: &mut Out) -> Result<(), CliError> {
             "key",
             Json::String(session.global.database().unwrap_or("").to_string()),
         ),
+        (
+            "version",
+            Json::String(env!("CARGO_PKG_VERSION").to_string()),
+        ),
         ("database_id", Json::from(kernel.database_id())),
         ("generation", Json::from(generation)),
         ("snapshot_id", Json::from(snapshot_id)),
