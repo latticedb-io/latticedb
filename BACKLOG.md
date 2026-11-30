@@ -111,6 +111,8 @@ plus a `.checkpoint` — from memory).
 | 49 | SQ-56 | T-316 review | `schema plan` numbers planned steps, a set is two — not file lines | RECORDED 2026-11-30 — recommendation (a): keep, documented in `docs/CLI.md` |
 | 50 | SQ-25 | T-316 review | the §9.14 readings — "temporal" = a Timestamp / Duration attribute; bool has no frame stage | CONFIRMED by the owner 2026-11-30 |
 | 51 | SQ-57 | T-318 | the grant model over the containment tree — graph, subtree, node — and its edge cases are not written down | RESEARCH T-323 (owner request 2026-11-30) — options paper + recommendation in `docs/ACCESS-CONTROL.md`, before T-318's authorization half |
+| 52 | SQ-58 | T-317 review | no op edits a set's members, and no command deletes a cell — so an attribute that ever joined a set can never be removed | RECORDED 2026-11-30 — recommendation: leave for v1, document; an `AlterAttributeSet` and a cell delete are post-v1 candidates |
+| 53 | SQ-59 | T-317 review | SGT-13.1 names a code the §7 registry does not have (`NON_MONOTONE_PREDICATE`) | RECORDED 2026-11-30 — the kernel refuses with `SCHEMA`, the CLI grammar with exit 2; recommendation: reword the test row |
 | 47 | ED-36 | T-501 | the whole host config is parsed and read by nothing; three `storage` keys can have no effect in v1 | RECORDED 2026-11-29 — T-316 wires the kernel limits; the rest lands with its task |
 | 48 | ED-37 | T-322 | a database directory has no single-writer lock — two opens corrupt the journal | RECORDED 2026-11-29 — FIXED in T-322 (kernel-held `LOCK`, ARCH §4) |
 
@@ -1193,6 +1195,42 @@ directory-permission model on the composition forest: one rule, few cases.
 command × every boundary), the options with trade-offs, the recommendation,
 and the proposed DEC text for SPEC-01 §14 — then the owner's decisions, then
 T-318's authorization half.
+
+**SQ-58 · An attribute that ever joined a set can never be removed · found on
+the T-317 pass 2026-11-30 · owner decision required (not blocking).** DEC-07
+makes `RemoveAttribute` `R13_IN_USE` while a rule, an index or a SET references
+the attribute or a live cell holds it. Two facts of the v1 registry make that
+permanent for every usable attribute: (1) an attribute reaches a node type only
+through a set, and no op edits a set's members — so a set member is referenced
+forever; (2) no command deletes a cell — `ATTR_SET` overwrites, nothing clears —
+so "drain the cells" of an attribute means deleting the nodes that hold them.
+In practice `RemoveAttribute` removes an attribute that was declared and never
+used. Options: (a) leave it for v1 and say so (the removal of a USED attribute
+is a v2 lifecycle: `AlterAttributeSet {add, remove}` + a cell delete);
+(b) add both ops now. Recommendation: (a) — it is what the frozen registry
+says, and a schema change that deletes data deserves its own decision.
+
+**SQ-59 · `NON_MONOTONE_PREDICATE` is not a code the registry has · found on the
+T-317 pass 2026-11-30 · owner decision required (wording).** SGT-13.1 expects a
+rule with an unknown form or an embedded expression to be "rejected
+`NON_MONOTONE_PREDICATE`". SPEC-02 §7's closed registry has no such code, and
+the whitelist is a Rust enum — an unknown form cannot be built at all. What
+the kernel does: a transition naming a rule key that does not exist is refused
+`SCHEMA` at the schema txn; the CLI grammar refuses an unknown form or an
+expression at parse (exit 2), naming the whitelist. Options: (a) reword the
+test row to "`SCHEMA` at commit; refused at the grammar" (recommendation);
+(b) add the code to the registry by DEC.
+
+**A reading for the owner's eye — what DEPRECATION does (T-317, 2026-11-30).**
+SPEC-01 §16 gives the discipline "deprecate → drain → remove" and the law
+"tightening binds future writes only" but never says what the first step
+does. Implemented as `[D]`: deprecation refuses NEW use — a cell holding a
+deprecated enum value or attribute, an action entering a deprecated state, a
+node of a deprecated type, a rule reading a deprecated attribute, a set with a
+deprecated member — and touches nothing that exists: cells keep their values,
+a node may still LEAVE a deprecated state (that is the drain), existing nodes
+take writes to their other attributes. Removal stays the step that needs the
+drain to be finished. `docs/MODEL.md` §6 says the same.
 
 **ED-36 · The host config is validated and read by nothing; three keys cannot act in v1 ·
 found on the T-316 re-read 2026-11-29 · T-316 wires the kernel limits; the rest lands with

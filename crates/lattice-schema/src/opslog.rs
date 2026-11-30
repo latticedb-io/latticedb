@@ -490,6 +490,30 @@ fn encode_one(w: &mut W, op: &SchemaOp) {
             w.str(subject);
             encode_grant_target(w, target);
         }
+        SchemaOp::DeprecateAttribute { attr_key } => {
+            w.u16(29);
+            w.key(attr_key);
+        }
+        SchemaOp::RemoveAttribute { attr_key } => {
+            w.u16(30);
+            w.key(attr_key);
+        }
+        SchemaOp::AlterNodeType {
+            type_key,
+            add_sets,
+            remove_sets,
+        } => {
+            w.u16(31);
+            w.key(type_key);
+            w.u32(add_sets.len() as u32);
+            for s in add_sets {
+                w.key(s);
+            }
+            w.u32(remove_sets.len() as u32);
+            for s in remove_sets {
+                w.key(s);
+            }
+        }
     }
 }
 
@@ -638,6 +662,11 @@ struct R<'a> {
 }
 
 impl<'a> R<'a> {
+    /// Whether bytes remain to read.
+    fn has_bytes(&self) -> bool {
+        self.pos < self.data.len()
+    }
+
     fn need(&self, n: usize) -> Result<(), OpsError> {
         if self.pos + n > self.data.len() {
             return Err(OpsError::Truncated {
@@ -1227,6 +1256,32 @@ fn decode_one(r: &mut R) -> Result<SchemaOp, OpsError> {
                 target,
             }
         }
+        29 => {
+            let attr_key = r.key()?;
+            SchemaOp::DeprecateAttribute { attr_key }
+        }
+        30 => {
+            let attr_key = r.key()?;
+            SchemaOp::RemoveAttribute { attr_key }
+        }
+        31 => {
+            let type_key = r.key()?;
+            let n = r.u32()? as usize;
+            let mut add_sets = Vec::with_capacity(n);
+            for _ in 0..n {
+                add_sets.push(r.key()?);
+            }
+            let n = r.u32()? as usize;
+            let mut remove_sets = Vec::with_capacity(n);
+            for _ in 0..n {
+                remove_sets.push(r.key()?);
+            }
+            SchemaOp::AlterNodeType {
+                type_key,
+                add_sets,
+                remove_sets,
+            }
+        }
         other => return Err(OpsError::UnknownOpTag { tag: other }),
     })
 }
@@ -1280,6 +1335,10 @@ pub fn encode_deprecations(d: &Deprecations) -> Vec<u8> {
     for t in &d.node_types {
         w.key(t);
     }
+    w.u32(d.attributes.len() as u32);
+    for a in &d.attributes {
+        w.key(a);
+    }
     w.buf
 }
 
@@ -1297,6 +1356,14 @@ pub fn decode_deprecations(data: &[u8]) -> Result<Deprecations, OpsError> {
     let n = r.u32()? as usize;
     for _ in 0..n {
         d.node_types.insert(r.key()?);
+    }
+    // The attribute set came with DEC-07: a blob written before it ends
+    // here and means "none".
+    if r.has_bytes() {
+        let n = r.u32()? as usize;
+        for _ in 0..n {
+            d.attributes.insert(r.key()?);
+        }
     }
     Ok(d)
 }

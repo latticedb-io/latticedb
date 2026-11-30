@@ -402,7 +402,11 @@ impl std::error::Error for InstallError {}
 
 /// A bundle op is already satisfied when a same-named entity exists in its
 /// namespace (idempotence check — SPEC-01 §17: re-install = no-op).
-fn satisfied(catalog: &lattice_schema::catalog::Catalog, op: &SchemaOp) -> bool {
+fn satisfied(
+    schema: &SchemaState,
+    catalog: &lattice_schema::catalog::Catalog,
+    op: &SchemaOp,
+) -> bool {
     use SchemaOp::*;
     match op {
         CreateGraph(g) => catalog.graphs.contains_key(&g.key),
@@ -451,6 +455,16 @@ fn satisfied(catalog: &lattice_schema::catalog::Catalog, op: &SchemaOp) -> bool 
             existing.role == g.role && existing.subject == g.subject && existing.target == g.target
         }),
         Revoke { .. } => false,
+        DeprecateAttribute { attr_key } => schema.deprecations.attributes.contains(attr_key),
+        RemoveAttribute { attr_key } => !catalog.attributes.contains_key(attr_key),
+        AlterNodeType {
+            type_key,
+            add_sets,
+            remove_sets,
+        } => catalog.node_types.get(type_key).is_some_and(|nt| {
+            add_sets.iter().all(|s| nt.attribute_sets.contains(s))
+                && remove_sets.iter().all(|s| !nt.attribute_sets.contains(s))
+        }),
     }
 }
 
@@ -463,7 +477,7 @@ pub fn install(state: &mut SchemaState, bundle: &Bundle) -> Result<InstallReport
         .ops
         .iter()
         .cloned()
-        .partition(|op| !satisfied(&state.catalog, op));
+        .partition(|op| !satisfied(state, &state.catalog, op));
     if pending.is_empty() {
         return Ok(InstallReport {
             name: bundle.name,
@@ -493,11 +507,11 @@ pub fn install(state: &mut SchemaState, bundle: &Bundle) -> Result<InstallReport
 /// The ops of `bundle` a catalog does not satisfy yet — what ONE schema
 /// txn applies to install it (the catalog-side `install` and the kernel
 /// path through `Command::SchemaTxn` share this one idempotence rule).
-pub fn pending_ops(catalog: &lattice_schema::catalog::Catalog, bundle: &Bundle) -> Vec<SchemaOp> {
+pub fn pending_ops(schema: &SchemaState, bundle: &Bundle) -> Vec<SchemaOp> {
     bundle
         .ops
         .iter()
-        .filter(|op| !satisfied(catalog, op))
+        .filter(|op| !satisfied(schema, &schema.catalog, op))
         .cloned()
         .collect()
 }

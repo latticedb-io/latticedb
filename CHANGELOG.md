@@ -8,7 +8,32 @@ and, where a contract decision is involved, its DEC.
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- **T-317 (first part): the attribute and evolution rules, enforced in the kernel.**
+  R13 against live data: an enum value a live cell holds, a record field a live
+  cell holds, a state a live node occupies cannot be removed (`R13_IN_USE`).
+- **Deprecation stops new use** and touches nothing existing — for enum values,
+  node types, states and attributes (SPEC-01 §16; reading recorded in
+  `docs/MODEL.md` §6).
+- **DEC-07 / DEC-08 ops**: `attr deprecate`, `attr remove`, `node-type alter
+  --add-set/--remove-set` (SPEC-01 §19); a set can be attached to a live type
+  and its existing nodes take writes to the new attributes at once. Op-log tags
+  29–31; a catalog blob from an earlier alpha still decodes.
+- **T-323 scheduled**: the access-control research (grants on a graph, a subtree,
+  a node), between T-317 and T-318.
+- **Versioning**: `docs/VERSIONING.md`, this changelog, README badges;
+  `latticedb-cli --version`; `status` reports the binary version.
+
+### Changed
+
+- `schema dump` prints `required` and `deprecated` as JSON booleans.
+
+### Fixed
+
+- A script that failed midway lost the output of the lines that had run.
+- String cells inside a `--rows` list kept their quotes.
+
 
 ## [0.1.0-alpha.1] — 2026-11-30
 

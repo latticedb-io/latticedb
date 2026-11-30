@@ -24,6 +24,11 @@ M0–M2 tagged. M3 in progress under the re-cut order (MANIFEST §10 "Sequence r
   Host lock), `latticedb-cli` skeleton + `database create|list|drop|status`
   (`docs/CLI.md`). Tests: `single_writer` (4), `host_registry` (9), `database_cli` (4),
   `grammar_golden` (9).
+- **T-317 kernel semantics I — in progress** (first part landed 2026-11-30):
+  live-data R13, deprecation semantics, DEC-07/08 ops, 13 of 14 SGT ids at
+  kernel level (`lattice-tx` kernel_semantics 15, `lattice-schema` opslog_dec 2,
+  CLI acceptance 12). Next inside T-317: DEC-06 (`required`, `default`,
+  `payload_type`), journal time + the timer path, ED-17/ED-19.
 - **T-316 full CLI — `review`** (`docs/CLI.md`, SPEC-02 §12.16): the command
   registry (writes, reads, cursors, watch, schema plan/apply/bundle/dump, ops, script
   mode + txn), the config completion it is the first consumer of (53 parameters), the
@@ -39,8 +44,9 @@ M0–M2 tagged. M3 in progress under the re-cut order (MANIFEST §10 "Sequence r
   badges. **Tag `v0.1.0-alpha.1`** = the first cut (this commit's parent). Its §8 lists
   what still needs the owner's word (naming line, when beta starts, crates.io, an AGENTS
   rule, the dogfooding project).
-- Workspace at the T-316 commit: **390 tests green, `cargo fmt --check` clean,
+- Workspace: **408 tests green, `cargo fmt --check` clean,
   `cargo clippy --workspace --all-targets -- -D warnings` clean.**
+- **Version:** tag `v0.1.0-alpha.1` cut 2026-11-30; `main` carries `0.1.0-alpha.2`.
 - Workspace at the T-322 commit: **333 tests green, `cargo fmt --check` clean,
   `cargo clippy --workspace --all-targets -- -D warnings` clean.**
 

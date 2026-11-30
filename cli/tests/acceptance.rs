@@ -797,3 +797,88 @@ fn a_script_pages_a_cursor_by_id_without_loss_or_duplication() {
         "the cursor is closed: {out}"
     );
 }
+
+/// T-317: the schema grammar carries DEC-07 / DEC-08 — `node-type alter`,
+/// `attr deprecate`, `attr remove` — and the predicate whitelist is closed
+/// at the grammar: an unknown form or an embedded expression is a usage
+/// error that names the whitelist (SGT-13.1, the parser's half).
+#[test]
+fn t_317_the_schema_grammar_carries_the_dec_ops_and_keeps_the_whitelist_closed() {
+    let lab = Lab::tracker("dec-ops", "pm");
+    let file = lab.write(
+        "evolve.txt",
+        "attr create estimate decimal(10,2)\n\
+         set create task_cost scalar estimate\n\
+         node-type alter task --add-set task_cost\n",
+    );
+    let applied = record(&lab.ok(&["schema", "apply", &file, "--format", "json"]));
+    assert_eq!(applied["ops"], 3, "three file lines");
+    lab.ok(&[
+        "create-node",
+        "--graph",
+        "pm",
+        "--type",
+        "project",
+        "title=P",
+    ]);
+    lab.ok(&[
+        "create-node",
+        "--graph",
+        "pm",
+        "--type",
+        "task",
+        "--parent",
+        "0",
+        "title=T",
+    ]);
+    lab.ok(&["set-attr", "1", "estimate", "12.34"]);
+
+    // The attached attribute is part of the live type: it dumps, it takes writes.
+    let dump = lab.ok(&["schema", "dump", "--format", "json"]);
+    assert!(
+        dump.contains("\"estimate\"") && dump.contains("\"task_cost\""),
+        "{dump}"
+    );
+
+    let deprecate = lab.write("deprecate.txt", "attr deprecate estimate\n");
+    lab.ok(&["schema", "apply", &deprecate]);
+    let stderr = lab.fails(1, &["set-attr", "1", "estimate", "99.99"]);
+    assert!(stderr.contains("is deprecated"), "{stderr}");
+    let dump = json_lines(&lab.ok(&["schema", "dump", "--format", "json"]));
+    let estimate: Vec<&Json> = dump
+        .iter()
+        .filter(|line| line["kind"] == "attribute" && line["key"] == "estimate")
+        .collect();
+    assert_eq!(estimate.len(), 1);
+    assert_eq!(estimate[0]["deprecated"], true, "{:?}", estimate[0]);
+    let others: Vec<bool> = dump
+        .iter()
+        .filter(|line| line["kind"] == "attribute" && line["key"] != "estimate")
+        .map(|line| line["deprecated"].as_bool().expect("deprecated"))
+        .collect();
+    assert!(others.iter().all(|d| !d), "only `estimate` is deprecated");
+    // Removing the attribute while a cell holds it is the kernel's R13 word.
+    let remove = lab.write("remove.txt", "attr remove estimate\n");
+    let (_, stderr) = lab.runs(1, &["schema", "apply", &remove]);
+    assert!(
+        stderr.contains("R13_IN_USE") && stderr.contains("live cell"),
+        "{stderr}"
+    );
+
+    // The whitelist is closed: no unknown form, no embedded expression.
+    let unknown = lab.write("unknown.txt", "rule create r unknown_form(title)\n");
+    let (_, stderr) = lab.runs(2, &["schema", "plan", &unknown]);
+    assert!(
+        stderr.contains("not a whitelisted predicate form") && stderr.contains("attr_present"),
+        "{stderr}"
+    );
+    let expression = lab.write("expression.txt", "rule create r \"title == 'x'\"\n");
+    let (_, stderr) = lab.runs(2, &["schema", "plan", &expression]);
+    assert!(stderr.contains("not a predicate"), "{stderr}");
+    let bad_flag = lab.write("bad.txt", "node-type alter task --add-set nope\n");
+    let (_, stderr) = lab.runs(1, &["schema", "apply", &bad_flag]);
+    assert!(
+        stderr.contains("nope") && stderr.contains("not found"),
+        "{stderr}"
+    );
+}

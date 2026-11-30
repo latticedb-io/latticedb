@@ -17,18 +17,19 @@
 //!   exactly those, so replay rebuilds them identically.
 
 use crate::command::{Command, Reply};
+use crate::error::HINT_LIMIT;
 use crate::error::{KernelError, TxError, codes, invariant};
 use crate::index::IndexStore;
 use crate::records::{Author, Record, RecordData};
 use lattice_core::arrays::GraphArrays;
-use lattice_core::ids::{EdgeId, GraphId, KeyIndex, Lsn, NodeId, NodeIdSpace};
+use lattice_core::ids::{AttrId, EdgeId, GraphId, KeyIndex, Lsn, NodeId, NodeIdSpace};
 use lattice_core::value::Value;
 use lattice_engine::algebra::validate_guard_params;
 use lattice_engine::dispatch::{DispatchError, EngineFact, kinds};
 use lattice_engine::propagation::{Derivation, Propagator};
 use lattice_schema::catalog::Catalog;
 use lattice_schema::compile::compile_with_lineage;
-use lattice_schema::entities::{ActorClass, AttrType, SetKind};
+use lattice_schema::entities::{ActorClass, AttrType, ElemType, SetKind};
 use lattice_schema::key::Key;
 use lattice_schema::txn::{SchemaOp, SchemaState};
 use lattice_validate::{RequiredScope, Validators};
@@ -308,7 +309,7 @@ impl EngineState {
                 payload,
             } => self.plan_action(*node, transition, *actor, payload.as_ref(), subject),
             Command::SchemaTxn { ops } => {
-                check_live_references(&self.schema, self.arrays(), ops)?;
+                self.check_live_references(ops)?;
                 let outcomes = self.schema.plan(ops);
                 if let Some(bad) = outcomes.iter().find(|o| !o.accepted) {
                     return Err(schema_rejection(bad));
@@ -401,6 +402,25 @@ impl EngineState {
                 format!("node type `{node_type}` is not declared"),
             ));
         };
+        // Deprecation stops NEW use and touches nothing existing
+        // (SPEC-01 §16: tightening binds future writes only; drain first).
+        if self.schema.deprecations.node_types.contains(node_type) {
+            return Err(KernelError::new(
+                codes::SCHEMA,
+                KernelError::name_hint(
+                    "type",
+                    self.schema
+                        .catalog
+                        .node_types
+                        .keys()
+                        .filter(|k| !self.schema.deprecations.node_types.contains(*k))
+                        .map(|k| k.as_str().to_string()),
+                ),
+                format!(
+                    "node type `{node_type}` is deprecated — no new nodes of it; the nodes that exist are untouched"
+                ),
+            ));
+        }
         if let Some(p) = parent {
             let parent_type = self.type_key_of(p)?;
             Self::containment(node_type, nt.parent_type.as_ref(), &parent_type)?;
@@ -749,6 +769,39 @@ impl EngineState {
             ));
         }
         self.type_key_of(node)?;
+        // A deprecated state takes no new occupants; leaving it stays legal —
+        // that IS the drain (SPEC-01 §16). A schema matter, asked before the
+        // node's own requirements.
+        if let Some(transition_def) = self.schema.catalog.transitions.get(transition)
+            && self
+                .schema
+                .deprecations
+                .states
+                .contains(&(transition_def.model.clone(), transition_def.to.clone()))
+        {
+            return Err(KernelError::new(
+                codes::SCHEMA,
+                hint_list(
+                    &format!("states of model `{}` still in use", transition_def.model),
+                    self.schema.catalog.state_models[&transition_def.model]
+                        .states
+                        .iter()
+                        .map(|state| state.key.clone())
+                        .filter(|state| {
+                            !self
+                                .schema
+                                .deprecations
+                                .states
+                                .contains(&(transition_def.model.clone(), state.clone()))
+                        })
+                        .map(|state| state.as_str().to_string()),
+                ),
+                format!(
+                    "state `{}` of model `{}` is deprecated — no transition enters it; nodes already there may leave",
+                    transition_def.to, transition_def.model
+                ),
+            ));
+        }
         let check = self
             .machine()
             .check_action(node, transition, actor, payload)
@@ -905,6 +958,45 @@ impl EngineState {
         Ok(catalog.state_models[model_key].initial.clone())
     }
 
+    /// The deprecated enum value a written value holds — at the top level or
+    /// in a present record field — as `(enum, value)`.
+    fn deprecated_enum_in(&self, ty: &AttrType, value: &Value) -> Option<(Key, Key)> {
+        let deprecated = |elem: &ElemType, value: &Value| -> Option<(Key, Key)> {
+            let ElemType::Enum(e) = elem else { return None };
+            match value {
+                Value::Enum(i) => self
+                    .schema
+                    .catalog
+                    .enums
+                    .get(e)
+                    .and_then(|entry| entry.values.get(usize::from(*i)))
+                    .filter(|v| {
+                        self.schema
+                            .deprecations
+                            .enum_values
+                            .contains(&(e.clone(), (*v).clone()))
+                    })
+                    .map(|v| (e.clone(), v.clone())),
+                _ => None,
+            }
+        };
+        match ty {
+            AttrType::Enum(e) => deprecated(&ElemType::Enum(e.clone()), value),
+            AttrType::Vector { elem } => deprecated(elem, value),
+            AttrType::Record(record) => {
+                let def = self.schema.catalog.records.get(record)?;
+                let Value::Record(cell) = value else {
+                    return None;
+                };
+                def.fields
+                    .iter()
+                    .enumerate()
+                    .find_map(|(pos, (_, elem))| cell.get(pos).and_then(|v| deprecated(elem, v)))
+            }
+            AttrType::Scalar(_) => None,
+        }
+    }
+
     /// R6 / R7 / R12 and the state locks for one cell write.
     fn check_cell(
         &self,
@@ -960,6 +1052,25 @@ impl EngineState {
                 format!("write to `{attr}` refused by the state lock"),
             ));
         }
+        // Deprecation stops NEW use; the cells that exist are untouched.
+        if self.schema.deprecations.attributes.contains(attr) {
+            let mask = compiled.effective_attrs.get(ctx.type_key);
+            let live: Vec<String> = compiled
+                .attr_ids
+                .iter()
+                .filter(|(_, id)| mask.is_none_or(|m| m.test(usize::from(id.0))))
+                .map(|(name, _)| name)
+                .filter(|name| !self.schema.deprecations.attributes.contains(*name))
+                .map(|name| name.as_str().to_string())
+                .collect();
+            return Err(KernelError::new(
+                codes::SCHEMA,
+                hint_list("attributes of the type still in use", live),
+                format!(
+                    "attribute `{attr}` is deprecated — no new cell may hold it; cells that hold it are untouched"
+                ),
+            ));
+        }
         let vector = matches!(def.attr_type, AttrType::Vector { .. });
         match k {
             CellK::Scalar if vector => {
@@ -988,6 +1099,28 @@ impl EngineState {
                     return Err(KernelError::new(codes::SCHEMA, "", v.reason));
                 }
             }
+        }
+        if let Some((enum_key, value_key)) = self.deprecated_enum_in(&def.attr_type, value) {
+            return Err(KernelError::new(
+                codes::SCHEMA,
+                hint_list(
+                    &format!("values of enum `{enum_key}` still in use"),
+                    self.schema.catalog.enums[&enum_key]
+                        .values
+                        .iter()
+                        .filter(|v| {
+                            !self
+                                .schema
+                                .deprecations
+                                .enum_values
+                                .contains(&(enum_key.clone(), (*v).clone()))
+                        })
+                        .map(|v| v.as_str().to_string()),
+                ),
+                format!(
+                    "enum value `{value_key}` of `{enum_key}` is deprecated — no new cell may hold it; cells that hold it are untouched"
+                ),
+            ));
         }
         if let Value::NodeRef(target) = value
             && !self.arrays().is_alive(*target)
@@ -1595,32 +1728,311 @@ fn schema_rejection(bad: &lattice_schema::txn::OpResult) -> KernelError {
     }
 }
 
-/// R13 live-reference checks the catalog cannot see (ED-08): a graph with
-/// live nodes cannot be dropped. The catalog layer guards catalog references;
+/// R13 live-reference checks — the cases the catalog cannot see (SPEC-01
+/// §16; SQ-24, T-317): the catalog layer guards catalog references; cells and
 /// node counts live here.
-fn check_live_references(
-    schema: &SchemaState,
-    arrays: &GraphArrays,
-    ops: &[SchemaOp],
-) -> Result<(), KernelError> {
-    let graphs = schema.graph_ids();
-    for (index, op) in ops.iter().enumerate() {
-        let SchemaOp::DropGraph { key } = op else {
-            continue;
+impl EngineState {
+    /// R13 against LIVE data (SPEC-01 §16): what only this database knows —
+    /// cells and nodes. The schema layer checks catalog references on a
+    /// staged copy; these cases need the data: an enum value a live cell
+    /// still holds, a record field a live cell still holds, a state a live
+    /// node still occupies, a graph with live nodes. The drain discipline
+    /// comes first, so an op that was not deprecated is left to the schema
+    /// layer to refuse as `R13_DRAIN`.
+    fn check_live_references(&self, ops: &[SchemaOp]) -> Result<(), KernelError> {
+        let catalog = &self.schema.catalog;
+        let deprecations = &self.schema.deprecations;
+        let arrays = self.arrays();
+        let machine = self.machine();
+        let in_use = |index: usize, hint: String, detail: String| {
+            KernelError::new(codes::R13_IN_USE, hint, format!("op[{index}]: {detail}"))
         };
-        let Some(graph) = graphs.get(key).copied() else {
-            continue; // unknown graph: the schema layer reports it
-        };
-        let live = (0..arrays.len() as u32)
-            .filter(|n| arrays.is_alive(NodeId(*n)) && arrays.graph_of(NodeId(*n)).0 == graph)
-            .count();
-        if live > 0 {
-            return Err(KernelError::new(
-                codes::R13_IN_USE,
-                format!("graph `{key}` has {live} live nodes — deprecate, drain, then drop"),
-                format!("op[{index}]: DropGraph `{key}` with live nodes"),
-            ));
+        for (index, op) in ops.iter().enumerate() {
+            match op {
+                SchemaOp::DropGraph { key } => {
+                    let Some(&graph) = self.schema.graph_ids().get(key) else {
+                        continue; // unknown graph: the schema layer reports it
+                    };
+                    let live = (0..arrays.len() as u32)
+                        .filter(|n| {
+                            arrays.is_alive(NodeId(*n)) && arrays.graph_of(NodeId(*n)).0 == graph
+                        })
+                        .count();
+                    if live > 0 {
+                        return Err(in_use(
+                            index,
+                            format!(
+                                "graph `{key}` has {live} live nodes — deprecate, drain, then drop"
+                            ),
+                            format!("DropGraph `{key}` with live nodes"),
+                        ));
+                    }
+                }
+                SchemaOp::RemoveEnumValue { enum_key, value } => {
+                    if !deprecations
+                        .enum_values
+                        .contains(&(enum_key.clone(), value.clone()))
+                    {
+                        continue;
+                    }
+                    let Some(entry) = catalog.enums.get(enum_key) else {
+                        continue;
+                    };
+                    let Some(position) = entry.values.iter().position(|v| v == value) else {
+                        continue;
+                    };
+                    // Attribute id → key, once: cells are keyed by id.
+                    let key_of: BTreeMap<AttrId, &Key> = machine
+                        .compiled_ref()
+                        .attr_ids
+                        .iter()
+                        .map(|(key, id)| (*id, key))
+                        .collect();
+                    let mut used: Vec<String> = Vec::new();
+                    for ((node, attr, _), cell) in machine.cells() {
+                        let Some(key) = key_of.get(&attr) else {
+                            continue;
+                        };
+                        let Some(def) = catalog.attributes.get(*key) else {
+                            continue;
+                        };
+                        if arrays.is_alive(node)
+                            && enum_holds(catalog, &def.attr_type, enum_key, position, &cell.value)
+                        {
+                            used.push(format!("node {} `{key}`", node.0));
+                        }
+                    }
+                    if !used.is_empty() {
+                        used.sort();
+                        let shown: Vec<String> = used.iter().take(5).cloned().collect();
+                        return Err(in_use(
+                            index,
+                            format!(
+                                "enum `{enum_key}` value `{value}` is held by {} live cell(s) — drain them, then remove",
+                                used.len()
+                            ),
+                            format!(
+                                "RemoveEnumValue `{enum_key}`.`{value}`: {}",
+                                shown.join(", ")
+                            ),
+                        ));
+                    }
+                }
+                SchemaOp::RemoveRecordField { record_key, field } => {
+                    let Some(record) = catalog.records.get(record_key) else {
+                        continue;
+                    };
+                    let Some(position) = record.fields.iter().position(|(f, _)| f == field) else {
+                        continue;
+                    };
+                    let key_of: BTreeMap<AttrId, &Key> = machine
+                        .compiled_ref()
+                        .attr_ids
+                        .iter()
+                        .map(|(key, id)| (*id, key))
+                        .collect();
+                    let mut used = 0usize;
+                    for ((node, attr, _), cell) in machine.cells() {
+                        let Some(def) = key_of.get(&attr).and_then(|k| catalog.attributes.get(*k))
+                        else {
+                            continue;
+                        };
+                        if arrays.is_alive(node)
+                            && def.attr_type == AttrType::Record(record_key.clone())
+                            && matches!(&cell.value, Value::Record(r) if r.get(position).is_some())
+                        {
+                            used += 1;
+                        }
+                    }
+                    if used > 0 {
+                        return Err(in_use(
+                            index,
+                            format!(
+                                "record `{record_key}` field `{field}` is present in {used} live cell(s) — drain them, then remove"
+                            ),
+                            format!("RemoveRecordField `{record_key}`.`{field}` with live cells"),
+                        ));
+                    }
+                }
+                SchemaOp::RemoveState {
+                    model_key,
+                    state_key,
+                } => {
+                    if !deprecations
+                        .states
+                        .contains(&(model_key.clone(), state_key.clone()))
+                    {
+                        continue;
+                    }
+                    let occupied = (0..arrays.len() as u32)
+                        .filter(|n| {
+                            let node = NodeId(*n);
+                            arrays.is_alive(node)
+                                && machine
+                                    .node_type_key(arrays.type_of(node))
+                                    .and_then(|t| catalog.node_types.get(t))
+                                    .is_some_and(|nt| &nt.state_model == model_key)
+                                && machine.state_key_of(node).is_ok_and(|s| &s == state_key)
+                        })
+                        .count();
+                    if occupied > 0 {
+                        return Err(in_use(
+                            index,
+                            format!(
+                                "state `{state_key}` of model `{model_key}` is occupied by {occupied} node(s) — move them out, then remove"
+                            ),
+                            format!("RemoveState `{model_key}`.`{state_key}` with live nodes"),
+                        ));
+                    }
+                }
+                SchemaOp::RemoveAttribute { attr_key } => {
+                    if !deprecations.attributes.contains(attr_key) {
+                        continue;
+                    }
+                    let Some((_, attr)) = machine
+                        .compiled_ref()
+                        .attr_ids
+                        .iter()
+                        .find(|(key, _)| **key == *attr_key)
+                    else {
+                        continue;
+                    };
+                    let held = machine
+                        .cells()
+                        .filter(|((node, a, _), _)| *a == *attr && arrays.is_alive(*node))
+                        .count();
+                    if held > 0 {
+                        return Err(in_use(
+                            index,
+                            format!(
+                                "attribute `{attr_key}` is held by {held} live cell(s) — drain them, then remove"
+                            ),
+                            format!("RemoveAttribute `{attr_key}` with live cells"),
+                        ));
+                    }
+                }
+                SchemaOp::AlterNodeType {
+                    type_key,
+                    add_sets: _,
+                    remove_sets,
+                } => {
+                    // Removing a set whose attributes have live cells on
+                    // nodes of this type is `R13_IN_USE` (DEC-08).
+                    let mut members: Vec<lattice_core::ids::AttrId> = Vec::new();
+                    for set in remove_sets {
+                        if let Some(def) = catalog.attr_sets.get(set) {
+                            for member in &def.members {
+                                if let Some((_, id)) = machine
+                                    .compiled_ref()
+                                    .attr_ids
+                                    .iter()
+                                    .find(|(key, _)| **key == *member)
+                                {
+                                    members.push(*id);
+                                }
+                            }
+                        }
+                    }
+                    // Child types inherit the parent's sets (SPEC-01 §11): a
+                    // cell on a descendant is a use too.
+                    let under = types_under(catalog, type_key);
+                    let mut used: Vec<Key> = Vec::new();
+                    let mut held = 0usize;
+                    for ((node, attr, _), _) in machine.cells() {
+                        if arrays.is_alive(node)
+                            && members.contains(&attr)
+                            && machine
+                                .node_type_key(arrays.type_of(node))
+                                .is_some_and(|t| under.contains(t))
+                        {
+                            held += 1;
+                            if let Some((key, _)) = machine
+                                .compiled_ref()
+                                .attr_ids
+                                .iter()
+                                .find(|(_, id)| **id == attr)
+                                && !used.contains(key)
+                            {
+                                used.push(key.clone());
+                            }
+                        }
+                    }
+                    used.sort();
+                    if held > 0 {
+                        return Err(in_use(
+                            index,
+                            format!(
+                                "set(s) {} of type `{type_key}` have {held} live cell(s) of: {} — drain them, then detach the set",
+                                remove_sets
+                                    .iter()
+                                    .map(Key::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                used.iter().map(Key::as_str).collect::<Vec<_>>().join(", ")
+                            ),
+                            format!("AlterNodeType `{type_key}` removing a set with live cells"),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A type and every type whose parent chain reaches it.
+fn types_under(catalog: &Catalog, type_key: &Key) -> Vec<Key> {
+    let mut out = vec![type_key.clone()];
+    let mut grown = true;
+    while grown {
+        grown = false;
+        for (key, nt) in &catalog.node_types {
+            let inherits = nt
+                .parent_type
+                .as_ref()
+                .is_some_and(|parent| out.contains(parent));
+            if inherits && !out.contains(key) {
+                out.push(key.clone());
+                grown = true;
+            }
         }
     }
-    Ok(())
+    out
+}
+
+/// A hint that lists alternatives — `{what}: a, b` — sorted and capped at
+/// the hint law's limit (SPEC-02 §7).
+fn hint_list(what: &str, known: impl IntoIterator<Item = String>) -> String {
+    let mut names: Vec<String> = known.into_iter().take(HINT_LIMIT).collect();
+    names.sort();
+    format!("{what}: {}", names.join(", "))
+}
+
+/// Does a value of an attribute of this type hold the enum value at
+/// `position` of `enum_key` — at the top level or in a present record field?
+fn enum_holds(
+    catalog: &Catalog,
+    ty: &AttrType,
+    enum_key: &Key,
+    position: usize,
+    value: &Value,
+) -> bool {
+    let is_value = |elem: &ElemType, value: &Value| {
+        matches!(elem, ElemType::Enum(e) if e == enum_key)
+            && matches!(value, Value::Enum(i) if usize::from(*i) == position)
+    };
+    match ty {
+        AttrType::Enum(e) => is_value(&ElemType::Enum(e.clone()), value),
+        AttrType::Vector { elem } => is_value(elem, value),
+        AttrType::Record(record) => match (value, catalog.records.get(record)) {
+            (Value::Record(cell), Some(def)) => def
+                .fields
+                .iter()
+                .enumerate()
+                .any(|(pos, (_, elem))| cell.get(pos).is_some_and(|v| is_value(elem, v))),
+            _ => false,
+        },
+        AttrType::Scalar(_) => false,
+    }
 }

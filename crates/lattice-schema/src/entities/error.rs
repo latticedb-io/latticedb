@@ -94,6 +94,12 @@ pub enum SchemaError {
     /// Guarded-evolution rejection — details in the paired
     /// [`crate::txn::R13Violation`] (rule id + live-reference path).
     R13InUse,
+    /// New use of something deprecated (SPEC-01 §16: tightening binds
+    /// future writes only — what exists is untouched, what is new is refused).
+    Deprecated {
+        namespace: &'static str,
+        key: Key,
+    },
 }
 
 impl fmt::Display for SchemaError {
@@ -181,6 +187,9 @@ impl fmt::Display for SchemaError {
                     f,
                     "R13 guarded-evolution rejection (rule id and live-reference path attached)"
                 )
+            }
+            SchemaError::Deprecated { namespace, key } => {
+                write!(f, "{namespace} `{key}` is deprecated — no new use")
             }
         }
     }

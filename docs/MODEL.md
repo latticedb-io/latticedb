@@ -234,6 +234,15 @@ checkpoint makes a stream seek again.
   same level-triggered rule — never one pending and the other silent.
 - Validation happens at the sequencing point and is node-local; propagation is confluent
   (ARCH §5.1, P15).
+- **Deprecate → drain → remove [S]** (SPEC-01 §16). What the first step does is
+  read `[D]` (2026-11-30): deprecation refuses NEW use — a cell holding a
+  deprecated enum value or attribute, an action entering a deprecated state, a
+  node of a deprecated type, a rule reading a deprecated attribute — and
+  touches nothing that exists. That IS the drain: what exists may leave (a node
+  still moves out of a deprecated state), nothing new arrives. Removal is
+  refused `R13_IN_USE` while anything live still holds the thing: a cell, a
+  node, a rule, an index, a set (BACKLOG SQ-58: with no op to edit a set, a
+  set member is held forever).
 
 ## 7. Time and epochs [S]
 

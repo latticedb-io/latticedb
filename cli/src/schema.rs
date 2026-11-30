@@ -141,6 +141,23 @@ fn stage(catalog: &mut Catalog, op: &SchemaOp) {
         SchemaOp::CreateAttribute(def) => {
             catalog.attributes.insert(def.key.clone(), def.clone());
         }
+        SchemaOp::RemoveAttribute { attr_key } => {
+            catalog.attributes.remove(attr_key);
+        }
+        SchemaOp::AlterNodeType {
+            type_key,
+            add_sets,
+            remove_sets,
+        } => {
+            if let Some(nt) = catalog.node_types.get_mut(type_key) {
+                for set in add_sets {
+                    if !nt.attribute_sets.contains(set) {
+                        nt.attribute_sets.push(set.clone());
+                    }
+                }
+                nt.attribute_sets.retain(|s| !remove_sets.contains(s));
+            }
+        }
         SchemaOp::CreateEnum(entry) => {
             catalog.enums.insert(entry.key.clone(), entry.clone());
         }
@@ -492,6 +509,12 @@ fn parse_op(
                 write_scope: None,
             })
         }
+        ("attr", "deprecate") => SchemaOp::DeprecateAttribute {
+            attr_key: key(one(words, "an attribute")?)?,
+        },
+        ("attr", "remove") => SchemaOp::RemoveAttribute {
+            attr_key: key(one(words, "an attribute")?)?,
+        },
         ("attr", "alter-codec") => {
             let [a, codec] = two(words, "an attribute", "a codec")?;
             SchemaOp::AlterAttributeCodec {
@@ -676,6 +699,24 @@ fn parse_op(
                 key_type: needed("key-type")?,
                 state_locks: locks,
             })
+        }
+        ("node-type", "alter") => {
+            let args =
+                Args::parse_with(words, &[], &[], &["add-set", "remove-set"]).map_err(arg)?;
+            let k = key(args.one_positional("a type").map_err(arg)?)?;
+            SchemaOp::AlterNodeType {
+                type_key: k,
+                add_sets: args
+                    .all("add-set")
+                    .iter()
+                    .map(|s| key(s))
+                    .collect::<Result<_, _>>()?,
+                remove_sets: args
+                    .all("remove-set")
+                    .iter()
+                    .map(|s| key(s))
+                    .collect::<Result<_, _>>()?,
+            }
         }
         ("node-type", "deprecate") => SchemaOp::DeprecateNodeType {
             type_key: key(one(words, "a type")?)?,
@@ -985,7 +1026,7 @@ fn bundle(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Result<
                 })?;
             // Idempotence (SGT-17.2): what the catalog already satisfies is
             // skipped; the rest is ONE schema txn.
-            let pending = latticedb::bundles::pending_ops(session.catalog(), &bundle);
+            let pending = latticedb::bundles::pending_ops(&session.kernel.state().schema, &bundle);
             let skipped = bundle.ops.len() - pending.len();
             let (applied, epoch) = if pending.is_empty() {
                 (0, session.catalog().schema_epoch)
@@ -1016,7 +1057,8 @@ fn bundle(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Result<
             let rows: Vec<Vec<Dual>> = shipped()
                 .iter()
                 .map(|b| {
-                    let pending = latticedb::bundles::pending_ops(session.catalog(), b).len();
+                    let pending =
+                        latticedb::bundles::pending_ops(&session.kernel.state().schema, b).len();
                     vec![
                         b.name.into(),
                         b.version.into(),
@@ -1139,26 +1181,41 @@ fn dump(session: &Session<'_>, out: &mut Out) {
     section(
         out,
         "attributes",
-        &["kind", "key", "type", "required", "monotonicity", "codec"],
+        &[
+            "kind",
+            "key",
+            "type",
+            "required",
+            "monotonicity",
+            "codec",
+            "deprecated",
+        ],
         catalog
             .attributes
             .values()
             .map(|a| {
-                row(
-                    "attribute",
-                    vec![
-                        a.key.as_str().into(),
-                        attr_type_name(&a.attr_type),
-                        a.required.to_string(),
-                        match a.monotonicity {
-                            Monotonicity::None => "none",
-                            Monotonicity::Increasing => "increasing",
-                            Monotonicity::Decreasing => "decreasing",
-                        }
-                        .into(),
-                        a.codec_override.clone().unwrap_or_default(),
-                    ],
-                )
+                let deprecated = session
+                    .kernel
+                    .state()
+                    .schema
+                    .deprecations
+                    .attributes
+                    .contains(&a.key);
+                vec![
+                    "attribute".into(),
+                    a.key.as_str().into(),
+                    attr_type_name(&a.attr_type).into(),
+                    Json::Bool(a.required).into(),
+                    match a.monotonicity {
+                        Monotonicity::None => "none",
+                        Monotonicity::Increasing => "increasing",
+                        Monotonicity::Decreasing => "decreasing",
+                    }
+                    .to_string()
+                    .into(),
+                    a.codec_override.clone().unwrap_or_default().into(),
+                    Json::Bool(deprecated).into(),
+                ]
             })
             .collect(),
     );

@@ -34,6 +34,9 @@ pub struct Deprecations {
     pub enum_values: BTreeSet<(Key, Key)>,
     pub states: BTreeSet<(Key, Key)>,
     pub node_types: BTreeSet<Key>,
+    /// Attributes deprecated but not yet removed (DEC-07: the drain
+    /// discipline for attributes, as for every other entity).
+    pub attributes: BTreeSet<Key>,
 }
 
 /// The closed op registry (SPEC-01 §16), in registry order.
@@ -109,6 +112,25 @@ pub enum SchemaOp {
         role: Key,
         subject: String,
         target: GrantTarget,
+    },
+    /// `DeprecateAttribute {attr_key}` — DEC-07 (SPEC-01 §19): new use
+    /// stops, existing cells are untouched.
+    DeprecateAttribute {
+        attr_key: Key,
+    },
+    /// `RemoveAttribute {attr_key}` — DEC-07: deprecated first, then
+    /// `R13_IN_USE` while a rule, an index or a set references it or a live
+    /// cell holds it (the kernel checks cells).
+    RemoveAttribute {
+        attr_key: Key,
+    },
+    /// `AlterNodeType {type_key, add_sets, remove_sets}` — DEC-08: attach
+    /// sets to a live type; removing a set whose attributes have live cells
+    /// is `R13_IN_USE` (the kernel checks cells).
+    AlterNodeType {
+        type_key: Key,
+        add_sets: Vec<Key>,
+        remove_sets: Vec<Key>,
     },
 }
 
@@ -611,6 +633,19 @@ fn apply_op_inner(staged: &mut SchemaState, op: &SchemaOp) -> Result<(), OpError
             Ok(())
         }
         SchemaOp::CreateAttributeSet(s) => {
+            if let Some(member) = s
+                .members
+                .iter()
+                .find(|m| staged.deprecations.attributes.contains(*m))
+            {
+                return Err((
+                    SchemaError::Deprecated {
+                        namespace: "attribute",
+                        key: member.clone(),
+                    },
+                    None,
+                ));
+            }
             catalog.create_attr_set(s.clone()).map_err(|e| (e, None))
         }
         SchemaOp::CreateStateModel(m) => {
@@ -796,7 +831,21 @@ fn apply_op_inner(staged: &mut SchemaState, op: &SchemaOp) -> Result<(), OpError
             }
             Ok(())
         }
-        SchemaOp::CreateRule(r) => catalog.create_rule(r.clone()).map_err(|e| (e, None)),
+        SchemaOp::CreateRule(r) => {
+            if let Some(attr) = predicate_attrs(&r.form)
+                .into_iter()
+                .find(|a| staged.deprecations.attributes.contains(a))
+            {
+                return Err((
+                    SchemaError::Deprecated {
+                        namespace: "attribute",
+                        key: attr,
+                    },
+                    None,
+                ));
+            }
+            catalog.create_rule(r.clone()).map_err(|e| (e, None))
+        }
         SchemaOp::RemoveRule { rule_key } => {
             if !catalog.rules.contains_key(rule_key) {
                 return Err((
@@ -827,6 +876,116 @@ fn apply_op_inner(staged: &mut SchemaState, op: &SchemaOp) -> Result<(), OpError
             catalog.grant(g.clone());
             Ok(())
         }
+        SchemaOp::DeprecateAttribute { attr_key } => {
+            if !catalog.attributes.contains_key(attr_key) {
+                return Err((
+                    SchemaError::NotFound {
+                        namespace: "attribute",
+                        key: attr_key.clone(),
+                    },
+                    None,
+                ));
+            }
+            staged.deprecations.attributes.insert(attr_key.clone());
+            Ok(())
+        }
+        SchemaOp::RemoveAttribute { attr_key } => {
+            if !catalog.attributes.contains_key(attr_key) {
+                return Err((
+                    SchemaError::NotFound {
+                        namespace: "attribute",
+                        key: attr_key.clone(),
+                    },
+                    None,
+                ));
+            }
+            if !staged.deprecations.attributes.contains(attr_key) {
+                return r13(
+                    "R13_DRAIN",
+                    format!("attribute `{attr_key}` must be deprecated before removal"),
+                );
+            }
+            // Catalog references first (the operator's next step); live cells
+            // are the kernel's to report.
+            let mut refs = Vec::new();
+            for (rk, rule) in &catalog.rules {
+                if predicate_attrs(&rule.form).contains(attr_key) {
+                    refs.push(format!("rule `{rk}`"));
+                }
+            }
+            for (ik, index) in &catalog.indices {
+                if matches!(&index.kind, IndexKind::AttrPresence { attr } if attr == attr_key) {
+                    refs.push(format!("index `{ik}`"));
+                }
+            }
+            for (sk, set) in &catalog.attr_sets {
+                if set.members.contains(attr_key) {
+                    refs.push(format!("set `{sk}`"));
+                }
+            }
+            if !refs.is_empty() {
+                return r13(
+                    "R13_IN_USE",
+                    format!("attribute `{attr_key}` referenced by {}", refs.join(", ")),
+                );
+            }
+            catalog.attributes.remove(attr_key);
+            staged.deprecations.attributes.remove(attr_key);
+            Ok(())
+        }
+        SchemaOp::AlterNodeType {
+            type_key,
+            add_sets,
+            remove_sets,
+        } => {
+            let nt = catalog.node_types.get(type_key).ok_or_else(|| {
+                (
+                    SchemaError::NotFound {
+                        namespace: "node_type",
+                        key: type_key.clone(),
+                    },
+                    None,
+                )
+            })?;
+            for set in add_sets {
+                if !catalog.attr_sets.contains_key(set) {
+                    return Err((
+                        SchemaError::NotFound {
+                            namespace: "attribute_set",
+                            key: set.clone(),
+                        },
+                        None,
+                    ));
+                }
+            }
+            for set in remove_sets {
+                if !nt.attribute_sets.contains(set) {
+                    return Err((
+                        SchemaError::NotFound {
+                            namespace: "node_type_set",
+                            key: set.clone(),
+                        },
+                        None,
+                    ));
+                }
+            }
+            let nt = catalog.node_types.get_mut(type_key).ok_or_else(|| {
+                (
+                    SchemaError::NotFound {
+                        namespace: "node_type",
+                        key: type_key.clone(),
+                    },
+                    None,
+                )
+            })?;
+            for set in add_sets {
+                if !nt.attribute_sets.contains(set) {
+                    nt.attribute_sets.push(set.clone());
+                }
+            }
+            nt.attribute_sets.retain(|s| !remove_sets.contains(s));
+            Ok(())
+        }
         SchemaOp::Revoke {
             role,
             subject,
@@ -840,6 +999,22 @@ fn apply_op_inner(staged: &mut SchemaState, op: &SchemaOp) -> Result<(), OpError
 
 /// Paths of catalog-level live references to enum value at dict index `idx`:
 /// attribute defaults and rule parameters carrying `Value::Enum(idx)`.
+/// Every attribute key a predicate form reads.
+fn predicate_attrs(form: &PredicateForm) -> Vec<Key> {
+    match form {
+        PredicateForm::AttrCmp { attr, .. }
+        | PredicateForm::AttrPresent { attr }
+        | PredicateForm::CellCountGte { attr, .. }
+        | PredicateForm::CellFieldCountGte { attr, .. }
+        | PredicateForm::LatestCmp { attr, .. }
+        | PredicateForm::EpochGte { attr, .. }
+        | PredicateForm::SetMember { attr, .. }
+        | PredicateForm::StrEq { attr, .. }
+        | PredicateForm::StrPrefix { attr, .. } => vec![attr.clone()],
+        PredicateForm::ChildrenState { .. } => Vec::new(),
+    }
+}
+
 fn enum_value_refs(catalog: &Catalog, enum_key: &Key, idx: usize) -> Vec<String> {
     let mut refs = Vec::new();
     let target = Value::Enum(idx as u8);
