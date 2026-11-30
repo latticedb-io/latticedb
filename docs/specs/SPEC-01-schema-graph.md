@@ -527,3 +527,24 @@ exception.
   clears (DEC-10). The lag in question is τ's own `timing.lag_ms`, measured from the
   target entering τ's from-state (§9: arming = entering the from-state) — the only lag a
   guard has until the edge-level fields are decided (SQ-61). Implementation: T-317.
+- **DEC-13 (2026-11-30, architect pair — found on the T-317 pass (BACKLOG SQ-61), owner's
+  go-ahead on the two worked examples):** a GUARD edge carries `{sigma, tau, lag_ms?,
+  predicate?}`. From this decision §10's GUARD params read: `predicate` is a NamedRule
+  evaluated on the SOURCE — the guard's condition is "the source is in σ and the rule
+  holds on it", evaluated at DEC-10's points including every cell the rule reads on the
+  source. `lag_ms` is the EDGE's lag, counted from arming — the source moving into σ, or
+  the edge being asserted while its condition already holds (DEC-10) — and its elapsing
+  is an evaluation point (DEC-12). While it runs the guard is armed and blocked; if the
+  condition stops holding before it elapses, the guard disarms and forgets the elapsed
+  time (level-triggered, like `BLOCKERS`). `deadline_ms` leaves the GUARD entity: §9's
+  deadline belongs to a transition and names an `on_deadline` to fire — an edge has
+  nothing to fire, and nothing in the contract said what it would do. τ's own
+  `timing.lag_ms` keeps its §9 meaning (DEC-12); both gates hold before a guard fires.
+  Every GUARD edge on a pair is evaluated, never only the first (ED-40). Rationale: with
+  timing only on τ, two everyday patterns end in a silent wrong outcome unless the
+  schema carries a workaround — "approved AND within the limit" auto-pays the invoice
+  over the limit, and "N after the event" fires at once whenever the target was already
+  waiting (BACKLOG SQ-61, the worked examples run on the kernel). Implementation: T-325
+  in two stages — the predicate first, then the edge lag. Record layout 3 gains optional
+  fields; the arming moment is machine-local state on the edge and is made durable
+  together with the timers (BACKLOG ED-15).

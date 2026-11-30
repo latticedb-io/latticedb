@@ -116,7 +116,7 @@ plus a `.checkpoint` — from memory).
 | 47 | ED-36 | T-501 | the whole host config is parsed and read by nothing; three `storage` keys can have no effect in v1 | RECORDED 2026-11-29 — T-316 wires the kernel limits; the rest lands with its task |
 | 48 | ED-37 | T-322 | a database directory has no single-writer lock — two opens corrupt the journal | RECORDED 2026-11-29 — FIXED in T-322 (kernel-held `LOCK`, ARCH §4) |
 | 54 | SQ-60 | T-318, T-324 | engine-fired transitions execute no effects — state motion only | DECIDED 2026-11-30 — SPEC-01 §19 DEC-11: effects apply to every firing; implement T-324 (after T-318) |
-| 55 | SQ-61 | T-318 | a GUARD edge's `lag_ms` / `deadline_ms` / `predicate` have no kernel surface | description + two worked examples run on the kernel 2026-11-30; recommendation refined to (a−) — the predicate AND the edge lag from arming, `deadline_ms` removed — staged: predicate first |
+| 55 | SQ-61 | T-318 | a GUARD edge's `lag_ms` / `deadline_ms` / `predicate` have no kernel surface | DECIDED 2026-11-30 — SPEC-01 §19 DEC-13: `{sigma, tau, lag_ms?, predicate?}`, the lag from arming, `deadline_ms` removed; implement T-325 (staged: the predicate first) |
 | 56 | ED-38 | T-317 review | three defects on the engine's timer path, hidden while journal time never moved | FIXED in T-317 |
 | 57 | ED-39 | T-317 review | a guard on a τ with a lag poisoned the kernel; a lag elapsing was no evaluation point | FIXED in T-317 (SPEC-01 §19 DEC-12) |
 | 58 | ED-40 | T-318 | two GUARD edges with the same σ between one source and target — only the first is ever fired | RECORDED 2026-11-30 (verified) — fix with the SQ-61 implementation: every matching edge is evaluated |
@@ -1274,8 +1274,9 @@ and what a schema author expects of an escalation deadline; decide it together w
 SQ-61 before T-318, since both touch the derived path.
 
 **SQ-61 · A GUARD edge's lag / deadline / predicate have no kernel surface · found on
-the T-317 pass 2026-11-30 · owner decision required (the owner asked for a detailed
-description the same day; not blocking T-317).**
+the T-317 pass 2026-11-30 · DECIDED 2026-11-30 (owner: "agreed with A", after the two
+worked examples) — SPEC-01 §19 DEC-13: `{sigma, tau, lag_ms?, predicate?}`; T-325 in
+two stages.** The finding and the reasoning, as recorded before the decision:
 
 *What the contract says.* SPEC-01 §10 gives a GUARD edge the params
 `{sigma: state_key, tau: transition_key, lag_ms?, deadline_ms?, predicate: rule_key?}`

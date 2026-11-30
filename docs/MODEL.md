@@ -265,11 +265,13 @@ checkpoint makes a stream seek again.
   `ADD_VERTEX` after the `ACTION`; a guard-fired transition's effects are derived state,
   recomputed at replay. **Not yet implemented:** until T-324 lands the engine fires
   state motion only (the T-204/T-205 behaviour), pinned by a test.
-- **[O] A GUARD edge carries only (σ, τ) today** (SQ-61): §10's `lag_ms`,
-  `deadline_ms` and `predicate` have no kernel surface; a guard's only lag is τ's own
-  `timing.lag_ms` (DEC-12), and a source-side predicate cannot be expressed. Two guards
-  with the same σ on one pair: only the first is ever fired (ED-40, a defect — not a
-  reading).
+- **[S] A GUARD edge carries `{sigma, tau, lag_ms?, predicate?}`** (SPEC-01 §19
+  DEC-13): the predicate is evaluated on the SOURCE; the edge's lag counts from arming
+  and the guard disarms if its condition stops holding; `deadline_ms` is gone from the
+  edge (a deadline belongs to a transition and names what to fire); τ's own lag also
+  gates a guard (DEC-12); every matching edge on a pair is evaluated.
+  **Not yet implemented (T-325):** today the edge carries (σ, τ) only, and two guards
+  with one σ on a pair fire the first only (ED-40, a defect — not a reading).
 - **[D] The Host clock**: journal time follows the Host's monotonic clock, one
   `ADVANCE_TIME` per timer-wheel tick (`engine.timer_wheel_tick_ms` is the configured
   interval; no new parameter). `to_us` = journal time at the clock's origin + monotonic
