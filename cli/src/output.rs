@@ -37,6 +37,83 @@ impl fmt::Display for FormatError {
 
 impl std::error::Error for FormatError {}
 
+/// A table cell with two faces: the value a machine reads and the text a
+/// human reads. Built from a JSON value alone (its JSON spelling is its
+/// text, a string bare), or from both — a cell's text is the literal that
+/// parses back to it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dual(pub Value, pub String);
+
+impl From<Value> for Dual {
+    fn from(value: Value) -> Self {
+        let text = match &value {
+            Value::String(text) => text.clone(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        };
+        Dual(value, text)
+    }
+}
+
+impl From<&str> for Dual {
+    fn from(text: &str) -> Self {
+        Dual(Value::String(text.to_string()), text.to_string())
+    }
+}
+
+impl From<String> for Dual {
+    fn from(text: String) -> Self {
+        Dual(Value::String(text.clone()), text)
+    }
+}
+
+impl From<u64> for Dual {
+    fn from(n: u64) -> Self {
+        Value::from(n).into()
+    }
+}
+
+impl From<u32> for Dual {
+    fn from(n: u32) -> Self {
+        Value::from(n).into()
+    }
+}
+
+impl From<u8> for Dual {
+    fn from(n: u8) -> Self {
+        Value::from(n).into()
+    }
+}
+
+impl From<u16> for Dual {
+    fn from(n: u16) -> Self {
+        Value::from(n).into()
+    }
+}
+
+impl From<usize> for Dual {
+    fn from(n: usize) -> Self {
+        Value::from(n).into()
+    }
+}
+
+impl From<i64> for Dual {
+    fn from(n: i64) -> Self {
+        Value::from(n).into()
+    }
+}
+
+impl From<bool> for Dual {
+    fn from(b: bool) -> Self {
+        Value::from(b).into()
+    }
+}
+
+/// A null that reads as an empty cell — an absent cell in a key-aligned row.
+pub fn absent() -> Dual {
+    Dual(Value::Null, String::new())
+}
+
 /// One output stream.
 #[derive(Debug, Default)]
 pub struct Out {
@@ -52,34 +129,49 @@ impl Out {
         }
     }
 
+    /// Whether this stream is JSON Lines.
+    pub fn is_json(&self) -> bool {
+        self.format == Some(Format::Json)
+    }
+
     /// One record: an object line, or `field  value` lines.
     pub fn record(&mut self, fields: &[(&str, Value)]) {
         match self.format {
-            Some(Format::Json) => self.json_line(fields),
+            Some(Format::Json) => {
+                let object = serde_json::Map::from_iter(
+                    fields
+                        .iter()
+                        .map(|(key, value)| (key.to_string(), value.clone())),
+                );
+                self.json_object(object);
+            }
             _ => {
                 let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
                 for (key, value) in fields {
                     self.text
-                        .push_str(&format!("{key:width$}  {}\n", cell(value)));
+                        .push_str(&format!("{key:width$}  {}\n", cell_text(value)));
                 }
             }
         }
     }
 
     /// Many records of one shape: object lines, or an aligned table whose
-    /// header is the field names.
-    pub fn table(&mut self, columns: &[&str], rows: &[Vec<Value>]) {
+    /// header is the field names. Each cell's machine face is its value,
+    /// its human face its text.
+    pub fn table(&mut self, columns: &[&str], rows: &[Vec<Dual>]) {
         if rows.is_empty() {
             return;
         }
         match self.format {
             Some(Format::Json) => {
                 for row in rows {
-                    let fields: Vec<(&str, &Value)> =
-                        columns.iter().zip(row).map(|(k, v)| (*k, v)).collect();
-                    let owned: Vec<(&str, Value)> =
-                        fields.into_iter().map(|(k, v)| (k, v.clone())).collect();
-                    self.json_line(&owned);
+                    let object = serde_json::Map::from_iter(
+                        columns
+                            .iter()
+                            .zip(row)
+                            .map(|(key, cell)| (key.to_string(), cell.0.clone())),
+                    );
+                    self.json_object(object);
                 }
             }
             _ => {
@@ -87,7 +179,7 @@ impl Out {
                     std::iter::once(columns.iter().map(|c| c.to_string()).collect::<Vec<_>>())
                         .chain(
                             rows.iter()
-                                .map(|row| row.iter().map(cell).collect::<Vec<_>>()),
+                                .map(|row| row.iter().map(|c| c.1.clone()).collect::<Vec<_>>()),
                         )
                         .collect();
                 let width = columns.len();
@@ -118,18 +210,13 @@ impl Out {
 
     /// Text for humans only — a machine consumer gets nothing for it.
     pub fn note(&mut self, text: &str) {
-        if self.format != Some(Format::Json) {
+        if !self.is_json() {
             self.text.push_str(text);
             self.text.push('\n');
         }
     }
 
-    fn json_line(&mut self, fields: &[(&str, Value)]) {
-        let object = serde_json::Map::from_iter(
-            fields
-                .iter()
-                .map(|(key, value)| (key.to_string(), value.clone())),
-        );
+    fn json_object(&mut self, object: serde_json::Map<String, Value>) {
         match serde_json::to_string(&Value::Object(object)) {
             Ok(line) => {
                 self.text.push_str(&line);
@@ -147,11 +234,12 @@ impl Out {
     }
 }
 
-/// A value as a human reads it: a string bare, anything else in JSON's
-/// spelling (`1`, `1.5`, `true`, `null`).
-fn cell(value: &Value) -> String {
+/// A record's value as a human reads it: a string bare, null empty,
+/// anything else in JSON's spelling (`1`, `1.5`, `true`).
+fn cell_text(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
+        Value::Null => String::new(),
         other => other.to_string(),
     }
 }

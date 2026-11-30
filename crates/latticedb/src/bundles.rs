@@ -490,6 +490,18 @@ pub fn install(state: &mut SchemaState, bundle: &Bundle) -> Result<InstallReport
     })
 }
 
+/// The ops of `bundle` a catalog does not satisfy yet — what ONE schema
+/// txn applies to install it (the catalog-side `install` and the kernel
+/// path through `Command::SchemaTxn` share this one idempotence rule).
+pub fn pending_ops(catalog: &lattice_schema::catalog::Catalog, bundle: &Bundle) -> Vec<SchemaOp> {
+    bundle
+        .ops
+        .iter()
+        .filter(|op| !satisfied(catalog, op))
+        .cloned()
+        .collect()
+}
+
 /// Install a shipped bundle by name.
 pub fn install_named(state: &mut SchemaState, name: &str) -> Result<InstallReport, InstallError> {
     let bundle = shipped()

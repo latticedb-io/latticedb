@@ -586,6 +586,7 @@ name = "latticedb-cli"
 version = "0.1.0"
 dependencies = [
  "lattice-core",
+ "lattice-engine",
  "lattice-schema",
  "lattice-storage",
  "lattice-tx",

@@ -3,7 +3,7 @@
 //! whole output — a change to the grammar is a visible change here.
 
 use latticedb_cli::args::Args;
-use latticedb_cli::output::{Format, FormatError, Out};
+use latticedb_cli::output::{Dual, Format, FormatError, Out, absent};
 use latticedb_cli::syntax::{SyntaxError, split_line, split_script};
 use serde_json::Value;
 
@@ -293,7 +293,13 @@ fn output_is_aligned_text_or_json_lines_with_the_same_fields() {
         "{\"database_id\":2,\"key\":\"ops\",\"present\":true}\n"
     );
 
-    let row = |a: &str, b: u64, c: bool| vec![Value::from(a), Value::from(b), Value::from(c)];
+    let row = |a: &str, b: u64, c: bool| -> Vec<Dual> {
+        vec![
+            Value::from(a).into(),
+            Value::from(b).into(),
+            Value::from(c).into(),
+        ]
+    };
     let rows = [row("pm", 1, true), row("operations", 20, false)];
     let mut text = Out::new(Format::Text);
     text.table(&["key", "database_id", "present"], &rows);
@@ -325,11 +331,57 @@ fn output_is_aligned_text_or_json_lines_with_the_same_fields() {
     note.note("for humans");
     assert_eq!(note.finish(), "", "a machine consumer gets no prose");
 
+    // A cell's two faces: the literal for humans, the value for machines.
+    let faces = [vec![Dual(Value::from(7), "seven".into()), absent()]];
+    let mut text = Out::new(Format::Text);
+    text.table(&["n", "cell"], &faces);
+    assert_eq!(
+        text.finish(),
+        "n      cell\nseven  \n",
+        "an absent cell is empty in text"
+    );
+    let mut json = Out::new(Format::Json);
+    json.table(&["n", "cell"], &faces);
+    assert_eq!(json.finish(), "{\"cell\":null,\"n\":7}\n");
+    assert!(Out::new(Format::Json).is_json() && !Out::new(Format::Text).is_json());
+    assert_eq!(Format::parse("text"), Some(Format::Text));
     assert_eq!(Format::parse("text"), Some(Format::Text));
     assert_eq!(Format::parse("json"), Some(Format::Json));
     assert_eq!(Format::parse("yaml"), None);
     assert_eq!(
         FormatError("yaml".into()).to_string(),
         "unknown format `yaml`; --format takes text or json"
+    );
+}
+
+#[test]
+fn a_repeatable_flag_collects_every_value() {
+    let a = Args::parse_with(
+        &words(&["--where", "a=1..2", "--where", "b=3..4", "--kind", "guard"]),
+        &["where", "kind"],
+        &[],
+        &["where"],
+    )
+    .expect("parses");
+    assert_eq!(a.all("where"), ["a=1..2", "b=3..4"]);
+    assert_eq!(
+        a.flag("where"),
+        Some("a=1..2"),
+        "the first, for a single read"
+    );
+    assert!(a.has("where"));
+    assert_eq!(a.all("kind"), ["guard"]);
+    assert!(a.all("nope").is_empty());
+    assert_eq!(
+        Args::parse_with(
+            &words(&["--kind", "a", "--kind", "b"]),
+            &["kind"],
+            &[],
+            &["where"]
+        )
+        .unwrap_err()
+        .to_string(),
+        "flag `--kind` is given twice",
+        "only a declared repeatable repeats"
     );
 }

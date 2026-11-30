@@ -15,7 +15,7 @@ use lattice_wire::secrets::{SecretsError, SecretsFile, random_salt};
 use latticedb::host::Host;
 use latticedb::kernel_options::{kernel_options, monotonic_clock};
 use latticedb_cli::args::Args;
-use latticedb_cli::output::Out;
+use latticedb_cli::output::{Dual, Out};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -200,10 +200,10 @@ fn drop(global: &Global, name: &str, out: &mut Out) -> Result<(), CliError> {
 
 fn list(global: &Global, out: &mut Out) -> Result<(), CliError> {
     let file = SecretsFile::load(&secrets_path(global)?)?;
-    let rows: Vec<Vec<Value>> = file
+    let rows: Vec<Vec<Dual>> = file
         .names()
         .into_iter()
-        .map(|name| vec![Value::from(name)])
+        .map(|name| vec![Value::from(name).into()])
         .collect();
     out.table(&["subject"], &rows);
     Ok(())

@@ -11,7 +11,7 @@ use latticedb::config::{HostConfig, parse_config, profiles::load_profile};
 use latticedb::host::Host;
 use latticedb::kernel_options::{kernel_options, monotonic_clock};
 use latticedb_cli::args::Args;
-use latticedb_cli::output::{Format, FormatError, Out};
+use latticedb_cli::output::{Dual, Format, FormatError, Out};
 use serde_json::Value;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -20,14 +20,41 @@ pub const USAGE: &str = "\
 latticedb-cli — drives a LatticeDB database in library mode (SPEC-02 §12.16)
 
 USAGE:
-    latticedb-cli [GLOBAL] database create <key>
-    latticedb-cli [GLOBAL] database list
-    latticedb-cli [GLOBAL] database drop <key>
-    latticedb-cli [GLOBAL] database status <key>
-    latticedb-cli [GLOBAL] user create <name> [--password-stdin]
-    latticedb-cli [GLOBAL] user passwd <name> [--password-stdin]
-    latticedb-cli [GLOBAL] user drop <name> --db <key>
-    latticedb-cli [GLOBAL] user list
+    latticedb-cli [GLOBAL] <command> [flags] [args]        one command, one process
+    latticedb-cli [GLOBAL] script <file> | script -        many commands, one session
+
+DATABASES (ARCHITECTURE §4)          SUBJECTS (SPEC-02 §12.15)
+    database create <key>                 user create <name> [--password-stdin]
+    database list                         user passwd <name> [--password-stdin]
+    database status <key>                 user drop <name> --db <key>
+    database drop <key>                   user list
+
+WRITES (SPEC-02 §7)                 READS (SPEC-02 §8)
+    create-node --graph g --type t         snapshot [--graph g] [--subtree id]
+             [--parent id] [attr=v …]               [--at-epoch lsn]
+    delete-node <id> [--cascade]           read-node <id>
+    link <src> <dst> --kind k               cursor --attr a [selector] [filter]
+         [--aux n] [--guard s,t]                   [--max-rows n]
+    unlink <edge>                            cursor --key-type kt [--attrs a,b]
+    set-attr <id> <attr> <value>                   [--scope all|node:id|subtree:id]
+    append-rows <id> --set s                       [--where a=min..max] …
+             --rows \"a=1,b=2;skip=1,a=3\"   blockers <id>
+    append-cells <id> <attr> [k=]v …       history <id> [--from lsn] [--to lsn]
+    action <id> <transition>              watch [--since lsn] [--kinds state,attr,…]
+           [--actor human|agent]                 [--subtree id]
+           [--payload <record>]
+    grant | revoke --role r --subject s --target graph:<key>|node:<id>
+
+SCHEMA (SPEC-01 §16–§17)           OPS
+    schema plan <file>                     checkpoint
+    schema apply <file>                    reindex
+    schema bundle install <name>           status
+    schema bundle list                     verify
+    schema dump
+
+SCRIPT ONLY (one process = one session)
+    txn begin | txn commit | txn rollback
+    cursor open <flags> · cursor fetch <id> [--rows n] [--bytes n] · cursor close <id>
 
 GLOBAL:
     --host <dir>        the Host directory (its registry: databases.toml)
@@ -44,9 +71,10 @@ which is audited — needs a config. Database commands need --host too.
 A password is read from the tty, or from stdin with --password-stdin; never
 from an argument. Exit status: 0 ok · 1 refused · 2 usage · 3 i/o or internal.
 
-The subject is the trusted host process (library mode is `trust`, SPEC-02
-§4); `--subject` only names the author. `user …` commands manage who may
-connect over the wire (SPEC-02 §12.15).";
+Values are parsed against the attribute's declared type: `true` · `42` ·
+`1.5` · `12.34` (decimal, at its scale) · text as written · `0x…` (bytes) ·
+an RFC 3339 timestamp · `1h30m` / `300ms` (a duration) · `node:<id>` · an
+enum value key · `{ f0 = 1, f1 = \"x\" }` (a record, quoted as one word).";
 
 /// One failure of a verb; reported on stderr with its exit status.
 #[derive(Debug)]
@@ -62,6 +90,9 @@ pub enum CliError {
     Kernel(lattice_tx::TxError),
     /// The secrets file refused (malformed, too open…).
     Secrets(Box<lattice_wire::secrets::SecretsError>),
+    /// The command ran and its answer is no: a verification failed, a plan
+    /// has rejected ops. Exit 1.
+    Failed(String),
     /// I/O, or something the CLI did not expect.
     Internal(String),
 }
@@ -71,10 +102,15 @@ impl fmt::Display for CliError {
         match self {
             Self::Usage(message) => f.write_str(message),
             Self::Config(e) => write!(f, "config: {e}"),
-            Self::Refused(e) => write!(f, "{}: {} — {}", e.code_name(), e.hint, e.detail),
+            Self::Refused(e) => match (e.hint.is_empty(), e.detail.is_empty()) {
+                (false, false) => write!(f, "{}: {} — {}", e.code_name(), e.hint, e.detail),
+                (true, false) => write!(f, "{}: {}", e.code_name(), e.detail),
+                _ => write!(f, "{}: {}", e.code_name(), e.hint),
+            },
             Self::Host(e) => write!(f, "{e}"),
             Self::Kernel(e) => write!(f, "{e}"),
             Self::Secrets(e) => write!(f, "{e}"),
+            Self::Failed(message) => f.write_str(message),
             Self::Internal(message) => f.write_str(message),
         }
     }
@@ -87,7 +123,7 @@ impl CliError {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Usage(_) | Self::Config(_) => 2,
-            Self::Refused(_) | Self::Host(_) | Self::Kernel(_) => 1,
+            Self::Refused(_) | Self::Host(_) | Self::Kernel(_) | Self::Failed(_) => 1,
             Self::Secrets(e) => match e.as_ref() {
                 lattice_wire::secrets::SecretsError::Io { .. }
                 | lattice_wire::secrets::SecretsError::Random { .. } => 3,
@@ -150,10 +186,6 @@ enum ConfigSource {
 pub struct Global {
     host: Option<PathBuf>,
     db: Option<String>,
-    // Read by the command verbs that follow (T-316.5).
-    #[allow(dead_code)]
-    format: Format,
-    #[allow(dead_code)]
     subject: Option<String>,
     config: Option<ConfigSource>,
     secrets: Option<PathBuf>,
@@ -173,7 +205,6 @@ impl Global {
 
     /// `--subject <name>`; `host` when not given — a constant, never a value
     /// derived from the environment (SPEC-02 §12.15).
-    #[allow(dead_code)]
     pub fn subject(&self) -> &str {
         self.subject.as_deref().unwrap_or("host")
     }
@@ -181,11 +212,6 @@ impl Global {
     /// `--secrets <file>`, when given.
     pub fn secrets(&self) -> Option<PathBuf> {
         self.secrets.clone()
-    }
-
-    #[allow(dead_code)]
-    pub fn format(&self) -> Format {
-        self.format
     }
 
     /// The host config — and, the first time it is asked for in this
@@ -254,7 +280,6 @@ fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
     let global = Global {
         host: leading.flag("host").map(PathBuf::from),
         db: leading.flag("db").map(str::to_string),
-        format,
         subject: leading.flag("subject").map(str::to_string),
         config,
         secrets: leading.flag("secrets").map(PathBuf::from),
@@ -277,9 +302,15 @@ fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
     match verb.as_str() {
         "database" => database(&global, rest, &mut stream),
         "user" => crate::user::run(&global, rest, &mut stream),
-        other => Err(CliError::Usage(format!(
-            "unknown command `{other}`; try --help"
-        ))),
+        "script" => crate::script::run(&global, rest, &mut stream),
+        "verify" => {
+            Args::parse(rest, &[], &[]).map_err(|e| CliError::Usage(e.to_string()))?;
+            crate::ops::verify(&global, &mut stream)
+        }
+        // Every data command: opened for the command, closed with it.
+        _ => crate::session::Session::once(&global, |session| {
+            crate::command::dispatch(session, crate::command::Mode::OneShot, command, &mut stream)
+        }),
     }?;
     out.push_str(&stream.finish());
     Ok(())
@@ -369,15 +400,15 @@ fn database(global: &Global, words: &[String], o: &mut Out) -> Result<(), CliErr
         "list" => {
             Args::parse(rest, &[], &[]).map_err(|e| CliError::Usage(e.to_string()))?;
             let host = Host::open(global.host()?)?;
-            let rows: Vec<Vec<Value>> = host
+            let rows: Vec<Vec<Dual>> = host
                 .list()
                 .into_iter()
                 .map(|d| {
                     vec![
-                        s(d.key),
-                        n(u64::from(d.database_id)),
-                        s(d.path.display().to_string()),
-                        Value::Bool(d.present),
+                        s(d.key).into(),
+                        n(u64::from(d.database_id)).into(),
+                        s(d.path.display().to_string()).into(),
+                        Value::Bool(d.present).into(),
                     ]
                 })
                 .collect();

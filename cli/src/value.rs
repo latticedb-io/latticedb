@@ -372,8 +372,9 @@ pub fn parse_duration(literal: &str) -> Result<i64, ValueError> {
     Ok(total)
 }
 
-/// Split on `sep` outside quotes and braces — the inline-table grammar.
-fn split_top_level(text: &str, sep: char) -> Result<Vec<&str>, ValueError> {
+/// Split on `sep` outside quotes and braces — the inline-table and the
+/// row-list grammar.
+pub fn split_top_level(text: &str, sep: char) -> Result<Vec<&str>, ValueError> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
