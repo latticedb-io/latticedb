@@ -9,17 +9,20 @@
 //! | 0x04 | delta-of-delta | i64 (temporal keys, timestamps) |
 //! | 0x05 | Gorilla | f64 series |
 //! | 0x06 | bitpack | bool |
-//! | 0x07 | zstd (block) | any — last stage only (feature `zstd`, ED-09) |
+//! | 0x07 | zstd (block) | any — last stage only (feature `zstd`, on by default) |
 //!
 //! Determinism (SPEC-03 D1): `decode(encode(x)) == x` byte-exact; encoders
 //! are pure functions of the input column — no randomness, no wall clock,
 //! stable iteration order (dictionary entries are sorted).
 //!
 //! Codec chains `[value_codec, frame?]` are recorded in part headers;
-//! decoders honor the header and never assume defaults (SPEC-03 §5). With
-//! the `zstd` feature off, default chains ship `frame = None` — deterministic
-//! per build (ED-09); a header carrying zstd still decodes when the feature
-//! is enabled.
+//! decoders honor the header and never assume defaults (SPEC-03 §5). The
+//! VALUE codec is chosen from the attribute's declared kind
+//! ([`ColumnKind`], [`default_chain`]); the FRAME stage is never chosen with
+//! it — the part builder applies zstd to the data section's 64 KiB blocks
+//! after the value stage is encoded, from [`FramePolicy`] (host configuration,
+//! SPEC-03 §9.14). Without the `zstd` feature a default chain builds plain
+//! and a header carrying zstd is refused by name — never read as plain.
 
 use std::fmt;
 
@@ -935,89 +938,127 @@ impl CodecChain {
     }
 }
 
-/// Default chain per scalar type (SPEC-03 §5). With the `zstd` feature off,
-/// the frame stage ships as `NO_FRAME` (ED-09).
-pub fn default_chain(ty: ColumnType) -> CodecChain {
-    let frame = if cfg!(feature = "zstd") {
-        ZSTD
-    } else {
-        NO_FRAME
-    };
-    let value = match ty {
-        ColumnType::Bool => BITPACK,
-        ColumnType::Enum | ColumnType::Str => DICTIONARY,
-        ColumnType::I64 => DELTA,
-        ColumnType::F64 => GORILLA,
-        ColumnType::Bytes | ColumnType::Dec => IDENTITY,
-    };
-    CodecChain::new(value, frame)
+/// What a column holds, as far as the default chain is concerned (SPEC-03
+/// §5, §9.14). The storage [`ColumnType`] cannot tell a Timestamp from an
+/// i64; the default chain can.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnKind {
+    Bool,
+    Int,
+    Timestamp,
+    Duration,
+    F64,
+    Str,
+    Bytes,
+    Decimal,
+    Enum,
+    Record,
 }
 
-/// Encode through the chain: value stage, then frame stage.
-pub fn encode_chain(chain: CodecChain, col: &ColumnData) -> Result<Vec<u8>, CodecError> {
-    let staged = encode_value(chain.value, col)?;
-    match chain.frame {
-        NO_FRAME => Ok(staged),
-        ZSTD => zstd_compress(&staged),
-        other => Err(CodecError::UnknownCodec {
-            id: other,
-            stage: "frame",
-        }),
+impl ColumnKind {
+    /// The storage column this kind is kept in.
+    pub fn column_type(self) -> ColumnType {
+        match self {
+            Self::Bool => ColumnType::Bool,
+            Self::Int | Self::Timestamp | Self::Duration => ColumnType::I64,
+            Self::F64 => ColumnType::F64,
+            Self::Str => ColumnType::Str,
+            Self::Bytes | Self::Record => ColumnType::Bytes,
+            Self::Decimal => ColumnType::Dec,
+            Self::Enum => ColumnType::Enum,
+        }
     }
 }
 
-/// Decode through the chain: frame stage first (owned staging), then value.
-pub fn decode_chain(
-    chain: CodecChain,
-    ty: ColumnType,
-    data: &[u8],
-    count: usize,
-) -> Result<ColumnData, CodecError> {
-    let frame_decoded;
-    let staged: &[u8] = match chain.frame {
-        NO_FRAME => data,
-        ZSTD => {
-            frame_decoded = zstd_decompress(data)?;
-            &frame_decoded
-        }
-        other => {
-            return Err(CodecError::UnknownCodec {
-                id: other,
-                stage: "frame",
-            });
-        }
-    };
-    decode_value(chain.value, ty, staged, count)
+/// The default VALUE codec of a column kind — SPEC-03 §5 as §9.14 reads it:
+/// Timestamp / Duration → delta-of-delta, f64 → Gorilla, enum / string →
+/// dictionary, bool → bit-pack, the rest → identity. A plain integer keeps
+/// the §5 table's "delta | i64, timestamp, u64 ordinals".
+pub fn default_value_codec(kind: ColumnKind) -> u8 {
+    match kind {
+        ColumnKind::Timestamp | ColumnKind::Duration => DELTA_OF_DELTA,
+        ColumnKind::F64 => GORILLA,
+        ColumnKind::Enum | ColumnKind::Str => DICTIONARY,
+        ColumnKind::Bool => BITPACK,
+        ColumnKind::Int => DELTA,
+        ColumnKind::Bytes | ColumnKind::Decimal | ColumnKind::Record => IDENTITY,
+    }
 }
 
+/// Whether a default chain of this kind has a frame stage at all: §5 gives
+/// bool → bit-pack and nothing else.
+pub fn default_has_frame(kind: ColumnKind) -> bool {
+    kind != ColumnKind::Bool
+}
+
+/// The default chain of a column kind — its VALUE stage; the frame stage is
+/// the builder's to decide ([`FramePolicy`]).
+pub fn default_chain(kind: ColumnKind) -> CodecChain {
+    CodecChain::pure(default_value_codec(kind))
+}
+
+/// A value codec by its SPEC-03 §5 table name — the vocabulary of an
+/// `AttributeDef`'s codec override (`codec_by_name("delta-of-delta")`).
+pub fn codec_by_name(name: &str) -> Option<u8> {
+    const NAMED: [(&str, u8); 7] = [
+        ("identity", IDENTITY),
+        ("rle", RLE),
+        ("dictionary", DICTIONARY),
+        ("delta", DELTA),
+        ("delta-of-delta", DELTA_OF_DELTA),
+        ("gorilla", GORILLA),
+        ("bitpack", BITPACK),
+    ];
+    NAMED
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map(|(_, id)| *id)
+}
+
+/// Whether a part's data section gets a zstd frame — host configuration
+/// (SPEC-02 §10: `storage.zstd_min_part_bytes`, `storage.zstd_level`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FramePolicy {
+    /// No frame stage: the stored bytes are the value-stage bytes.
+    None,
+    /// zstd over the data section's 64 KiB blocks when that section exceeds
+    /// `min_bytes` (0 = always), at `level`.
+    Zstd { min_bytes: u64, level: u32 },
+}
+
+/// zstd over one 64 KiB block of a part's data section — a complete frame,
+/// so a reader inflates blocks independently (SPEC-03 §5: "zstd (block) …
+/// block level"). The level is a codec parameter in the sense of D3: same
+/// level, same libzstd (pinned by the build), same bytes.
 #[cfg(feature = "zstd")]
-fn zstd_compress(data: &[u8]) -> Result<Vec<u8>, CodecError> {
-    let level = 3_i32; // documented default; the config-tunable lands with parts (T-107)
+pub fn zstd_block(data: &[u8], level: u32) -> Result<Vec<u8>, CodecError> {
+    let level = i32::try_from(level).map_err(|_| corrupt(ZSTD, "level out of range"))?;
     zstd::encode_all(std::io::Cursor::new(data), level)
         .map_err(|e| corrupt(ZSTD, format!("compression failed: {e}")))
 }
 
+/// Inflate one block written by [`zstd_block`].
 #[cfg(feature = "zstd")]
-fn zstd_decompress(data: &[u8]) -> Result<Vec<u8>, CodecError> {
-    let mut out = Vec::new();
-    zstd::decode_all(std::io::Cursor::new(data), &mut out)
-        .map_err(|e| corrupt(ZSTD, format!("decompression failed: {e}")))?;
-    Ok(out)
+pub fn zstd_unblock(data: &[u8]) -> Result<Vec<u8>, CodecError> {
+    zstd::decode_all(std::io::Cursor::new(data))
+        .map_err(|e| corrupt(ZSTD, format!("decompression failed: {e}")))
 }
 
+/// Without the `zstd` feature a frame stage is refused by name — never
+/// written as if compressed, never read as if plain.
 #[cfg(not(feature = "zstd"))]
-fn zstd_compress(_data: &[u8]) -> Result<Vec<u8>, CodecError> {
+pub fn zstd_block(_data: &[u8], _level: u32) -> Result<Vec<u8>, CodecError> {
     Err(CodecError::UnknownCodec {
         id: ZSTD,
-        stage: "frame (feature off)",
+        stage: "frame (the `zstd` feature is off)",
     })
 }
 
 #[cfg(not(feature = "zstd"))]
-fn zstd_decompress(_data: &[u8]) -> Result<Vec<u8>, CodecError> {
+pub fn zstd_unblock(_data: &[u8]) -> Result<Vec<u8>, CodecError> {
     Err(CodecError::UnknownCodec {
         id: ZSTD,
-        stage: "frame (feature off)",
+        stage: "frame (the `zstd` feature is off)",
     })
 }
 

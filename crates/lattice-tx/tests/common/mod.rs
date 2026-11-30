@@ -40,6 +40,10 @@ pub fn limits() -> KernelLimits {
         node_read_preview_cells: 4,
         journal_max_record_bytes: lattice_storage::journal::MAX_RECORD_BYTES,
         checkpoint_journal_bytes: 0,
+        // Every non-bool part framed: the whole kernel suite reads and writes
+        // through the frame stage (SPEC-03 §9.14).
+        zstd_level: 3,
+        zstd_min_part_bytes: 0,
     }
 }
 

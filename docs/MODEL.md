@@ -129,8 +129,10 @@ T-202 had derived it from the key's trailing digits — fixed).
   enum / string → dictionary, bool → bit-pack, the rest → identity. The FRAME stage is
   zstd for every chain but bit-pack, and is applied only when the value-stage bytes
   exceed `storage.zstd_min_part_bytes`; it is decided after encoding and recorded in the
-  header, which is all a decoder needs. The level (`storage.zstd_level`) is a codec
-  parameter (D3): same configuration ⇒ same bytes.
+  header, which is all a decoder needs. It is BLOCK level (§5's "zstd (block)"): the data
+  section's 64 KiB blocks, one zstd frame each. The level (`storage.zstd_level`) is a
+  codec parameter (D3): same configuration ⇒ same bytes. An `AttributeDef` codec override
+  (by §5 name) pins the whole chain — that value codec, no frame.
 
 ## 5. The read model: cursors compose kernels [S]
 

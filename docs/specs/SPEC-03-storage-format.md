@@ -312,10 +312,14 @@ heal them; corruption inside the journal itself is never auto-healed silently.
         applied. So per part: a Timestamp or Duration attribute (scalar or vector element —
         the §5 table's "temporal keys, timestamps") → delta-of-delta; f64 → Gorilla; enum
         and string → dictionary; bool → bit-pack, with no frame stage; everything else →
-        identity. The frame stage is zstd, applied when the value-stage bytes exceed
-        `storage.zstd_min_part_bytes` (0 = always) — decided AFTER the value stage is
-        encoded, recorded in the header like every chain, and honored by the decoder from
-        the header alone (a zstd frame needs no parameter to decode). The level is
+        identity. The frame stage is zstd at BLOCK level — the §5 table's "zstd (block)":
+        the data section's 64 KiB blocks, each a complete zstd frame, so a run is read by
+        inflating at most two blocks and run-directory offsets stay in uncompressed
+        coordinates. It is applied when the data section exceeds `storage.zstd_min_part_bytes`
+        (0 = always) — decided AFTER the value stage is encoded, recorded in the header like
+        every chain, and honored by the decoder from the header alone (a zstd frame needs
+        no parameter to decode; a framed part's footer carries each block's stored length
+        and CRC ahead of the part CRC, an unframed part's footer is unchanged). The level is
         `storage.zstd_level`: a codec parameter in the sense of D3 — same configuration ⇒
         same bytes, with the libzstd version pinned by the build — and never a code literal
         (SPEC-02 §10). An `AttributeDef` codec override (§5, SFT-5.2) wins over the

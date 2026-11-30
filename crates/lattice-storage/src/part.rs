@@ -17,16 +17,29 @@
 //!
 //! Image: header(46) | run_directory(166/run) | data | presence | footer.
 //! Run blob: `[u32 values_len][u32 lsns_len][values col][lsns col][ks?]`,
-//! everything through the part's codec chain. Decimal parts store the
+//! values through the part's VALUE codec. Decimal parts store the
 //! attribute's (precision, scale) in the header. Catalog bytes are never
 //! here; value truth lives exclusively in parts (three-layer truth).
+//!
+//! **The frame stage (SPEC-03 §5, §9.14).** The header's chain says which
+//! codec encoded the values and whether the data section carries a zstd
+//! frame. The frame is decided AFTER the value stage is encoded — by
+//! [`FramePolicy`], host configuration — and applied to the data section's
+//! 64 KiB blocks, each a complete zstd frame, so a run is read by inflating
+//! at most two blocks and a scan inflates each block once (one cached).
+//! Run-directory offsets stay in uncompressed coordinates. A framed part's
+//! footer carries each block's stored length and CRC before the part CRC;
+//! an unframed part's footer is unchanged.
 
-use crate::codecs::{CodecChain, CodecError, ColumnData, ColumnType, encode_value};
+use crate::codecs::{
+    CodecChain, CodecError, ColumnData, ColumnType, FramePolicy, NO_FRAME, ZSTD, encode_value,
+};
 use crate::crc32c::crc32c_of;
 use lattice_core::ids::{AttrId, GraphId, KeyIndex, Lsn, NodeId};
 use lattice_core::value::Value;
 use lattice_core::value_codec as vc;
 use std::cell::Cell as Atomic64;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Write};
@@ -273,7 +286,10 @@ pub struct PartBuilder {
     generation: u64,
     mode: PartValueType,
     sparse: bool,
+    /// The VALUE codec of the part. The frame byte is never taken from the
+    /// caller's chain: `finish()` decides it, from `frame`.
     chain: CodecChain,
+    frame: FramePolicy,
     dec_precision: u8,
     dec_scale: u8,
     cells: Vec<PartCell>,
@@ -294,11 +310,19 @@ impl PartBuilder {
             generation,
             mode,
             sparse,
-            chain,
+            chain: CodecChain::pure(chain.value),
+            frame: FramePolicy::None,
             dec_precision: 38,
             dec_scale: 0,
             cells: Vec::new(),
         }
+    }
+
+    /// The frame stage of this part (SPEC-03 §9.14): none, or zstd over the
+    /// data section's blocks when that section exceeds `min_bytes`.
+    pub fn frame(&mut self, policy: FramePolicy) -> &mut Self {
+        self.frame = policy;
+        self
     }
 
     /// Decimal parts must declare the attribute's (p, s) — restored on read.
@@ -340,7 +364,7 @@ impl PartBuilder {
         out.push(if self.sparse { DENSITY_SPARSE } else { 0 });
         let ch = self.chain.to_bytes();
         out.push(ch[0]);
-        out.push(ch[1]);
+        out.push(NO_FRAME);
         out.extend_from_slice(&(cells.len() as u64).to_le_bytes());
         out.extend_from_slice(&ROW_GROUP.to_le_bytes());
         out.extend_from_slice(&(runs.len() as u32).to_le_bytes());
@@ -480,7 +504,7 @@ impl PartBuilder {
             // never the value column's codec — a dictionary / bitpack /
             // Gorilla chain cannot encode integers.
             let lsn_enc = encode_value(
-                crate::codecs::default_chain(ColumnType::I64).value,
+                crate::codecs::default_value_codec(crate::codecs::ColumnKind::Int),
                 &ColumnData::I64(lsns),
             )?;
             let data_off = out.len() - data_start;
@@ -506,7 +530,20 @@ impl PartBuilder {
                 nulls,
             ));
         }
-        let data_len = out.len() - data_start;
+        // The frame stage is decided here, with the value stage encoded
+        // (SPEC-03 §9.14): the data section is cut into blocks and each is
+        // compressed on its own.
+        let plain = out.split_off(data_start);
+        let data_len = plain.len();
+        let framed = frame_blocks(&plain, self.frame)?;
+        if let Some(blocks) = &framed {
+            for block in blocks {
+                out.extend_from_slice(block);
+            }
+            out[25] = ZSTD;
+        } else {
+            out.extend_from_slice(&plain);
+        }
 
         // presence section
         let _presence_pos = out.len() - data_start;
@@ -528,21 +565,68 @@ impl PartBuilder {
                 .copy_from_slice(&nulls.to_le_bytes());
         }
 
-        // footer: [data_len u64][crc × blocks][part total u32][magic 7];
-        // the total covers the entire image before it (parts carry no
-        // catalog, so full-file scope is correct here — unlike snapshots).
-        let blocks = data_len.div_ceil(BLOCK);
-        out.extend_from_slice(&(data_len as u64).to_le_bytes());
-        for i in 0..blocks {
-            let start = data_start + i * BLOCK;
-            let end = data_start + ((i + 1) * BLOCK).min(data_len);
-            out.extend_from_slice(&crc32c_of(&out[start..end]).to_le_bytes());
+        // Footer — one CRC per block over the STORED bytes; the total covers
+        // the entire image before it (parts carry no catalog, so full-file
+        // scope is correct here — unlike snapshots).
+        //
+        // unframed (unchanged): [data_len u64][crc × n][total u32][magic 7]
+        // framed: [crc × n][stored_len u32 × n][n u32][data_len u64][total u32][magic 7]
+        //         — read backwards, so no size equation is needed.
+        match &framed {
+            None => {
+                let count = data_len.div_ceil(BLOCK);
+                out.extend_from_slice(&(data_len as u64).to_le_bytes());
+                for i in 0..count {
+                    let start = data_start + i * BLOCK;
+                    let end = data_start + ((i + 1) * BLOCK).min(data_len);
+                    out.extend_from_slice(&crc32c_of(&out[start..end]).to_le_bytes());
+                }
+            }
+            Some(blocks) => {
+                let mut at = data_start;
+                for block in blocks {
+                    out.extend_from_slice(&crc32c_of(&out[at..at + block.len()]).to_le_bytes());
+                    at += block.len();
+                }
+                for block in blocks {
+                    out.extend_from_slice(&(block.len() as u32).to_le_bytes());
+                }
+                out.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(data_len as u64).to_le_bytes());
+            }
         }
         let total = crc32c_of(&out);
         out.extend_from_slice(&total.to_le_bytes());
         out.extend_from_slice(PART_MAGIC);
         Ok(PartImage { bytes: out })
     }
+}
+
+/// The frame stage of one part (SPEC-03 §9.14): `None` when the policy is
+/// none, when the data section is empty, or when it does not exceed
+/// `min_bytes` (0 = always); otherwise one complete zstd frame per 64 KiB
+/// block of the data section.
+fn frame_blocks(plain: &[u8], policy: FramePolicy) -> Result<Option<Vec<Vec<u8>>>, PartError> {
+    let FramePolicy::Zstd { min_bytes, level } = policy else {
+        return Ok(None);
+    };
+    if plain.is_empty() || (min_bytes > 0 && plain.len() as u64 <= min_bytes) {
+        return Ok(None);
+    }
+    let mut blocks = Vec::with_capacity(plain.len().div_ceil(BLOCK));
+    for chunk in plain.chunks(BLOCK) {
+        blocks.push(crate::codecs::zstd_block(chunk, level)?);
+    }
+    Ok(Some(blocks))
+}
+
+/// One stored block of a framed part: where its bytes are, how long they
+/// are stored, and how long they inflate to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StoredBlock {
+    stored_off: usize,
+    stored_len: usize,
+    plain_len: usize,
 }
 
 /// Encoded part image.
@@ -588,8 +672,27 @@ pub struct Part {
     data: Vec<u8>,
     data_start: usize,
     presence_pos: usize,
+    /// Empty for an unframed part: the data section is read in place.
+    blocks: Vec<StoredBlock>,
+    /// The last block inflated — a scan inflates each block once.
+    block_cache: RefCell<Option<(usize, Vec<u8>)>>,
     runs: Vec<RunEntry>,
     decoded_runs: Atomic64<u64>,
+}
+
+/// A run's bytes: borrowed from an unframed part, inflated from a framed one.
+enum Region<'a> {
+    Plain(&'a [u8]),
+    Inflated(Vec<u8>),
+}
+
+impl Region<'_> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Region::Plain(bytes) => bytes,
+            Region::Inflated(bytes) => bytes,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -764,22 +867,95 @@ impl Part {
             .iter()
             .map(|r| r.cell_count as usize / 8 + usize::from(r.cell_count % 8 != 0))
             .sum();
-        let x = (tail - 4) - data_start - presence_len; // data_len + 8 + 4*crc
-        let mut data_len = None;
-        for crc_n in 0..=x.div_ceil(BLOCK) + 1 {
-            let candidate = x.saturating_sub(8 + 4 * crc_n);
-            if candidate.div_ceil(BLOCK) == crc_n {
-                data_len = Some(candidate);
-                break;
+        // The header's frame byte says which footer follows (SPEC-03 §5:
+        // decoders honor the header).
+        let (data_len, blocks) = match chain.frame {
+            NO_FRAME => {
+                // [data_len u64][crc × n][total u32][magic 7]: the data length
+                // and the block count follow from the image-size equation.
+                let x = (tail - 4) - data_start - presence_len; // data_len + 8 + 4*crc
+                let mut solved = None;
+                for crc_n in 0..=x.div_ceil(BLOCK) + 1 {
+                    let candidate = x.saturating_sub(8 + 4 * crc_n);
+                    if candidate.div_ceil(BLOCK) == crc_n {
+                        solved = Some(candidate);
+                        break;
+                    }
+                }
+                (
+                    solved.ok_or_else(|| corrupt("footer size equation unsolvable"))?,
+                    Vec::new(),
+                )
             }
+            ZSTD => {
+                // [crc × n][stored_len u32 × n][n u32][data_len u64][total u32][magic 7]
+                // Read backwards from the part CRC: data_len, then the block
+                // count, then that many stored lengths.
+                let foot = tail - 4;
+                let count_at = foot.checked_sub(12).ok_or(PartError::Truncated {
+                    need: 12,
+                    have: foot,
+                })?;
+                let data_len = u64::from_le_bytes(le_bytes(&data[count_at + 4..foot])) as usize;
+                let count = u32::from_le_bytes(le_bytes(&data[count_at..count_at + 4])) as usize;
+                let table_len = 4 * count;
+                let table = count_at
+                    .checked_sub(table_len)
+                    .ok_or(PartError::Truncated {
+                        need: table_len,
+                        have: count_at,
+                    })?;
+                let mut blocks = Vec::with_capacity(count);
+                let mut stored_off = 0usize;
+                for i in 0..count {
+                    let at = table + i * 4;
+                    let stored_len = u32::from_le_bytes(le_bytes(&data[at..at + 4])) as usize;
+                    blocks.push(StoredBlock {
+                        stored_off,
+                        stored_len,
+                        plain_len: BLOCK,
+                    });
+                    stored_off += stored_len;
+                }
+                let last = blocks
+                    .last_mut()
+                    .ok_or_else(|| corrupt("a framed part has at least one block"))?;
+                last.plain_len = data_len.saturating_sub(count.saturating_sub(1) * BLOCK);
+                if last.plain_len == 0 || last.plain_len > BLOCK {
+                    return Err(corrupt(
+                        "block table does not describe the data section's length",
+                    ));
+                }
+                (data_len, blocks)
+            }
+            other => {
+                return Err(PartError::NotAPart {
+                    reason: format!("frame codec {other:#04x}"),
+                });
+            }
+        };
+        // Run-directory offsets are in uncompressed coordinates; what follows
+        // the data section is wherever its STORED bytes end.
+        let stored_total: usize = blocks.iter().map(|b| b.stored_len).sum();
+        let presence_pos = data_start
+            + if blocks.is_empty() {
+                data_len
+            } else {
+                stored_total
+            };
+        let footer_len = if blocks.is_empty() {
+            data_len + 8 + 4 * data_len.div_ceil(BLOCK)
+        } else {
+            stored_total + 8 * blocks.len() + 12
+        };
+        if data_start + footer_len + presence_len != tail - 4 {
+            return Err(corrupt("part layout does not add up"));
         }
-        let data_len = data_len.ok_or_else(|| corrupt("footer size equation unsolvable"))?;
-        let presence_pos = data_start + data_len;
         for i in 0..runs.len() {
             let next_off = if i + 1 < runs.len() {
                 runs[i + 1].data_off
             } else {
-                (presence_pos - data_start) as u64
+                data_len as u64
             };
             runs[i].region_len = (next_off - runs[i].data_off) as usize;
             runs[i].presence_off = runs[..i]
@@ -801,17 +977,84 @@ impl Part {
             data: data.to_vec(),
             data_start,
             presence_pos,
+            blocks,
+            block_cache: RefCell::new(None),
             runs,
             decoded_runs: Atomic64::new(0),
         })
+    }
+
+    /// The part's bytes at uncompressed data-section offsets
+    /// `off .. off + len` — in place for an unframed part, inflated block by
+    /// block (one block cached) for a framed one.
+    fn region(&self, off: usize, len: usize) -> Result<Region<'_>, PartError> {
+        let end = off
+            .checked_add(len)
+            .ok_or_else(|| corrupt("run region overflows"))?;
+        if self.blocks.is_empty() {
+            let start = self.data_start + off;
+            let stop = self.data_start + end;
+            if stop > self.data.len() || stop < start {
+                return Err(corrupt("run region truncated"));
+            }
+            return Ok(Region::Plain(&self.data[start..stop]));
+        }
+        let plain_len: usize = self.blocks.iter().map(|b| b.plain_len).sum();
+        if end > plain_len {
+            return Err(corrupt("run region past the data section"));
+        }
+        let mut cache = self
+            .block_cache
+            .try_borrow_mut()
+            .map_err(|_| corrupt("block cache borrowed twice"))?;
+        let mut out = Vec::with_capacity(len);
+        let mut pos = off;
+        while pos < end {
+            let index = pos / BLOCK;
+            let block = self
+                .blocks
+                .get(index)
+                .ok_or_else(|| corrupt("run region past the block table"))?;
+            let in_block = pos - index * BLOCK;
+            let take = (block.plain_len - in_block).min(end - pos);
+            let cached = cache
+                .as_ref()
+                .is_some_and(|(at, plain)| *at == index && plain.len() == block.plain_len);
+            if !cached {
+                let at = self.data_start + block.stored_off;
+                let stop = at
+                    .checked_add(block.stored_len)
+                    .filter(|stop| *stop <= self.data.len())
+                    .ok_or_else(|| corrupt("a stored block lies past the image"))?;
+                *cache = Some((index, crate::codecs::zstd_unblock(&self.data[at..stop])?));
+            }
+            let (_, plain) = cache
+                .as_ref()
+                .ok_or_else(|| corrupt("block cache empty after inflate"))?;
+            if plain.len() != block.plain_len {
+                return Err(corrupt(format!(
+                    "block {index} inflates to {} bytes, the table says {}",
+                    plain.len(),
+                    block.plain_len
+                )));
+            }
+            out.extend_from_slice(&plain[in_block..in_block + take]);
+            pos += take;
+        }
+        Ok(Region::Inflated(out))
+    }
+
+    /// `(frame codec, stored blocks)`: `(NO_FRAME, 0)` for an unframed part.
+    pub fn frame(&self) -> (u8, usize) {
+        (self.chain.frame, self.blocks.len())
     }
 
     /// Decode one run's cells (lazy; increments the decode counter).
     pub fn run_cells(&self, run_idx: usize) -> Result<Vec<PartCell>, PartError> {
         self.decoded_runs.set(self.decoded_runs.get() + 1);
         let entry = &self.runs[run_idx];
-        let region = &self.data[self.data_start + entry.data_off as usize
-            ..self.data_start + entry.data_off as usize + entry.region_len];
+        let region = self.region(entry.data_off as usize, entry.region_len)?;
+        let region = region.as_slice();
         if region.len() < 8 {
             return Err(corrupt("run region truncated"));
         }
@@ -827,7 +1070,7 @@ impl Part {
             entry.present_count as usize,
         )?;
         let lsns = crate::codecs::decode_value(
-            crate::codecs::default_chain(ColumnType::I64).value,
+            crate::codecs::default_value_codec(crate::codecs::ColumnKind::Int),
             ColumnType::I64,
             &region[8 + val_len..8 + val_len + lsn_len],
             entry.cell_count as usize,

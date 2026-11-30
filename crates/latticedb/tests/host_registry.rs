@@ -47,6 +47,8 @@ fn options() -> KernelOptions {
             node_read_preview_cells: 4,
             journal_max_record_bytes: lattice_storage::journal::MAX_RECORD_BYTES,
             checkpoint_journal_bytes: 0,
+            zstd_level: 3,
+            zstd_min_part_bytes: 0,
         },
         cursor_idle_ttl_us: 60_000_000,
         clock: std::sync::Arc::new(|| 0),

@@ -51,7 +51,9 @@ use lattice_schema::entities::{AttrType, ElemType, NodeType, ScalarType};
 use lattice_schema::key::Key;
 use lattice_schema::opslog;
 use lattice_schema::txn::{OpResult, SchemaOp, SchemaState};
-use lattice_storage::codecs::{ColumnType, default_chain};
+use lattice_storage::codecs::{
+    CodecChain, ColumnKind, FramePolicy, codec_by_name, default_chain, default_has_frame,
+};
 use lattice_storage::journal::{self, JournalTxn, JournalWriter, RecordKind, TxnLsns};
 use lattice_storage::manifest::{self, Manifest};
 use lattice_storage::part::{Part, PartBuilder, PartCell, PartImage, PartValueType};
@@ -80,6 +82,12 @@ pub struct KernelLimits {
     /// next one (`storage.checkpoint_journal_bytes`); 0 = explicit only
     /// (SPEC-03 §9.13).
     pub checkpoint_journal_bytes: u64,
+    /// The zstd level of a part's frame stage (`storage.zstd_level`) — a
+    /// codec parameter (SPEC-03 §9.14, D3).
+    pub zstd_level: u32,
+    /// Value-stage bytes above which a part gets its frame
+    /// (`storage.zstd_min_part_bytes`); 0 = always (SPEC-03 §9.14).
+    pub zstd_min_part_bytes: u64,
 }
 
 /// A microsecond clock the Host injects — for EPHEMERAL session state only
@@ -586,7 +594,15 @@ impl Kernel {
         let mut column_index: BTreeMap<(u16, u16), u64> = BTreeMap::new();
         for (offset, ((graph, attr), column)) in columns.iter().enumerate() {
             let id = first_part + offset as u64;
-            build_part(*graph, *attr, id, column, &self.state)?.write(&part_path(&self.dir, id))?;
+            build_part(
+                *graph,
+                *attr,
+                id,
+                column,
+                &self.state,
+                frame_policy(&self.options.limits),
+            )?
+            .write(&part_path(&self.dir, id))?;
             cells += column.len() as u64;
             new_parts.push(id);
             column_index.insert((*graph, *attr), id);
@@ -1832,23 +1848,6 @@ pub(crate) fn column_elem(ty: &AttrType) -> Result<ElemType, ()> {
     }
 }
 
-fn column_type(ty: &AttrType) -> Result<ColumnType, ()> {
-    Ok(match column_elem(ty)? {
-        ElemType::Enum(_) => ColumnType::Enum,
-        ElemType::Scalar(t) => match t {
-            ScalarType::Bool => ColumnType::Bool,
-            ScalarType::I64
-            | ScalarType::Timestamp
-            | ScalarType::Duration
-            | ScalarType::NodeRef => ColumnType::I64,
-            ScalarType::F64 => ColumnType::F64,
-            ScalarType::String => ColumnType::Str,
-            ScalarType::Bytes => ColumnType::Bytes,
-            ScalarType::Decimal { .. } => ColumnType::Dec,
-        },
-    })
-}
-
 /// `(precision, scale)` of a decimal attribute, scalar or vector element.
 fn decimal_params_of(ty: &AttrType) -> Option<(u8, u8)> {
     match column_elem(ty).ok()? {
@@ -1865,13 +1864,27 @@ fn sparse_of(cells: &[PartCell]) -> bool {
         .any(|w| w[0].node == w[1].node && w[1].k.0 != w[0].k.0 + 1)
 }
 
+/// The frame stage of the parts a checkpoint writes (SPEC-03 §9.14).
+fn frame_policy(limits: &crate::KernelLimits) -> FramePolicy {
+    FramePolicy::Zstd {
+        min_bytes: limits.zstd_min_part_bytes,
+        level: limits.zstd_level,
+    }
+}
+
 /// One part per `(graph, attribute)`: every live cell of that column.
+///
+/// The chain (SPEC-03 §5, §9.14): an `AttributeDef` codec override pins the
+/// whole chain — the named value codec and no frame; otherwise the default
+/// value codec of the attribute's kind, and the frame stage from the host's
+/// policy for every kind that has one (bool → bit-pack has none).
 fn build_part(
     graph: u16,
     attr: u16,
     generation: u64,
     cells: &[PartCell],
     state: &EngineState,
+    frame: FramePolicy,
 ) -> Result<PartImage, TxError> {
     let attr_key = attr_key_of(state, AttrId(attr))
         .ok_or_else(|| invariant(format!("attr id {attr} is not in this epoch")))?;
@@ -1880,20 +1893,32 @@ fn build_part(
         .attributes
         .get(&attr_key)
         .ok_or_else(|| invariant(format!("attribute `{attr_key}` is not declared")))?;
-    let mode = match &def.attr_type {
-        AttrType::Record(_) => PartValueType::Record,
-        ty => PartValueType::Typed(
-            column_type(ty)
-                .map_err(|_| invariant(format!("attribute `{attr_key}` has no column type")))?,
-        ),
+    let kind = column_kind(&def.attr_type)
+        .ok_or_else(|| invariant(format!("attribute `{attr_key}` has no column kind")))?;
+    let mode = if kind == ColumnKind::Record {
+        PartValueType::Record
+    } else {
+        PartValueType::Typed(kind.column_type())
     };
-    // Record cells ride a Bytes column of core-codec bytes.
-    let chain_type = match &def.attr_type {
-        AttrType::Record(_) => ColumnType::Bytes,
-        ty => column_type(ty)
-            .map_err(|_| invariant(format!("attribute `{attr_key}` has no column type")))?,
+    let (chain, frame) = match &def.codec_override {
+        Some(name) => {
+            let value = codec_by_name(name).ok_or_else(|| {
+                storage(format!(
+                    "attribute `{attr_key}` pins codec `{name}`, which the registry does not \
+                     define (SPEC-03 §5)"
+                ))
+            })?;
+            (CodecChain::pure(value), FramePolicy::None)
+        }
+        None => {
+            let frame = if default_has_frame(kind) {
+                frame
+            } else {
+                FramePolicy::None
+            };
+            (default_chain(kind), frame)
+        }
     };
-    let chain = default_chain(chain_type);
     let mut builder = PartBuilder::new(
         GraphId(graph),
         AttrId(attr),
@@ -1902,6 +1927,7 @@ fn build_part(
         sparse_of(cells),
         chain,
     );
+    builder.frame(frame);
     if let Some((precision, scale)) = decimal_params_of(&def.attr_type) {
         builder.decimal_params(precision, scale);
     }
@@ -1909,6 +1935,28 @@ fn build_part(
         builder.add(cell.clone());
     }
     Ok(builder.finish()?)
+}
+
+/// The column KIND of an attribute — what its default chain is chosen from
+/// (SPEC-03 §5, §9.14). A Timestamp and a Duration are distinct kinds in one
+/// storage column; a `node_ref` is a plain integer to the codec.
+fn column_kind(ty: &AttrType) -> Option<ColumnKind> {
+    Some(match ty {
+        AttrType::Record(_) => ColumnKind::Record,
+        _ => match column_elem(ty).ok()? {
+            ElemType::Enum(_) => ColumnKind::Enum,
+            ElemType::Scalar(t) => match t {
+                ScalarType::Bool => ColumnKind::Bool,
+                ScalarType::I64 | ScalarType::NodeRef => ColumnKind::Int,
+                ScalarType::Timestamp => ColumnKind::Timestamp,
+                ScalarType::Duration => ColumnKind::Duration,
+                ScalarType::F64 => ColumnKind::F64,
+                ScalarType::String => ColumnKind::Str,
+                ScalarType::Bytes => ColumnKind::Bytes,
+                ScalarType::Decimal { .. } => ColumnKind::Decimal,
+            },
+        },
+    })
 }
 
 /// Can the part run be left UNdecoded? By key span (a dense run covers

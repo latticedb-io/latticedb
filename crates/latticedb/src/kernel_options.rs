@@ -23,6 +23,8 @@ pub fn kernel_options(config: &HostConfig, clock: lattice_tx::Clock) -> KernelOp
             node_read_preview_cells: engine.node_read_preview_cells as usize,
             journal_max_record_bytes: storage.journal_max_record_bytes,
             checkpoint_journal_bytes: storage.checkpoint_journal_bytes,
+            zstd_level: storage.zstd_level,
+            zstd_min_part_bytes: storage.zstd_min_part_bytes,
         },
         cursor_idle_ttl_us: network.cursor_idle_ttl_s.saturating_mul(1_000_000),
         clock,

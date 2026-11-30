@@ -11,8 +11,9 @@ lattice-core = { path = "../lattice-core" }
 zstd = { version = "0.13", optional = true }
 
 [features]
-# ED-09: zstd frame stage — registered (0x07) and header-honored; default off
-# in M1 until the parts task / M5 evidence demands activation.
+# The zstd frame stage of parts (SPEC-03 §5, §9.14) — on by default since
+# T-316; ED-09's deferral ended. Off, a frame stage is refused by name.
+default = ["zstd"]
 zstd = ["dep:zstd"]
 
 [dev-dependencies]

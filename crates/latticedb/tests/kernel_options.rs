@@ -314,6 +314,11 @@ fn every_kernel_limit_comes_from_the_config() {
         options.limits.checkpoint_journal_bytes, cfg.storage.checkpoint_journal_bytes,
         "the trigger is configuration too"
     );
+    assert_eq!(options.limits.zstd_level, cfg.storage.zstd_level);
+    assert_eq!(
+        options.limits.zstd_min_part_bytes,
+        cfg.storage.zstd_min_part_bytes
+    );
     assert_eq!(options.limits.reader_grace_secs, cfg.storage.reader_grace_s);
     assert_eq!(
         options.limits.watch_buffer_events,

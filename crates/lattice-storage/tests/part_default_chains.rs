@@ -8,7 +8,7 @@
 
 use lattice_core::ids::{AttrId, GraphId, KeyIndex, Lsn, NodeId};
 use lattice_core::value::{Decimal, Value};
-use lattice_storage::codecs::{ColumnType, default_chain};
+use lattice_storage::codecs::{ColumnKind, ColumnType, NO_FRAME, default_chain};
 use lattice_storage::part::{Part, PartBuilder, PartCell, PartValueType, merge};
 
 fn typed(ty: ColumnType) -> PartValueType {
@@ -29,24 +29,25 @@ fn value_for(ty: ColumnType, i: i64) -> Value {
 
 #[test]
 fn every_default_chain_builds_and_reads_back_its_column() {
-    let types = [
-        ColumnType::Bool,
-        ColumnType::I64,
-        ColumnType::F64,
-        ColumnType::Str,
-        ColumnType::Bytes,
-        ColumnType::Enum,
-        ColumnType::Dec,
+    // Every column kind, including the two the storage type cannot tell
+    // apart (a Timestamp and a Duration both live in an I64 column).
+    use ColumnKind::*;
+    let kinds = [
+        Bool, Int, Timestamp, Duration, F64, Str, Bytes, Decimal, Enum, Record,
     ];
-    for ty in types {
-        let mut builder = PartBuilder::new(
-            GraphId(1),
-            AttrId(3),
-            1,
-            typed(ty),
-            false,
-            default_chain(ty),
+    for kind in kinds {
+        let ty = kind.column_type();
+        let chain = default_chain(kind);
+        assert_eq!(
+            chain.frame, NO_FRAME,
+            "the builder decides the frame, never the chain"
         );
+        let mode = if kind == Record {
+            PartValueType::Record
+        } else {
+            typed(ty)
+        };
+        let mut builder = PartBuilder::new(GraphId(1), AttrId(3), 1, mode, false, chain);
         if ty == ColumnType::Dec {
             builder.decimal_params(10, 2);
         }
@@ -58,7 +59,11 @@ fn every_default_chain_builds_and_reads_back_its_column() {
                     node: NodeId(node),
                     k: KeyIndex(k),
                     lsn: Lsn(100 + u64::from(node) * 10 + k),
-                    value: Some(value_for(ty, (node * 10) as i64 + k as i64)),
+                    value: if kind == Record {
+                        Some(record_value())
+                    } else {
+                        Some(value_for(ty, (node * 10) as i64 + k as i64))
+                    },
                 };
                 written.push(cell.clone());
                 builder.add(cell);
@@ -67,8 +72,20 @@ fn every_default_chain_builds_and_reads_back_its_column() {
         let image = builder.finish().expect("default chain builds");
         let part = Part::from_bytes(&image.bytes).expect("parses");
         let read = part.all_cells().expect("decodes");
-        assert_eq!(read, written, "column type {ty:?}");
+        assert_eq!(read, written, "column kind {kind:?} ({ty:?})");
     }
+}
+
+/// A flat record cell: one present i64 field, one present string field.
+fn record_value() -> Value {
+    use lattice_core::value::RecordValue;
+    Value::Record(
+        RecordValue::from_pairs(&[
+            (0, Value::I64(7)),
+            (2, Value::str("field two").expect("str")),
+        ])
+        .expect("record"),
+    )
 }
 
 #[test]
@@ -81,7 +98,7 @@ fn default_chain_parts_merge_deterministically() {
             generation,
             typed(ColumnType::Str),
             false,
-            default_chain(ColumnType::Str),
+            default_chain(ColumnKind::Str),
         );
         for k in 0..3u64 {
             builder.add(PartCell {

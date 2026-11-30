@@ -827,12 +827,21 @@ cells, occupied states) is enforced by the engine's R6/R13 validators at sequenc
 the two layers compose; the split is documented here so the M2 suite tests both.
 
 **ED-09 · zstd frame codec behind a cargo feature, default off in M1 · T-108 ·
-T-107/M5 performance gate.** Codec id 0x07 is registered and chain-parsing honors it
-(header-driven — SPEC-03 §5 "decoders MUST honor the header"); with the feature off,
-default chains ship frame=None (deterministic per build; part headers record the
-actual chain, so cross-build decode stays correct). Activate zstd at the parts task or
-M5 when the ratio/latency evidence demands; SFT-5.3's ratio bound is met by varint
-zig-zag delta-of-delta alone in the interim.
+CLOSED in T-316 (SPEC-03 §9.14).** Codec id 0x07 was registered and chain-parsing honored
+it; with the feature off, default chains shipped `frame = None`. **Found when turning it
+on (2026-11-30): the feature-on path had never compiled or run.** `PartBuilder` never
+applied a frame stage at all — with the feature on it would have written headers claiming
+`ZSTD` over plain bytes — the reader ignored the frame byte, `zstd::decode_all` was called
+with a second argument the function does not take, and the "config-tunable level" was a
+code literal `3`. T-316 built the stage for real: zstd over the data section's 64 KiB
+blocks (the §5 table's "block level"), decided after the value stage is encoded from
+`storage.zstd_min_part_bytes` / `storage.zstd_level`, a framed part's footer carrying each
+block's stored length and CRC, the value codec chosen from the attribute's KIND
+(Timestamp / Duration → delta-of-delta), and an `AttributeDef` override pinning the whole
+chain. The feature is on by default; the whole kernel suite runs through framed parts
+(`zstd_min_part_bytes: 0` in the fixture). Tests: `part_zstd_frame` (7), `codec_chain`
+(5), SFT-5.3 with the frame. **Left for T-317:** the override NAME is validated when a
+part is written (the checkpoint fails by name), not at schema commit.
 
 **ED-10 · Compiled-mask blob is not persisted in snapshots; open always recompiles ·
 T-106 · M5 open-speed gate.** SPEC-03 §3 keeps a compiled-mask blob "for open speed,

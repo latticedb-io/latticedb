@@ -1,10 +1,11 @@
 //! T-108 acceptance: codec registry — SFT-5.1 chain round-trip (D1: decode
 //! (encode(x)) == x byte-exact, deterministic double-encode), SFT-5.2
-//! override honored, SFT-5.3 ratio sanity (informational bound).
+//! override honored, SFT-5.3 ratio sanity (value stage alone, and with the
+//! zstd frame the default chain applies — SPEC-03 §9.14).
 
 use lattice_storage::codecs::{
     BITPACK, CodecChain, ColumnData, ColumnType, DELTA_OF_DELTA, DICTIONARY, IDENTITY, NO_FRAME,
-    decode_value, default_chain, encode_value, f64_bits_eq,
+    decode_value, default_chain, encode_value, f64_bits_eq, zstd_block, zstd_unblock,
 };
 
 /// Deterministic pseudo-random generator (xorshift64*) — seeded, no
@@ -169,8 +170,12 @@ fn sft_5_1_chain_roundtrip_all_codecs() {
 fn sft_5_2_override_honored() {
     let col = ColumnData::Enum(vec![1, 1, 1, 2, 2, 1, 3, 3, 3, 3]);
 
-    let default = default_chain(ColumnType::Enum);
+    let default = default_chain(lattice_storage::codecs::ColumnKind::Enum);
     assert_eq!(default.value, DICTIONARY, "enum default is dictionary");
+    assert_eq!(
+        default.frame, NO_FRAME,
+        "the default chain names its value stage"
+    );
     let default_bytes = encode_value(default.value, &col).unwrap();
 
     let pinned = CodecChain::pure(IDENTITY);
@@ -205,8 +210,8 @@ fn sft_5_2_override_honored() {
     assert_eq!(rebuilt, pinned);
 }
 
-/// SFT-5.3 (informational): 1M monotone timestamps via delta-of-delta stay
-/// under 2 bytes/cell average.
+/// SFT-5.3, the value stage alone: 1M monotone timestamps via
+/// delta-of-delta stay under 2 bytes/cell average.
 #[test]
 fn sft_5_3_ratio_sanity_monotone_timestamps() {
     const N: usize = 1_000_000;
@@ -224,4 +229,39 @@ fn sft_5_3_ratio_sanity_monotone_timestamps() {
         bytes_per_cell <= 2.0,
         "delta-of-delta on monotone timestamps: {bytes_per_cell:.2} bytes/cell exceeds the 2.0 sanity bound"
     );
+}
+
+/// SFT-5.3 as the default chain now runs it (SPEC-03 §9.14): the same 1M
+/// monotone timestamps through delta-of-delta AND the zstd frame at the
+/// profiles' level (3), block by block, stay under 2 bytes/cell — and the
+/// frame round-trips.
+#[test]
+fn sft_5_3_ratio_with_the_zstd_frame() {
+    const N: usize = 1_000_000;
+    let mut col = Vec::with_capacity(N);
+    let mut t: i64 = 1_700_000_000_000_000;
+    for i in 0..N {
+        let jitter = ((i % 997) as i64) * 3;
+        col.push(t);
+        t += 1_000 + jitter;
+    }
+    let encoded = encode_value(DELTA_OF_DELTA, &ColumnData::I64(col.clone())).expect("encode");
+
+    let mut stored = Vec::new();
+    for chunk in encoded.chunks(64 * 1024) {
+        stored.push(zstd_block(chunk, 3).expect("frame"));
+    }
+    let bytes_per_cell = stored.iter().map(Vec::len).sum::<usize>() as f64 / N as f64;
+    assert!(
+        bytes_per_cell <= 2.0,
+        "delta-of-delta + zstd on monotone timestamps: {bytes_per_cell:.2} bytes/cell exceeds the 2.0 sanity bound"
+    );
+
+    let mut back = Vec::with_capacity(encoded.len());
+    for chunk in &stored {
+        back.extend(zstd_unblock(chunk).expect("inflate"));
+    }
+    assert_eq!(back, encoded, "the frame is lossless");
+    let decoded = decode_value(DELTA_OF_DELTA, ColumnType::I64, &back, N).expect("decode");
+    assert_eq!(decoded, ColumnData::I64(col), "the whole chain round-trips");
 }
