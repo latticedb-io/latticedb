@@ -104,7 +104,10 @@ entry + the owning spec + `docs/MODEL.md`.
    `children_state` aggregation; cross-graph dependency edges), then **T-324**
    (DEC-11: effects on engine-fired transitions — proposed row, placement to confirm).
    SQ-61 (GUARD edge params) should be decided before T-318: it changes record layout 3
-   and the propagation's evaluation points. Also lands there: the
+   and the propagation's evaluation points. Two worked examples were run on the kernel
+   (BACKLOG SQ-61): recommendation refined to (a−) — predicate first, then the edge lag.
+   ED-40 recorded (parallel GUARD edges on one pair: only the first fires); fix it with
+   the SQ-61 implementation. Also lands there: the
    override NAME validated at schema commit (today: refused when a part is written —
    ED-09).
    Then **T-323 access-control research** (owner request 2026-11-30; BACKLOG SQ-57 has

@@ -267,7 +267,9 @@ checkpoint makes a stream seek again.
   state motion only (the T-204/T-205 behaviour), pinned by a test.
 - **[O] A GUARD edge carries only (σ, τ) today** (SQ-61): §10's `lag_ms`,
   `deadline_ms` and `predicate` have no kernel surface; a guard's only lag is τ's own
-  `timing.lag_ms` (DEC-12), and a source-side predicate cannot be expressed.
+  `timing.lag_ms` (DEC-12), and a source-side predicate cannot be expressed. Two guards
+  with the same σ on one pair: only the first is ever fired (ED-40, a defect — not a
+  reading).
 - **[D] The Host clock**: journal time follows the Host's monotonic clock, one
   `ADVANCE_TIME` per timer-wheel tick (`engine.timer_wheel_tick_ms` is the configured
   interval; no new parameter). `to_us` = journal time at the clock's origin + monotonic

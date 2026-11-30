@@ -116,9 +116,10 @@ plus a `.checkpoint` — from memory).
 | 47 | ED-36 | T-501 | the whole host config is parsed and read by nothing; three `storage` keys can have no effect in v1 | RECORDED 2026-11-29 — T-316 wires the kernel limits; the rest lands with its task |
 | 48 | ED-37 | T-322 | a database directory has no single-writer lock — two opens corrupt the journal | RECORDED 2026-11-29 — FIXED in T-322 (kernel-held `LOCK`, ARCH §4) |
 | 54 | SQ-60 | T-318, T-324 | engine-fired transitions execute no effects — state motion only | DECIDED 2026-11-30 — SPEC-01 §19 DEC-11: effects apply to every firing; implement T-324 (after T-318) |
-| 55 | SQ-61 | T-318 | a GUARD edge's `lag_ms` / `deadline_ms` / `predicate` have no kernel surface | owner asked for the detailed description 2026-11-30 — written; recommendation (b) |
+| 55 | SQ-61 | T-318 | a GUARD edge's `lag_ms` / `deadline_ms` / `predicate` have no kernel surface | description + two worked examples run on the kernel 2026-11-30; recommendation refined to (a−) — the predicate AND the edge lag from arming, `deadline_ms` removed — staged: predicate first |
 | 56 | ED-38 | T-317 review | three defects on the engine's timer path, hidden while journal time never moved | FIXED in T-317 |
 | 57 | ED-39 | T-317 review | a guard on a τ with a lag poisoned the kernel; a lag elapsing was no evaluation point | FIXED in T-317 (SPEC-01 §19 DEC-12) |
+| 58 | ED-40 | T-318 | two GUARD edges with the same σ between one source and target — only the first is ever fired | RECORDED 2026-11-30 (verified) — fix with the SQ-61 implementation: every matching edge is evaluated |
 
 
 **SQ-01 · RemoveAttribute op missing from the §16 registry · found T-209 ·
@@ -1336,6 +1337,65 @@ edge has no such field.
 the one part of §10 that cannot be had any other way — the predicate. (a) is the right
 shape the day someone needs "wait N after σ, not after the target's state entry", and
 that DEC should then also define the edge's deadline.
+
+**Two worked examples, run on the kernel for today's behaviour (2026-11-30).** The
+owner asked what each option does in practice. "Today" below is verified by a scratch
+run (not committed — the behaviour it pins is what SQ-61 changes); (a) and (b) are by
+design.
+
+*Example 1 — auto-pay small expense reports.* `report`: `submitted → approved |
+rejected`; `payment`: `waiting → paid | cancelled`; the rule "when a report is
+approved and its amount is ≤ 1000, pay automatically" (τ = `auto_pay`).
+- Today, with the natural model (one `approved` state): the guard keys on a state, so
+  approving a €12,000 report fires `auto_pay` as well — its payment is `paid`. Wrong
+  money movement, no error anywhere.
+- Today, with the workaround (two approved states: `approve_small` requires
+  `amount_lte_1000` → `approved_small`, `approve_large` → `approved_large`; σ =
+  `approved_small`): only the small payment is `paid`; the large one stays `waiting`
+  for the human `pay`. Correct — at the price of one extra state and one extra
+  transition per condition; two independent conditions would need four.
+- (a) and (b): σ = `approved`, `predicate = amount_lte_1000`; the kernel evaluates the
+  rule on the source when σ is reached (and whenever a cell it reads is written).
+  Small → `paid`; large → not armed, `waiting`. No split states.
+
+*Example 2 — start the project three days after the contract is signed.* `contract`:
+`draft → signed`; `project`: `planned → running`; τ = `kickoff`. "Three days after
+signing" is a lag; the question is what it counts from.
+- Order A — the project exists first (created at day 0), the contract is signed at day
+  10. Today, ONE guard with `kickoff` carrying `lag_ms = 3d`: the lag counts from the
+  project entering `planned` (day 0), so it elapsed on day 3 — at the signing the
+  project is `running` at once. The cooling-off is skipped, silently.
+- Order C — the contract is signed first (day 10), the project is created at day 10:
+  ONE guard, the same τ: armed and blocked at the link, `running` exactly on day 13.
+  Correct.
+- Order A with the catch-then-wait workaround — TWO guards on the pair (`enter_cooling`
+  without a lag, `kickoff` with a 3-day lag), an extra `cooling` state and its own
+  model line (SGT-8.4: a model cannot carry both the direct and the delayed route): at
+  the signing the project is `cooling` — and still `cooling` thirty days later. The
+  second guard is never evaluated (ED-40).
+- Order A with a deadline as the timer — ONE guard (`enter_cooling`), then in
+  `cooling` a human `abort` whose 3-day deadline fires `kickoff` as its `on_deadline`:
+  `cooling` at the signing, `running` exactly on day 13. Correct — at the price of a
+  state, a model line and a transition that exists only to carry a deadline.
+- (b): the same as "today" in every order — τ's lag counts from the target's state
+  entry. Right in C, silently wrong in A unless the schema carries catch-then-wait.
+- (a): ONE guard with `lag_ms = 3d` on the edge, counted from arming — the source
+  moving into σ (A), or the edge's assertion while σ holds (C). `running` on day 13 in
+  both orders. To define in the DEC: what the lag does when σ stops holding before it
+  elapses (proposal: the guard disarms and the elapsed time is forgotten —
+  level-triggered, like DEC-10 and `BLOCKERS`).
+
+*What the examples changed.* Under (b) and (c) both everyday patterns end in a
+SILENT wrong outcome when the schema does not carry a workaround — an invoice paid
+that should not be, a cooling-off skipped. That is the one thing this project does not
+accept elsewhere. **Recommendation refined to (a−): the predicate AND the edge lag
+from arming; only `deadline_ms` leaves the entity.** Cost: record layout 3 gains
+optional fields; the arming moment becomes machine-local state on the edge (it inherits
+ED-15 — timers do not survive a restart yet — and is solved with them); the lag's
+elapsing is an evaluation point (the T-317 `Dirty::Lag` mechanism). Stage it: the
+predicate first (it is common to (a−) and (b) and cannot be had any other way), then
+the edge lag — so the owner can stop at (b) if the second step proves too costly.
+ED-40 is fixed with either: every matching edge is evaluated, not the first.
 
 **ED-36 · The host config is validated and read by nothing; three keys cannot act in v1 ·
 found on the T-316 re-read 2026-11-29 · T-316 wires the kernel limits; the rest lands with
