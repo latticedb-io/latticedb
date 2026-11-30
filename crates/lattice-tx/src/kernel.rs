@@ -57,6 +57,7 @@ use lattice_storage::manifest::{self, Manifest};
 use lattice_storage::part::{Part, PartBuilder, PartCell, PartImage, PartValueType};
 use lattice_storage::snapshot::{self, SnapshotData};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 
 /// Kernel tunables. Every value comes from host configuration — SPEC-02 §10
@@ -226,6 +227,9 @@ pub struct Kernel {
     /// was replaced) and resumes (a stream continued where it stopped).
     reader_seeks: u64,
     reader_resumes: u64,
+    /// The single-writer lock (ARCHITECTURE §4): an exclusive advisory lock
+    /// on `<dir>/LOCK`, held as long as this kernel lives.
+    writer_lock: File,
 }
 
 fn journal_dir(dir: &Path) -> PathBuf {
@@ -242,6 +246,35 @@ fn snapshot_path(dir: &Path, id: u64) -> PathBuf {
 
 fn part_path(dir: &Path, id: u64) -> PathBuf {
     parts_dir(dir).join(format!("{id:012}.lpart"))
+}
+
+/// Take the single-writer lock of a database directory (ARCHITECTURE §4):
+/// an exclusive advisory lock on `<dir>/LOCK`, held by the returned file for
+/// as long as the kernel lives. Two writers on one journal would interleave
+/// frames with duplicate LSNs — damage recovery refuses rather than heals
+/// (SPEC-03 §8) — so a second open fails here instead (BACKLOG ED-37). A
+/// crashed writer's lock dies with its file descriptor.
+fn lock_writer(dir: &Path) -> Result<File, TxError> {
+    let path = dir.join("LOCK");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| {
+            storage(format!(
+                "cannot open the writer lock {}: {e}",
+                path.display()
+            ))
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(TxError::DatabaseLocked {
+            dir: dir.to_path_buf(),
+        }),
+        Err(TryLockError::Error(e)) => Err(storage(format!("cannot lock {}: {e}", path.display()))),
+    }
 }
 
 fn storage(reason: impl std::fmt::Display) -> TxError {
@@ -352,6 +385,10 @@ impl Kernel {
                 )));
             }
         }
+        // The writer lock comes first: nothing in this directory is touched
+        // before this process owns it.
+        std::fs::create_dir_all(dir).map_err(storage)?;
+        let writer_lock = lock_writer(dir)?;
         std::fs::create_dir_all(parts_dir(dir)).map_err(storage)?;
         let state = EngineState::fresh(SchemaState::new(Catalog::fresh()))?;
         let max_record = options.limits.journal_max_record_bytes;
@@ -376,6 +413,7 @@ impl Kernel {
             index_stats: IndexStats::default(),
             reader_seeks: 0,
             reader_resumes: 0,
+            writer_lock,
         };
         kernel.manifest.snapshot_id = 1;
         kernel.write_snapshot(1)?;
@@ -391,6 +429,9 @@ impl Kernel {
 
     /// Open an existing database: MANIFEST → snapshot → parts → journal replay.
     pub fn open(dir: &Path, options: KernelOptions) -> Result<(Self, OpenReport), TxError> {
+        // Before anything is read for writing or truncated: the writer lock
+        // (a torn tail is cut by the one process that owns the journal).
+        let writer_lock = lock_writer(dir)?;
         let loaded = load(dir, None)?;
         // The writer truncates a torn tail before anyone appends (SFT-6.4);
         // superseded files go here, once, by the one writer.
@@ -428,6 +469,7 @@ impl Kernel {
             index_stats: IndexStats::default(),
             reader_seeks: 0,
             reader_resumes: 0,
+            writer_lock,
         };
         kernel.seed_columns(loaded.parts)?;
         // SPEC-03 §6: a torn tail is "dropped with warning".
@@ -453,10 +495,13 @@ impl Kernel {
     }
 
     /// Sync the journal and release the database. An open explicit txn is
-    /// rolled back (nothing of it was ever journaled).
+    /// rolled back (nothing of it was ever journaled). The writer lock is
+    /// released AFTER the last sync: another writer never sees an unsynced tail.
     pub fn close(mut self) -> Result<(), TxError> {
         self.txn = None;
-        Ok(self.journal.sync()?)
+        self.journal.sync()?;
+        drop(self.writer_lock);
+        Ok(())
     }
 
     /// Checkpoint (SPEC-03 §7): merge-all → `snapshot.v<N+1>` → journal

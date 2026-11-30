@@ -8,6 +8,7 @@
 //!   may differ from the journal and the kernel must stop serving.
 
 use std::fmt;
+use std::path::PathBuf;
 
 /// Closed error-code registry (SPEC-02 §7, `0x03xx`). One registry, owned by
 /// the kernel; the wire layer re-exports it — never a second copy.
@@ -152,6 +153,9 @@ pub enum TxError {
     Storage { reason: String },
     /// Schema compile or op-log failure outside a command rejection.
     Schema { reason: String },
+    /// Another writer holds this database (ARCHITECTURE §4: one writer per
+    /// database — two writers on one journal are unrecoverable by design).
+    DatabaseLocked { dir: PathBuf },
 }
 
 impl fmt::Display for TxError {
@@ -165,6 +169,11 @@ impl fmt::Display for TxError {
             Self::Invariant { detail } => write!(f, "kernel invariant broken: {detail}"),
             Self::Storage { reason } => write!(f, "storage: {reason}"),
             Self::Schema { reason } => write!(f, "schema: {reason}"),
+            Self::DatabaseLocked { dir } => write!(
+                f,
+                "database {} is open in another writer (one writer per database); close it first",
+                dir.display()
+            ),
         }
     }
 }
