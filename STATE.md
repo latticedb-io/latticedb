@@ -88,6 +88,9 @@ entry + the owning spec + `docs/MODEL.md`.
    and `node-type alter`), journal time SPEC-03 §9.12 (`ADVANCE_TIME`); T-317's lag path
    must honour DEC-10's arming rule. Also lands here: the override NAME validated at
    schema commit (today: refused when a part is written — ED-09).
+   Then **T-323 access-control research** (owner request 2026-11-30; BACKLOG SQ-57 has
+   the questions and a first-pass recommendation; paper in `docs/ACCESS-CONTROL.md`;
+   the owner's decisions become DECs for SPEC-01 §14) BEFORE T-318's authorization half.
 2. **T-321 cursor kernels** (SPEC-02 §12.14) → **T-319 listeners** (wire re-pointed
    onto the kernel: `Selection`, `AlignedBatch`, `window` / `budget` per §12.13;
    `database` in HELLO resolves through the T-322 registry) → **T-320 WPT pass**.
@@ -95,9 +98,9 @@ entry + the owning spec + `docs/MODEL.md`.
    evidence and the background assembler (gives `merge_*` / `part_target_bytes` their
    readers — ED-36); BL-03 (a persisted index image) only if its trigger fires.
 
-Open for the owner's eye (recorded, not blocking): the §9.14 reading of "temporal" =
-a Timestamp / Duration attribute, and bool → bit-pack with no frame stage (MODEL §4);
-SQ-56 (`schema plan` numbers steps, not lines).
+Confirmed by the owner 2026-11-30 (no longer open): the §9.14 readings, `schema plan`'s
+failure status on rejections (SQ-56), the explicit config, the `host` default author,
+`verify` as replay identity on two copies.
 
 ## T-313 notes (for whoever reviews or continues)
 
