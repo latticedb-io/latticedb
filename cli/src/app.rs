@@ -1,0 +1,379 @@
+//! The CLI's verbs (SPEC-02 §12.16): global flags first, then one command.
+//!
+//! A database is addressed by KEY under a Host directory (`--host <dir>
+//! --db <key>`; ARCHITECTURE §4). The host config is explicit — a profile or
+//! a file — because every kernel tunable comes from it (SPEC-03 §9.13) and a
+//! default profile would be a silent default.
+
+use lattice_storage::manifest::{self, ManifestError};
+use lattice_tx::KernelError;
+use latticedb::config::{HostConfig, parse_config, profiles::load_profile};
+use latticedb::host::Host;
+use latticedb::kernel_options::{kernel_options, monotonic_clock};
+use latticedb_cli::args::Args;
+use latticedb_cli::output::{Format, FormatError, Out};
+use serde_json::Value;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+pub const USAGE: &str = "\
+latticedb-cli — drives a LatticeDB database in library mode (SPEC-02 §12.16)
+
+USAGE:
+    latticedb-cli [GLOBAL] database create <key>
+    latticedb-cli [GLOBAL] database list
+    latticedb-cli [GLOBAL] database drop <key>
+    latticedb-cli [GLOBAL] database status <key>
+
+GLOBAL:
+    --host <dir>        the Host directory (its registry: databases.toml)
+    --db <key>          the database to act on
+    --profile <name>    host config: dev | laptop | server | analytics
+    --config <file>     host config: a TOML file (--profile or --config)
+    --format <f>        text (default) | json — JSON Lines, one object per record
+    --subject <name>    the author recorded in ACTION records (default: host)
+    --help              this text
+
+Every command that creates or opens a database needs --host and a config.
+Exit status: 0 ok · 1 refused · 2 usage · 3 i/o or internal.
+
+The subject is the trusted host process (library mode is `trust`, SPEC-02
+§4); `--subject` only names the author. `user …` commands manage who may
+connect over the wire (SPEC-02 §12.15).";
+
+/// One failure of a verb; reported on stderr with its exit status.
+#[derive(Debug)]
+pub enum CliError {
+    /// The command line or a script line does not parse.
+    Usage(String),
+    /// A host config that does not load — a startup error naming the key.
+    Config(latticedb::config::ConfigError),
+    /// The database refused the command: `CODE: hint — detail`.
+    Refused(KernelError),
+    /// The Host refused (unknown key, open elsewhere…), or the kernel failed.
+    Host(Box<latticedb::host::HostError>),
+    Kernel(lattice_tx::TxError),
+    /// I/O, or something the CLI did not expect.
+    Internal(String),
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage(message) => f.write_str(message),
+            Self::Config(e) => write!(f, "config: {e}"),
+            Self::Refused(e) => write!(f, "{}: {} — {}", e.code_name(), e.hint, e.detail),
+            Self::Host(e) => write!(f, "{e}"),
+            Self::Kernel(e) => write!(f, "{e}"),
+            Self::Internal(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for CliError {}
+
+impl CliError {
+    /// 0 ok · 1 refused · 2 usage · 3 i/o or internal (the 0 is the caller's).
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Usage(_) | Self::Config(_) => 2,
+            Self::Refused(_) | Self::Host(_) | Self::Kernel(_) => 1,
+            Self::Internal(_) => 3,
+        }
+    }
+}
+
+impl From<latticedb::host::HostError> for CliError {
+    fn from(e: latticedb::host::HostError) -> Self {
+        // A key outside the grammar is a malformed argument, not a refusal.
+        match e {
+            latticedb::host::HostError::InvalidKey { .. } => Self::Usage(e.to_string()),
+            other => Self::Host(Box::new(other)),
+        }
+    }
+}
+
+impl From<lattice_tx::TxError> for CliError {
+    fn from(e: lattice_tx::TxError) -> Self {
+        Self::Kernel(e)
+    }
+}
+
+impl From<KernelError> for CliError {
+    fn from(e: KernelError) -> Self {
+        Self::Refused(e)
+    }
+}
+
+impl From<latticedb::config::ConfigError> for CliError {
+    fn from(e: latticedb::config::ConfigError) -> Self {
+        Self::Config(e)
+    }
+}
+
+impl From<ManifestError> for CliError {
+    fn from(e: ManifestError) -> Self {
+        Self::Internal(format!("MANIFEST: {e}"))
+    }
+}
+
+impl From<std::io::Error> for CliError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Internal(format!("i/o: {e}"))
+    }
+}
+
+/// Where the host config comes from.
+#[derive(Debug, Clone)]
+enum ConfigSource {
+    Profile(String),
+    File(PathBuf),
+}
+
+/// The global flags, resolved.
+#[derive(Debug, Clone)]
+pub struct Global {
+    host: Option<PathBuf>,
+    #[allow(dead_code)]
+    db: Option<String>,
+    format: Format,
+    #[allow(dead_code)]
+    subject: String,
+    config: Option<ConfigSource>,
+}
+
+impl Global {
+    fn host(&self) -> Result<&Path, CliError> {
+        self.host.as_deref().ok_or_else(|| {
+            CliError::Usage("this command needs --host <dir> (the Host directory)".into())
+        })
+    }
+
+    fn config(&self) -> Result<HostConfig, CliError> {
+        match &self.config {
+            None => Err(CliError::Usage(
+                "this command creates or opens a database and needs the host config: \
+                 --profile <dev|laptop|server|analytics> or --config <file.toml>"
+                    .into(),
+            )),
+            Some(ConfigSource::Profile(name)) => Ok(load_profile(name)?),
+            Some(ConfigSource::File(path)) => {
+                let text = std::fs::read_to_string(path)?;
+                Ok(parse_config(&text)?)
+            }
+        }
+    }
+}
+
+/// The whole CLI: parse, run, write stdout, report on stderr.
+pub fn run(argv: Vec<String>) -> u8 {
+    let mut out = String::new();
+    let code = match dispatch(&argv, &mut out) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("latticedb-cli: {}", e);
+            e.exit_code()
+        }
+    };
+    print!("{out}");
+    code
+}
+
+fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
+    let leading = Args::parse(
+        &global_words(argv)?,
+        &["host", "db", "profile", "config", "format", "subject"],
+        &["help"],
+    )
+    .map_err(|e| CliError::Usage(e.to_string()))?;
+    if leading.has("help") {
+        out.push_str(USAGE);
+        return Ok(());
+    }
+    let format = match leading.flag("format") {
+        None => Format::Text,
+        Some(text) => Format::parse(text)
+            .ok_or_else(|| CliError::Usage(FormatError(text.into()).to_string()))?,
+    };
+    if leading.flag("profile").is_some() && leading.flag("config").is_some() {
+        return Err(CliError::Usage(
+            "--profile and --config are alternatives, not a pair".into(),
+        ));
+    }
+    let config = match (leading.flag("profile"), leading.flag("config")) {
+        (Some(name), None) => Some(ConfigSource::Profile(name.to_string())),
+        (None, Some(path)) => Some(ConfigSource::File(PathBuf::from(path))),
+        _ => None,
+    };
+    let global = Global {
+        host: leading.flag("host").map(PathBuf::from),
+        db: leading.flag("db").map(str::to_string),
+        format,
+        subject: leading.flag("subject").unwrap_or("host").to_string(),
+        config,
+    };
+    if !leading.positional().is_empty() {
+        return Err(CliError::Usage(format!(
+            "unexpected argument `{}` before the command",
+            leading.positional()[0]
+        )));
+    }
+    let command = &argv[global_len(argv)..];
+    let Some((verb, rest)) = command.split_first() else {
+        return Err(CliError::Usage(format!("no command; try --help\n{USAGE}")));
+    };
+    match verb.as_str() {
+        "database" => database(&global, rest, out),
+        "help" => {
+            out.push_str(USAGE);
+            Ok(())
+        }
+        other => Err(CliError::Usage(format!(
+            "unknown command `{other}`; try --help"
+        ))),
+    }
+}
+
+/// The global flags that take a value.
+const GLOBAL_VALUES: [&str; 6] = ["host", "db", "profile", "config", "format", "subject"];
+
+/// How many leading words of `argv` are global flags (with their values).
+fn global_len(argv: &[String]) -> usize {
+    let mut index = 0;
+    while let Some(word) = argv.get(index) {
+        if !word.starts_with("--") {
+            break;
+        }
+        let name = word.trim_start_matches('-').split('=').next().unwrap_or("");
+        index += 1;
+        if GLOBAL_VALUES.contains(&name) && !word.contains('=') {
+            index += 1;
+        }
+    }
+    index
+}
+
+/// The leading global flags, each value flag followed by its value. A value
+/// flag without a value — or with another flag where its value should be —
+/// is a usage error.
+fn global_words(argv: &[String]) -> Result<Vec<String>, CliError> {
+    let end = global_len(argv);
+    let mut words = Vec::new();
+    let mut index = 0;
+    while index < end {
+        let word = &argv[index];
+        let name = word.trim_start_matches('-').split('=').next().unwrap_or("");
+        if GLOBAL_VALUES.contains(&name) && !word.contains('=') {
+            match argv.get(index + 1) {
+                Some(value) if !value.starts_with("--") => {
+                    words.push(word.clone());
+                    words.push(value.clone());
+                }
+                Some(value) => {
+                    return Err(CliError::Usage(format!(
+                        "flag `{word}` needs a value, not `{value}`"
+                    )));
+                }
+                None => return Err(CliError::Usage(format!("flag `{word}` needs a value"))),
+            }
+            index += 2;
+        } else {
+            words.push(word.clone());
+            index += 1;
+        }
+    }
+    Ok(words)
+}
+
+fn s(text: impl Into<String>) -> Value {
+    Value::String(text.into())
+}
+
+fn n(value: u64) -> Value {
+    Value::from(value)
+}
+
+fn database(global: &Global, words: &[String], out: &mut String) -> Result<(), CliError> {
+    const SUBS: &str = "database takes: create <key> | list | drop <key> | status <key>";
+    let Some((sub, rest)) = words.split_first() else {
+        return Err(CliError::Usage(SUBS.into()));
+    };
+    let mut o = Out::new(global.format);
+    match sub.as_str() {
+        "create" => {
+            let args = Args::parse(rest, &[], &[]).map_err(|e| CliError::Usage(e.to_string()))?;
+            let key = args
+                .one_positional("database key")
+                .map_err(|e| CliError::Usage(e.to_string()))?;
+            let config = global.config()?;
+            let mut host = Host::open(global.host()?)?;
+            let created = host.create_database(key, &kernel_options(&config, monotonic_clock()))?;
+            o.record(&[
+                ("key", s(created.key)),
+                ("database_id", n(u64::from(created.database_id))),
+                ("path", s(created.path.display().to_string())),
+            ]);
+        }
+        "list" => {
+            Args::parse(rest, &[], &[]).map_err(|e| CliError::Usage(e.to_string()))?;
+            let host = Host::open(global.host()?)?;
+            let rows: Vec<Vec<Value>> = host
+                .list()
+                .into_iter()
+                .map(|d| {
+                    vec![
+                        s(d.key),
+                        n(u64::from(d.database_id)),
+                        s(d.path.display().to_string()),
+                        Value::Bool(d.present),
+                    ]
+                })
+                .collect();
+            o.table(&["key", "database_id", "path", "present"], &rows);
+        }
+        "drop" => {
+            let args = Args::parse(rest, &[], &[]).map_err(|e| CliError::Usage(e.to_string()))?;
+            let key = args
+                .one_positional("database key")
+                .map_err(|e| CliError::Usage(e.to_string()))?;
+            let mut host = Host::open(global.host()?)?;
+            let dropped = host.drop_database(key)?;
+            o.record(&[
+                ("key", s(dropped.key)),
+                ("database_id", n(u64::from(dropped.database_id))),
+                ("dropped", Value::Bool(true)),
+            ]);
+        }
+        "status" => {
+            let args = Args::parse(rest, &[], &[]).map_err(|e| CliError::Usage(e.to_string()))?;
+            let key = args
+                .one_positional("database key")
+                .map_err(|e| CliError::Usage(e.to_string()))?;
+            let host = Host::open(global.host()?)?;
+            let (database_id, path) = host.resolve(key)?;
+            let mut fields = vec![
+                ("key", s(key)),
+                ("database_id", n(u64::from(database_id))),
+                ("path", s(path.display().to_string())),
+            ];
+            if path.join("MANIFEST").exists() {
+                let m = manifest::read_manifest(&path)?;
+                fields.push(("generation", n(m.generation)));
+                fields.push(("snapshot_id", n(m.snapshot_id)));
+                fields.push(("schema_epoch", n(m.schema_epoch)));
+                fields.push(("journal_offset", n(m.journal_offset)));
+                fields.push(("parts", n(m.parts.len() as u64)));
+            } else {
+                fields.push(("present", Value::Bool(false)));
+            }
+            o.record(&fields);
+        }
+        other => {
+            return Err(CliError::Usage(format!(
+                "unknown database subcommand `{other}`; {SUBS}"
+            )));
+        }
+    }
+    out.push_str(&o.finish());
+    Ok(())
+}

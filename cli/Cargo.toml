@@ -6,6 +6,12 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+latticedb = { path = "../crates/latticedb" }
+lattice-core = { path = "../crates/lattice-core" }
+lattice-schema = { path = "../crates/lattice-schema" }
+lattice-storage = { path = "../crates/lattice-storage" }
+lattice-tx = { path = "../crates/lattice-tx" }
+serde_json = "1"
 
 [lints]
 workspace = true

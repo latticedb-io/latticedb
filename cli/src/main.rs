@@ -1,4 +1,10 @@
-//! LatticeDB CLI: ops and smoke tests; library mode + wire mode (ARCHITECTURE §2).
-fn main() {
-    println!("latticedb-cli {}", env!("CARGO_PKG_VERSION"));
+//! LatticeDB CLI: drives a database in library mode (ARCHITECTURE §2;
+//! SPEC-02 §12.16) — ops, the command registry, schema plan/apply, bundles.
+//! The textual grammar lives in the library target, golden-tested.
+
+mod app;
+
+fn main() -> std::process::ExitCode {
+    let code = app::run(std::env::args().skip(1).collect());
+    std::process::ExitCode::from(code)
 }

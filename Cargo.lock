@@ -581,6 +581,14 @@ dependencies = [
 [[package]]
 name = "latticedb-cli"
 version = "0.1.0"
+dependencies = [
+ "lattice-core",
+ "lattice-schema",
+ "lattice-storage",
+ "lattice-tx",
+ "latticedb",
+ "serde_json",
+]
 
 [[package]]
 name = "latticedb-tests"

@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-11-29 · Read this first after any restart, then continue from "Next".
+> Updated: 2026-11-30 · Read this first after any restart, then continue from "Next".
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -11,33 +11,41 @@
 ## Where we are
 
 M0–M2 tagged. M3 in progress under the re-cut order (MANIFEST §10 "Sequence re-cut",
-2026-11-28): core first, then listeners, external surfaces last.
+2026-11-28): core first, then listeners, external surfaces last. Second exception
+(2026-11-29): **T-322 runs before T-316**.
 
-- **T-313 kernel assembly — `review`** (committed `04342fd`, pushed).
-- **T-314 kernel read path — `review`** (committed and pushed after T-313).
-- **T-315 indices + `shared_key` cursor — `review`, COMMITTED through `15d9939`, not pushed** (owner
-  approved the research pass on 2026-11-29):
-  - `93ac4e0` T-315 as delivered (IndexDef views, `shared_key`, ED-33a fix).
-  - `d145317` DEC-09 (SGT-12.2 reworded; `kernel.index_rebuilt`) + DEC-10 (GUARD/MIRROR
-    evaluated at assertion and on every later input change — ED-34 fixed).
-  - `ce16c5f` one lazy reader per cursor: column cursors ride the `(node_id, k)` reader,
-    reader STATE lives in the cursor, a checkpoint re-seeks by binary search (ED-33).
-  - `ac3dfe8` + `b6e765a` grant/revoke-only schema txns skip the IndexDef rebuild (ED-35).
-  - `1765cfd` DEC-13/14 (SPEC-02 §12.13–14: read shapes, cursor kernels), T-321 opened
-    between T-318 and T-319.
-  - `c071813` AGENTS.md rule 8 made strict and project-wide (English only).
-  Whole workspace at `b6e765a`: **303 tests green, `cargo fmt --check` clean,
+- **T-313, T-314, T-315 — `review`**, committed and PUSHED (origin/main was 10 behind;
+  pushed 2026-11-30 with the DEC commit).
+- **T-316 rule-10 re-read — done** (BACKLOG SQ-07/22/25/26/31/55 researched; ED-36/37
+  recorded). Owner decided all six 2026-11-29: DECs in SPEC-03 §9.13–14, SPEC-02
+  §12.15–16, ARCH §4 + §12.1, MANIFEST §10, `docs/MODEL.md`; T-322 opened.
+- **T-322 Host database registry — `review`**: kernel single-writer lock
+  (`<db_dir>/LOCK`, ED-37), `latticedb::host` (`databases.toml`, ids never reissued,
+  Host lock), `latticedb-cli` skeleton + `database create|list|drop|status`
+  (`docs/CLI.md`). Tests: `single_writer` (4), `host_registry` (9), `database_cli` (4),
+  `grammar_golden` (9).
+- **T-316 full CLI — in progress.** Landed: the config completion (40 → 53 parameters;
+  `HostConfig → KernelOptions`; WPT-10.3 in kernel form). Remaining, in order:
+  (1) journal-bytes checkpoint trigger in the kernel; (2) the codec default chain with
+  zstd on (owner: inside T-316); (3) the secrets file + `user` verbs; (4) the command
+  registry (writes, reads, cursors, txn, watch, schema plan/apply/bundle/dump, script
+  mode) + Host binary `config validate|autodetect`; (5) acceptance e2e.
+- Workspace at the T-322 commit: **333 tests green, `cargo fmt --check` clean,
   `cargo clippy --workspace --all-targets -- -D warnings` clean.**
-  Tests: `lattice-tx` kernel_indices (8), shared_key_cursor (8), cursor_readers (3),
-  guard_arming (5).
 
-All three tasks wait for the Supervisor (deferred to the V1 gate).
-
-**Session lessons (2026-11-29, the hard way):** `timeout` takes SECONDS — never give a
+**Session lessons (2026-11-29, the hard way).** `timeout` takes SECONDS — never give a
 check more than it needs, and never pipe a long run through `rg | head` (nothing shows
 until the end). Every test drain loop is bounded now (a regression fails, it does not
 hang). A mutation that hangs a test IS a caught mutation — record it, do not re-run it.
 Gate a commit on clippy's exit status explicitly (`; rc=$?; if …`), not on a pipeline.
+
+**Session lessons (2026-11-30).** COMMIT a finished unit before mutating it for a
+mutation check — `git checkout <file>` as the "restore" wiped the uncommitted lock
+implementation once (re-applied). A concurrency test that passes once proves nothing:
+loop it (the `Host::open` races showed 4 in 20) — run the test BINARY in a loop, it is
+seconds. Never chain a manual CLI check after a build with `&&` and then rely on shell
+variables set in that chain: a failed build leaves them empty (`rm -rf $H` with an empty
+`H`). Guard: `rm -rf "${H:?}"`.
 
 ## Decided this session (2026-11-28)
 
@@ -67,22 +75,31 @@ record), SQ-31, SQ-07, SQ-32–33, SQ-04/05/10, and the M4/M5 rows.
 The next session reads the queue top-down and keeps deciding; every DEC goes into its SQ
 entry + the owning spec + `docs/MODEL.md`.
 
-## Next (in order = TASKS.md M3 ID order, one exception)
+## Next (in order = TASKS.md M3 ID order, two exceptions)
 
-1. **T-316 full CLI** (`latticedb-cli`, library mode) — rule-10 re-read first: ARCH §2,
-   §13; SPEC-02 §7–§10; SPEC-01 §16–§17; SPEC-03 §7. Its open queue rows need the owner's
-   decision before the parts they govern are built (researched recommendations next):
-   SQ-26 (checkpoint / merge policy), SQ-25 (zstd ON), SQ-22 (who creates subjects),
-   SQ-31 (CLI command set and output). ED-31 asks for `observability.log_dest` /
-   `log_format` in the config registry; SQ-33 adds the two `network` cursor-window
-   parameters (page rows / bytes). The CLI maps onto `lattice_tx::{Command, Read}` —
-   every cursor kind is `(node_id, k)`-ordered and shares one reader.
+1. **Finish T-316**, in this order (each its own commit, push after each):
+   (1) `KernelLimits.checkpoint_journal_bytes` + the trigger in `commit_unit`
+   (SPEC-03 §9.13) + a determinism test; (2) the codec default chain per SPEC-03 §5
+   as §9.14 reads it — frame stage decided after the value stage, Timestamp/Duration →
+   delta-of-delta, `zstd` feature on by default, `zstd_level`/`zstd_min_part_bytes`
+   threaded from config; SFT-5.2/5.3; (3) `lattice-wire` secrets file (parser +
+   writer + golden; SPEC-02 §12.15) + `user create|passwd|drop|list` + the three
+   `security.*` events; (4) the command registry in the CLI (`lattice_tx::{Command,
+   Read}` — every cursor kind is `(node_id, k)`-ordered; script mode with no control
+   flow) + Host binary `latticedb config validate|autodetect`; (5) acceptance on the
+   real binary: SGT-17.1–17.3, SGT-16.3, WPT-7.1/7.3/7.4, WPT-8.2, restart/replay
+   identity.
 2. T-317 / T-318 kernel semantics completion (DEC-06, DEC-07/08, journal time SPEC-03
    §9.12; T-317's lag path must honour DEC-10's arming rule) → **T-321 cursor kernels**
    (SPEC-02 §12.14) → T-319 listeners (wire re-pointed onto the kernel: `Selection`,
-   `AlignedBatch`, `window` / `budget` per §12.13) → T-320 WPT pass.
+   `AlignedBatch`, `window` / `budget` per §12.13; `database` in HELLO resolves through
+   the T-322 registry) → T-320 WPT pass.
 3. Later: T-406 Arrow payloads per §12.13; T-501 the per-op IndexDef rebuild with
-   evidence; BL-03 (a persisted index image) only if its trigger fires.
+   evidence and the background assembler (gives `merge_*` / `part_target_bytes` their
+   readers — ED-36); BL-03 (a persisted index image) only if its trigger fires.
+
+Open for the owner's eye (recorded, not blocking): the §9.14 reading of "temporal" =
+a Timestamp / Duration attribute, and bool → bit-pack with no frame stage (MODEL §4).
 
 ## T-313 notes (for whoever reviews or continues)
 
@@ -119,9 +136,8 @@ never advances (ED-16); wire command layer still placeholder-grade until T-319 (
 ## Environment facts
 
 - Repo `/home/sergey/dev/latticedb`, remote `origin` = SSH
-  `git@github.com:latticedb-io/latticedb.git`; `origin/main` = `7e5feaf`; `main` is 10
-  commits AHEAD of it at `15d9939` (T-315 + its follow-ups, DEC-13/14, AGENTS rule 8) —
-  all committed, NOT pushed. Push only when the owner asks.
+  `git@github.com:latticedb-io/latticedb.git`. The owner's standing instruction
+  (2026-11-30): commit each finished unit AND push — tags at milestones (rule 9).
 - `~/dev/sdk-kotlin` does not exist; `gh` is logged out (the owner creates remotes).
 - JDK 21 + 25 installed; Gradle 9.9.2 cached in `~/.gradle/wrapper/dists`; no
   `gradle`/`mvn`/`kotlinc` on PATH.

@@ -87,8 +87,8 @@ corrected 2026-11-28 from the crate manifests and test imports — Supervisor ve
 | T-313 | **Kernel assembly**: library-mode database — create/open/recover/checkpoint/close; write path validate → U-lock → sequencer → durable journal → apply → propagation → quiesce → watches; full fact set (structure incl. edges, attributes incl. row append, actions, schema txns, grants); multi-command txns | ARCH §5.1, §5.3, §8; SPEC-02 §5; SPEC-03 §1 (D2), §3, §6; SPEC-01 §9, §16 | WPT-5.2, WPT-7.1, WPT-7.3, WPT-7.4 (kernel forms); SGT-1.1, SGT-3.3, SGT-9.2, SGT-9.5 (kernel / journal forms); SFT-1.1 (kernel form: live = replay, 3 fresh copies); SFT-3.1; SFT-6.4 | T-104–T-110, T-202–T-208, T-310 | review (Supervisor, deferred to V1 gate) — tests: `lattice-tx` kernel_write_path, kernel_recovery, records_golden, parallel_confluence |
 | T-314 | **Kernel read path**: snapshot (epoch-consistent, at_epoch), node read, cursors over arrays/parts, blockers, history | ARCH §5.2; SPEC-02 §8; SPEC-01 §6 | WPT-8.1–8.4 (kernel forms); SGT-6.2; SFT-4.3 (kernel form) | T-313, T-206 | review (Supervisor, deferred to V1 gate) — tests: `lattice-tx` kernel_read_path |
 | T-315 | **Secondary indices + key-aligned cursor**: IndexDef views (by_state, attr_presence, set_presence) — rebuildable from the journal; index-backed cursor selectors replace T-314's scans; the `shared_key` key-aligned cursor (vectors sharing a node key fetched as records — `docs/MODEL.md` §5; parameters SQ-13) | SPEC-01 §6, §12; ARCH §5.2; SPEC-02 §8, §12.12 | SGT-12.1, SGT-12.2, SGT-6.1 (aligned form) | T-314, SQ-13 (decided: SPEC-02 §12.12) | review (Supervisor, deferred to V1 gate) — tests: `lattice-tx` kernel_indices, shared_key_cursor, cursor_readers, guard_arming |
-| T-322 | **Host database registry** (runs before T-316): a Host directory — `<host>/<key>/` per database + `databases.toml`; `database_id` assignment, never reissued; registry replaced by write → fsync → atomic rename under a Host lock; ONE writer per database (the kernel holds `<db_dir>/LOCK`); the CLI's database addressing (`--host <dir> --db <key>`) and `database create|list|drop|status` | P6; ARCH §4 (Host directory and registry); SPEC-03 §1–§2, §8; SPEC-01 §2 (key grammar) | registry: ids never reissued across create → drop → create; a crash between create and register leaves no registered ghost (reversed bytes of the registry never parse); concurrent Hosts under the lock lose no update; lock: a second open of one database is refused while the first keeps writing, a crashed writer's lock is gone; CLI-driven e2e on the real binary: two databases by key with distinct ids, writes land in the right one, drop, id not reissued | T-313 | in_progress (owner 2026-11-29) |
-| T-316 | **Full CLI** (`latticedb-cli`, library mode): admin ops + the SPEC-02 §7–§10 command registry + schema plan/apply + bundles; script mode; text + JSON Lines output (SPEC-02 §12.16). Carries the config completion it is the first consumer of: `observability.log_dest|log_format|log_rotation` (ED-31), the cursor window (DEC §12.13), the kernel limits as config + the journal-bytes checkpoint trigger (SPEC-03 §9.13), and the codec default chain with zstd on (SPEC-03 §9.14 — owner: inside T-316) | ARCH §2, §13; SPEC-02 §7–§10, §12.15–16; SPEC-01 §16–§17; SPEC-03 §5, §7, §9.13–14 | CLI-driven end-to-end on the real binary: SGT-17.1–17.3; SGT-16.3; WPT-7.1, WPT-7.3, WPT-7.4; WPT-8.2; restart/replay identity. Plus: SFT-5.2, SFT-5.3 (the default chain, zstd on); WPT-10.3 at config level for the new parameters; the checkpoint trigger fires at the configured journal size and never changes replay output (determinism oracle) | T-313, T-314, T-315, T-322 | pending |
+| T-322 | **Host database registry** (runs before T-316): a Host directory — `<host>/<key>/` per database + `databases.toml`; `database_id` assignment, never reissued; registry replaced by write → fsync → atomic rename under a Host lock; ONE writer per database (the kernel holds `<db_dir>/LOCK`); the CLI's database addressing (`--host <dir> --db <key>`) and `database create|list|drop|status` | P6; ARCH §4 (Host directory and registry); SPEC-03 §1–§2, §8; SPEC-01 §2 (key grammar) | registry: ids never reissued across create → drop → create; a crash between create and register leaves no registered ghost (reversed bytes of the registry never parse); concurrent Hosts under the lock lose no update; lock: a second open of one database is refused while the first keeps writing, a crashed writer's lock is gone; CLI-driven e2e on the real binary: two databases by key with distinct ids, writes land in the right one, drop, id not reissued | T-313 | review (Supervisor, deferred to V1 gate) — tests: `lattice-tx` single_writer (4), `latticedb` host_registry (9), `latticedb-cli` database_cli (4) + grammar_golden (9) |
+| T-316 | **Full CLI** (`latticedb-cli`, library mode): admin ops + the SPEC-02 §7–§10 command registry + schema plan/apply + bundles; script mode; text + JSON Lines output (SPEC-02 §12.16). Carries the config completion it is the first consumer of: `observability.log_dest|log_format|log_rotation` (ED-31), the cursor window (DEC §12.13), the kernel limits as config + the journal-bytes checkpoint trigger (SPEC-03 §9.13), and the codec default chain with zstd on (SPEC-03 §9.14 — owner: inside T-316) | ARCH §2, §13; SPEC-02 §7–§10, §12.15–16; SPEC-01 §16–§17; SPEC-03 §5, §7, §9.13–14 | CLI-driven end-to-end on the real binary: SGT-17.1–17.3; SGT-16.3; WPT-7.1, WPT-7.3, WPT-7.4; WPT-8.2; restart/replay identity. Plus: SFT-5.2, SFT-5.3 (the default chain, zstd on); WPT-10.3 at config level for the new parameters; the checkpoint trigger fires at the configured journal size and never changes replay output (determinism oracle) | T-313, T-314, T-315, T-322 | in_progress — config completion landed (commit `1166145`: 53 parameters, `HostConfig → KernelOptions`, WPT-10.3 kernel form); next: checkpoint trigger, codec chain, secrets file, the command registry |
 | T-317 | **Kernel semantics completion I — attributes & key axis**: enum/record lifecycle, sparse axis, monotone guard, predicate whitelist, tightening, replay across epochs | SPEC-01 §1, §3–§7, §13, §16 | SGT-4.1–4.3, 5.2, 5.4, 6.1, 6.3, 6.4, 7.1, 7.3, 13.1, 16.4, 16.5 | T-313, T-314 | pending |
 | T-318 | **Kernel semantics completion II — authorization, aggregation, graph edges**: R11 scope checks + grants, children_state aggregation, cross-graph dependency edges | SPEC-01 §13–§15; SPEC-02 §7 | SGT-13.4, 14.1–14.3, 15.1, 15.2; WPT-7.5 | T-317 | pending |
 | T-321 | **Cursor kernels**: `latest_per_node`, `top_k`, `aggregate` over the cursor batches the kernel already produces; `cells_head` maps onto `latest_per_node` | MANIFEST P14; ARCH §5.2; D-10.4; SPEC-02 §8, §12.14; SPEC-04 §4 | MCT-4.3 (kernel form); parity: `latest_per_node` = the last cell of a column cursor per node, `top_k`/`aggregate` = a fold over the drained cursor, on parts ⊕ staging and across a checkpoint | T-315 | pending — runs between T-318 and T-319 (ID-order exception, owner 2026-11-29) |
@@ -280,6 +280,54 @@ parameter; T-321 opened. Before DEC-09 the corrupt-bytes half of SGT-12.2 was op
 maintenance, the merge, the filters, the pushdown and the scope logic each fail at least
 one test; sources restored byte-identical afterwards. One check caught a weak test: the
 two-graph regression compared sets and hid the very duplicates it exists to catch.
+
+## T-322 delivery notes (2026-11-30)
+
+**A Host is a directory.** `<host>/<key>/` is one database (SPEC-03 §1 layout);
+`<host>/databases.toml` is the registry — a HOST file, so SPEC-03 §2's "the only
+mutable file" stays true inside every database. The registry is the id authority:
+`database_id` comes from `next_database_id`, which never reissues. Registry text is a
+pure function of its content (BTreeMap order, header first) and is replaced by write →
+fsync → atomic rename → fsync directory; bytes that are not a well-formed registry
+never load (reversed bytes, an id not below the counter, a path that leaves the Host,
+an unknown field — all refused by name, never repaired).
+
+**Order of the two mutations.** `CREATE DATABASE` reserves the id (registry write),
+creates the directory, registers it: a crash can leave an UNREGISTERED directory and a
+burned id — never a registered database that does not exist. `DROP DATABASE`
+unregisters first and removes the directory second, holding the database's own writer
+lock meanwhile. A database open in another writer is refused by name, not dropped.
+
+**One writer per database (ED-37, fixed).** Before T-322 nothing stopped a second
+process from opening a database: two writers would interleave frames with duplicate
+LSNs, which recovery refuses by design. The kernel now holds an exclusive advisory lock
+on `<db_dir>/LOCK` from create / open to close (`TxError::DatabaseLocked`); a crashed
+writer's lock dies with its file descriptor.
+
+**Two races the concurrency test caught in `Host::open`** (both fixed, then 0 failures
+in 300 runs): it garbage-collected `databases.toml.tmp` without the Host lock — deleting
+a temporary another process was writing — and its "registry absent? → scan for foreign
+content" was check-then-act, so a scan could see a database directory a concurrent
+FIRST create had just registered. Opening now changes nothing on disk; the stale
+temporary is collected under the lock and a scan that finds content re-checks for the
+registry once.
+
+**The CLI (`docs/CLI.md`).** `latticedb-cli [GLOBAL] database create|list|drop|status`,
+text and JSON Lines, exit 0/1/2/3 (SPEC-02 §12.16). One grammar module shared by command
+lines and script lines, golden-tested (SQ-55). The host config is explicit (`--profile`
+or `--config`): every kernel tunable comes from it, and a default profile would be a
+silent default.
+
+**Config completion, landed on the way (the CLI is its first consumer — ED-36).** 40 →
+53 parameters: the kernel limits (`storage.journal_max_segment_bytes`,
+`storage.journal_max_record_bytes`, `storage.reader_grace_s`,
+`engine.watch_buffer_events`, `engine.node_read_preview_cells`), the checkpoint trigger
+(`storage.checkpoint_journal_bytes`), the codec parameters (`storage.zstd_level`,
+`storage.zstd_min_part_bytes`), the cursor window (`network.cursor_window_rows|bytes`)
+and the log destination (`observability.log_dest|log_format|log_rotation`).
+`latticedb::kernel_options` is the one `HostConfig → KernelOptions` mapping. The
+trigger and the codec parameters are registered and validated; their readers land with
+the next T-316 commits.
 
 ## Model errata (2026-11-28, after the owner's review)
 
