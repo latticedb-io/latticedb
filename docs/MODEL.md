@@ -248,12 +248,38 @@ checkpoint makes a stream seek again.
 
 - The **timer wheel is the only clock**; wall-clock never enters a predicate or a stored
   byte (P8, SPEC-03 D4).
+- **Journal time is journaled** (SPEC-03 §9.12, DEC 2026-11-28). `ADVANCE_TIME {to_us}`
+  is monotone: at or before now is `NOT_MONOTONE` and appends nothing. One unit holds the
+  time record and every deadline it fired, as timer-authored `ACTION` records (actor
+  `timer`, subject `"timer"`, no payload); a deadline whose node left the from-state or
+  lacks its requirements is dropped, as the engine always dropped it. `ADVANCE_TIME`
+  never joins an explicit txn — time is a global fact — and a time unit that reaches the
+  live state makes an open txn's commit `ORDER_CONFLICT`.
+- **[D] The engine fires `on_deadline` by its own authority**, whatever actors that
+  transition declares (SPEC-01 §9: "the engine fires the `on_deadline` transition"); the
+  actor gate is for invocations.
+- **[D] A firing is state motion only today**: the declared effects of an engine-fired
+  transition (timer or guard) are not executed — **[O]** BACKLOG SQ-60, pinned by a test
+  until decided.
+- **[D] The Host clock**: journal time follows the Host's monotonic clock, one
+  `ADVANCE_TIME` per timer-wheel tick (`engine.timer_wheel_tick_ms` is the configured
+  interval; no new parameter). `to_us` = journal time at the clock's origin + monotonic
+  elapsed, so a reopen continues from the restored time and never moves back
+  (`latticedb::clock::JournalClock`; the loop that runs it is T-319's `serve`).
+- **[D] Recovery rebuilds time from the journal**: `logical_us` is the last
+  `ADVANCE_TIME` at or before the read epoch — before the checkpoint too, since the
+  journal is never truncated (ED-15/ED-16) — and a restored cell's `written_us` is the
+  time of the last `ADVANCE_TIME` before its LSN. `epoch_gte`, lag gates and deadlines
+  therefore read the same time after a restart. The wheel itself is still empty at open
+  (ED-15: timers armed before a restart are lost).
+- **[D] A deleted node's timers die with it**: a timer lives from entering a state, and
+  a dead node is in no state. `DEL_VERTEX` cancels them; a timer found on a dead node is
+  an invariant violation, never fired and never skipped.
+- One transition may carry **both** a lag and a deadline; the wheel indexes them apart.
 - "Epoch" means two things (ARCH §4): the **per-node** change counter, and the **global
   snapshot marker** used by consistent / time-travel reads.
-
-**[O]:** logical time has no journal record, so timer-fired actions cannot survive a
-restart yet (SQ-09, SQ-27). **Pinned:** the global marker is the COMMIT LSN of the last
-committed txn a read saw (SPEC-02 §12.10).
+- **[S] pinned:** the global marker is the COMMIT LSN of the last committed txn a read
+  saw (SPEC-02 §12.10).
 
 ## 8. Journal and transactions [S]
 
@@ -313,3 +339,7 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-202 engine | a record field's position = the digits at the end of its key | the spec: position = declaration order | SQ-17 |
 | T-313 vectors | first vector `k` = 0, chosen silently | not pinned by the contract | pinned as the right value: DEC-03 |
 | T-314 queue | advised first vector `k` = 1 | SPEC-03 §9.1 puts a vector's first element at k = 0 | corrected before any code followed it |
+| T-205 engine | an `on_deadline` transition was fired through the derived path's ACTOR gate — only engine-armed transitions could be its target | SPEC-01 §9: the engine fires the `on_deadline` transition, whatever its actors | fixed in T-317: `Machine::apply_journaled` routes engine authors to `fire_engine` (no gate); test `the_engine_fires_an_on_deadline_transition_whatever_actors_it_declares`; ED-38 |
+| T-205 engine | `advance_time` fired the deadlines of deleted nodes too (nothing cancelled a node's timers) | a timer lives from entering a state; a dead node is in no state (§9) | fixed in T-317: `DEL_VERTEX` cancels the node's timers; test `a_deleted_node_s_timers_die_with_it`; ED-38 |
+| T-205 wheel | one index slot per (node, transition) — a transition with BOTH a lag and a deadline could not arm the second | SPEC-01 §9: `timing: {lag_ms?, deadline_ms?, on_deadline?}` — both may be present | fixed in T-317: `TimerClass` in the index; test `a_transition_may_carry_both_a_lag_and_a_deadline`; ED-38 |
+| T-204/T-205 engine | an engine-fired transition executes no effects — state motion only | never written down: SPEC-01 §9 defines effects on the transition, not on who fires it | **not changed** — open: SQ-60; pinned by `a_deadline_fires_every_due_node_in_one_unit_as_state_motion_only` |

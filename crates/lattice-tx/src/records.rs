@@ -114,6 +114,12 @@ pub enum RecordData {
         subject: String,
         target: GrantTarget,
     },
+    /// `ADVANCE_TIME {to_us}` — journal time moves forward, never back
+    /// (SPEC-03 §9.12). Replay reproduces `logical_us`, so lag gates,
+    /// deadlines and `epoch_gte` read the same time after a restart.
+    AdvanceTime {
+        to_us: u64,
+    },
 }
 
 /// One journal record: its typed data (the kind follows from the data).
@@ -141,6 +147,7 @@ impl Record {
             SchemaTxn { .. } => RecordKind::SchemaTxn,
             Grant { .. } => RecordKind::Grant,
             Revoke { .. } => RecordKind::Revoke,
+            AdvanceTime { .. } => RecordKind::AdvanceTime,
         }
     }
 
@@ -253,6 +260,9 @@ impl Record {
                 subject: subject.clone(),
                 target: target.clone(),
             }])),
+            AdvanceTime { to_us } => {
+                out.extend_from_slice(&to_us.to_le_bytes());
+            }
         }
         out
     }
@@ -407,6 +417,10 @@ impl Record {
                         });
                     }
                 }
+            }
+            RecordKind::AdvanceTime => {
+                let to_us = r.u64()?;
+                RecordData::AdvanceTime { to_us }
             }
             // Framed by the journal itself; never carried as record content.
             RecordKind::BeginTxn | RecordKind::Commit => {

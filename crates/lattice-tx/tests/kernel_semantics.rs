@@ -12,7 +12,10 @@
 //! - the predicate whitelist (§13) and the journal-time form;
 //! - guarded evolution (§16): tightening binds future writes only — a
 //!   deprecated enum value, state or node type stops NEW use and touches
-//!   nothing that exists; R13 against live data; replay across epochs.
+//!   nothing that exists; R13 against live data; replay across epochs;
+//! - journal time (SPEC-03 §9.12): `ADVANCE_TIME` is monotone, a deadline
+//!   fires through the journal as a timer-authored `ACTION`, replay and a
+//!   checkpoint both reproduce `logical_us` and every cell's place on it.
 
 mod common;
 
@@ -22,8 +25,12 @@ use lattice_core::value::{RecordValue, Value};
 use lattice_schema::entities::*;
 use lattice_schema::key::Key;
 use lattice_schema::txn::SchemaOp;
+use lattice_storage::journal::{self, RecordKind};
 use lattice_tx::read::KeyScope;
-use lattice_tx::{AlignedCell, Command, Kernel, KernelError, Read, ReadReply, Reply, Row, codes};
+use lattice_tx::{
+    AlignedCell, Command, Kernel, KernelError, Read, ReadReply, Record, RecordData, Reply, Row,
+    codes,
+};
 
 type Refusal = Result<Reply, KernelError>;
 
@@ -1040,6 +1047,9 @@ fn r13_a_state_a_live_node_occupies_cannot_be_removed() {
         &["occupied by 1 node"],
     );
     action(&mut kernel, task, "fail").expect("the node leaves `running`");
+    // No node occupies it now — but state codes are declaration-order
+    // indices (ED-19): `running` is not the last state of its model, so
+    // removing it would re-type every node in `done` or `failed`.
     refused(
         schema(
             &mut kernel,
@@ -1049,7 +1059,7 @@ fn r13_a_state_a_live_node_occupies_cannot_be_removed() {
             }],
         ),
         codes::R13_IN_USE,
-        &["transition `start`", "transition `fail`"],
+        &["R13_INDEX_STABILITY", "not the last declared state"],
     );
     kernel.close().expect("close");
 }
@@ -1556,4 +1566,1140 @@ fn dec_07_an_attribute_is_deprecated_then_removed() {
             .contains(&key("estimate"))
     );
     reopened.close().expect("close");
+}
+
+// -- SPEC-01 §19 DEC-06: required, default, write_scope, payload_type -------
+
+/// A set holding `attrs`, attached to `task` — the way a new attribute
+/// reaches a live type.
+fn attach(set: &str, attrs: &[AttributeDef]) -> Vec<SchemaOp> {
+    let mut ops = vec![SchemaOp::CreateAttributeSet(AttributeSet {
+        key: key(set),
+        kind: SetKind::ScalarSet,
+        members: attrs.iter().map(|a| a.key.clone()).collect(),
+        write_scope: None,
+    })];
+    ops.push(SchemaOp::AlterNodeType {
+        type_key: key("task"),
+        add_sets: vec![key(set)],
+        remove_sets: vec![],
+    });
+    ops
+}
+
+/// SGT-5.2: a declared default is what a read returns for an absent cell —
+/// in NODE_READ and in SNAPSHOT — and nothing is stored for it: the state
+/// digest does not move, the row carries no LSN, a reopen answers the same.
+/// A cell that exists wins over the default.
+#[test]
+fn sgt_5_2_a_declared_default_is_returned_for_an_absent_cell_and_never_stored() {
+    let dir = test_dir("sgt-5-2");
+    let mut kernel = Kernel::create(&dir, 1, options()).expect("create database");
+    schema(&mut kernel, schema_ops()).expect("fixture");
+    let with_default = AttributeDef {
+        key: key("triage"),
+        attr_type: AttrType::Enum(key("prio")),
+        required: false,
+        default: Some(Value::Enum(0)),
+        codec_override: None,
+        monotonicity: Monotonicity::None,
+        write_scope: None,
+    };
+    let mut ops = vec![SchemaOp::CreateAttribute(with_default.clone())];
+    ops.extend(attach("task_triage", &[with_default]));
+    schema(&mut kernel, ops).expect("a defaulted attribute on `task`");
+    let project = create(&mut kernel, "project", None, vec![]);
+    let bare = create(
+        &mut kernel,
+        "task",
+        Some(project),
+        vec![("title", string("no triage"))],
+    );
+    let full = create(
+        &mut kernel,
+        "task",
+        Some(project),
+        vec![("title", string("own triage")), ("triage", Value::Enum(1))],
+    );
+
+    let before = digest(kernel.state());
+    let view = node_view(&mut kernel, bare);
+    assert_eq!(
+        scalar(&view, "triage"),
+        &Value::Enum(0),
+        "the default comes back"
+    );
+    let view = node_view(&mut kernel, full);
+    assert_eq!(
+        scalar(&view, "triage"),
+        &Value::Enum(1),
+        "a stored cell wins"
+    );
+    let project_view = node_view(&mut kernel, project);
+    assert!(
+        project_view
+            .scalars
+            .iter()
+            .all(|(k, _)| k != &key("triage")),
+        "the attribute is not part of `project` — no default there"
+    );
+
+    let reply = kernel
+        .read(
+            0,
+            &Read::Snapshot {
+                graph: None,
+                subtree: None,
+                at_epoch: None,
+            },
+        )
+        .expect("snapshot");
+    let ReadReply::Snapshot(view) = reply else {
+        panic!("expected a snapshot");
+    };
+    let triage: Vec<&lattice_tx::CellRow> = view
+        .scalars
+        .iter()
+        .filter(|c| c.attr.0 == compiled_id(&kernel, "triage"))
+        .collect();
+    assert_eq!(triage.len(), 2, "one row per task that has the attribute");
+    let (bare_row, full_row) = (
+        triage.iter().find(|c| c.node == bare.0).expect("bare"),
+        triage.iter().find(|c| c.node == full.0).expect("full"),
+    );
+    assert_eq!(
+        (bare_row.lsn, &bare_row.value),
+        (0, &Value::Enum(0)),
+        "lsn 0 = a default, no write"
+    );
+    assert!(full_row.lsn > 0, "a stored cell carries its LSN");
+    assert_eq!(digest(kernel.state()), before, "a read stores nothing");
+
+    kernel.close().expect("close");
+    let mut reopened = Kernel::open(&dir, options()).expect("reopen").0;
+    assert_eq!(
+        scalar(&node_view(&mut reopened, bare), "triage"),
+        &Value::Enum(0)
+    );
+    reopened.close().expect("close");
+}
+
+fn compiled_id(kernel: &Kernel, attr: &str) -> u16 {
+    kernel
+        .state()
+        .schema
+        .attr_id_lineage()
+        .get(&key(attr))
+        .expect("id")
+        .0
+}
+
+/// DEC-06: a default must conform to the attribute's type — asked where the
+/// validators are, at the schema commit; the catalog does not move.
+#[test]
+fn dec_06_a_default_must_conform_to_its_type() {
+    let (mut kernel, _dir) = open_fixture("dec-06-default");
+    let before = epoch(&kernel);
+    refused(
+        schema(
+            &mut kernel,
+            vec![SchemaOp::CreateAttribute(AttributeDef {
+                key: key("bad"),
+                attr_type: AttrType::Scalar(ScalarType::I64),
+                required: false,
+                default: Some(string("not a number")),
+                codec_override: None,
+                monotonicity: Monotonicity::None,
+                write_scope: None,
+            })],
+        ),
+        codes::SCHEMA,
+        &["default of attribute `bad` does not conform"],
+    );
+    refused(
+        schema(
+            &mut kernel,
+            vec![SchemaOp::CreateAttribute(AttributeDef {
+                key: key("bad_enum"),
+                attr_type: AttrType::Enum(key("prio")),
+                required: false,
+                default: Some(Value::Enum(9)),
+                codec_override: None,
+                monotonicity: Monotonicity::None,
+                write_scope: None,
+            })],
+        ),
+        codes::SCHEMA,
+        &["default of attribute `bad_enum` does not conform"],
+    );
+    assert_eq!(epoch(&kernel), before);
+    schema(
+        &mut kernel,
+        vec![SchemaOp::CreateAttribute(AttributeDef {
+            key: key("good"),
+            attr_type: AttrType::Scalar(ScalarType::Decimal {
+                precision: 10,
+                scale: 2,
+            }),
+            required: false,
+            default: Some(Value::Decimal(
+                lattice_core::value::Decimal::new(0, 10, 2).expect("zero"),
+            )),
+            codec_override: None,
+            monotonicity: Monotonicity::None,
+            write_scope: None,
+        })],
+    )
+    .expect("a conforming default");
+    kernel.close().expect("close");
+}
+
+/// DEC-06: `required` means "has a value before the node leaves its initial
+/// state" — asked on the way out, never at creation.
+#[test]
+fn dec_06_required_means_a_value_before_leaving_the_initial_state() {
+    let (mut kernel, _dir) = open_fixture("dec-06-required");
+    let ticket = AttributeDef {
+        key: key("ticket"),
+        attr_type: AttrType::Scalar(ScalarType::String),
+        required: true,
+        default: None,
+        codec_override: None,
+        monotonicity: Monotonicity::None,
+        write_scope: None,
+    };
+    let mut ops = vec![SchemaOp::CreateAttribute(ticket.clone())];
+    ops.extend(attach("task_ticket", &[ticket]));
+    schema(&mut kernel, ops).expect("a required attribute on `task`");
+    let project = create(&mut kernel, "project", None, vec![]);
+    let task = create(
+        &mut kernel,
+        "task",
+        Some(project),
+        vec![("title", string("unticketed"))],
+    );
+    refused(
+        action(&mut kernel, task, "start"),
+        codes::REQUIREMENTS_UNMET,
+        &[
+            "required attributes without a value: ticket",
+            "may not leave `open`",
+        ],
+    );
+    set(&mut kernel, task, "ticket", string("INC-1")).expect("the value arrives");
+    action(&mut kernel, task, "start").expect("open → running");
+    // A project is not of the type that carries the attribute: unaffected.
+    set(&mut kernel, project, "title", string("P2")).expect("other nodes are untouched");
+    kernel.close().expect("close");
+}
+
+/// DEC-06: an action payload must conform to the transition's `payload_type`.
+#[test]
+fn dec_06_an_action_payload_must_conform_to_the_declared_type() {
+    let (mut kernel, _dir) = open_fixture("dec-06-payload");
+    schema(
+        &mut kernel,
+        vec![SchemaOp::AddTransition(
+            Transition::new(
+                key("log_call"),
+                key("task_flow"),
+                key("open"),
+                key("running"),
+                Vec::new(),
+                vec![ActorClass::Human],
+                Some(key("evidence")),
+                TransitionTiming::default(),
+                Vec::new(),
+            )
+            .expect("shape"),
+        )],
+    )
+    .expect("a transition with a payload type");
+    let project = create(&mut kernel, "project", None, vec![]);
+    let task = create(&mut kernel, "task", Some(project), vec![]);
+    let act = |kernel: &mut Kernel, payload: Option<Value>| {
+        kernel.execute(
+            0,
+            &subject(),
+            &Command::Action {
+                node: task,
+                transition: key("log_call"),
+                actor: ActorClass::Human,
+                payload,
+            },
+        )
+    };
+    refused(
+        act(&mut kernel, Some(string("just a string"))),
+        codes::SCHEMA,
+        &[
+            "takes a payload of record `evidence`",
+            "f0:Scalar(I64)",
+            "does not conform",
+        ],
+    );
+    refused(
+        act(
+            &mut kernel,
+            Some(record(&[(0, string("a string where an i64 belongs"))])),
+        ),
+        codes::SCHEMA,
+        &["does not conform"],
+    );
+    act(
+        &mut kernel,
+        Some(record(&[(0, Value::I64(1)), (1, string("ok"))])),
+    )
+    .expect("a conforming payload");
+    let other = create(&mut kernel, "task", Some(project), vec![]);
+    kernel
+        .execute(
+            0,
+            &subject(),
+            &Command::Action {
+                node: other,
+                transition: key("log_call"),
+                actor: ActorClass::Human,
+                payload: None,
+            },
+        )
+        .expect("an absent payload is allowed");
+    kernel.close().expect("close");
+}
+
+/// DEC-06: `write_scope` names one of the five kernel scopes and nothing else.
+#[test]
+fn dec_06_write_scope_names_a_kernel_scope() {
+    let (mut kernel, _dir) = open_fixture("dec-06-scope");
+    let with_scope = |scope: &str| AttributeDef {
+        key: key("scoped"),
+        attr_type: AttrType::Scalar(ScalarType::I64),
+        required: false,
+        default: None,
+        codec_override: None,
+        monotonicity: Monotonicity::None,
+        write_scope: Some(scope.to_string()),
+    };
+    let before = epoch(&kernel);
+    refused(
+        schema(
+            &mut kernel,
+            vec![SchemaOp::CreateAttribute(with_scope("root"))],
+        ),
+        codes::SCHEMA,
+        &["write_scope `root`", "not a kernel scope", "invoke_action"],
+    );
+    assert_eq!(epoch(&kernel), before);
+    schema(
+        &mut kernel,
+        vec![SchemaOp::CreateAttribute(with_scope("administer"))],
+    )
+    .expect("a kernel scope is accepted");
+    refused(
+        schema(
+            &mut kernel,
+            vec![SchemaOp::CreateAttributeSet(AttributeSet {
+                key: key("scoped_set"),
+                kind: SetKind::ScalarSet,
+                members: vec![key("scoped")],
+                write_scope: Some("superuser".into()),
+            })],
+        ),
+        codes::SCHEMA,
+        &["`scoped_set` declares write_scope `superuser`"],
+    );
+    kernel.close().expect("close");
+}
+
+/// ED-17: a spawn effect creates a child under a node of the declared parent
+/// type — the compiler refuses a transition no type of its model can host,
+/// and a type-shared transition is checked against the acting node's type.
+#[test]
+fn ed_17_a_spawn_lands_under_the_declared_parent_type() {
+    let (mut kernel, _dir) = open_fixture("ed-17");
+    // The fixture's `spawn_sub` spawns a `subtask`, whose parent type is
+    // `task`; `project` uses the same model but is not that parent. The
+    // transition compiled because a `task` can host it…
+    let project = create(&mut kernel, "project", None, vec![]);
+    // …but acting on a `project` is a containment error at the sequencing point.
+    refused(
+        action(&mut kernel, project, "spawn_sub"),
+        codes::CONTAINMENT,
+        &["type `subtask` requires parent type `task`"],
+    );
+    let task = create(&mut kernel, "task", Some(project), vec![]);
+    match action(&mut kernel, task, "spawn_sub").expect("the spawn lands") {
+        Reply::Action { spawned, .. } => assert_eq!(spawned.len(), 1, "one child under the task"),
+        other => panic!("expected an action reply, got {other:?}"),
+    }
+
+    // A root type can be spawned by nobody; a type no node of the model
+    // parents can be spawned by this transition either.
+    for (instance_of, needles) in [
+        ("project", &["a root type"][..]),
+        (
+            "sealed_task",
+            &[
+                "whose parent type is `project`",
+                "no node type of its model",
+            ][..],
+        ),
+    ] {
+        refused(
+            schema(
+                &mut kernel,
+                vec![SchemaOp::AddTransition(
+                    Transition::new(
+                        key(&format!("spawn_{instance_of}")),
+                        key("sub_flow"),
+                        key("live"),
+                        key("live"),
+                        Vec::new(),
+                        vec![ActorClass::Human],
+                        None,
+                        TransitionTiming::default(),
+                        vec![Effect::Spawn {
+                            instance_of: key(instance_of),
+                        }],
+                    )
+                    .expect("shape"),
+                )],
+            ),
+            codes::SCHEMA,
+            needles,
+        );
+    }
+    kernel.close().expect("close");
+}
+
+/// ED-19: state codes are declaration-order indices, so only the LAST state
+/// of a model can ever be removed — removing an earlier one would re-type
+/// every node in a later state.
+#[test]
+fn ed_19_only_the_last_state_of_a_model_can_be_removed() {
+    let (mut kernel, _dir) = open_fixture("ed-19");
+    schema(
+        &mut kernel,
+        vec![
+            SchemaOp::DeprecateState {
+                model_key: key("task_flow"),
+                state_key: key("done"),
+            },
+            SchemaOp::DeprecateState {
+                model_key: key("task_flow"),
+                state_key: key("failed"),
+            },
+        ],
+    )
+    .expect("deprecate the two terminal states");
+    refused(
+        schema(
+            &mut kernel,
+            vec![SchemaOp::RemoveState {
+                model_key: key("task_flow"),
+                state_key: key("done"),
+            }],
+        ),
+        codes::R13_IN_USE,
+        &["R13_INDEX_STABILITY", "not the last declared state"],
+    );
+    // The last one is removable once nothing names it: `fail` does — so the
+    // catalog reference is the blocker, not the code.
+    refused(
+        schema(
+            &mut kernel,
+            vec![SchemaOp::RemoveState {
+                model_key: key("task_flow"),
+                state_key: key("failed"),
+            }],
+        ),
+        codes::R13_IN_USE,
+        &["transition `fail`"],
+    );
+    kernel.close().expect("close");
+}
+
+// -- SPEC-03 §9.12: journal time ----------------------------------------------
+
+/// Argument count mirrors the SPEC-01 §9 entity shape, like
+/// `Transition::new` — a documented exception to the 7-arg lint.
+#[allow(clippy::too_many_arguments)]
+fn timed_op(
+    k: &str,
+    model: &str,
+    from: &str,
+    to: &str,
+    requirements: Vec<&str>,
+    actors: Vec<ActorClass>,
+    timing: TransitionTiming,
+    effects: Vec<Effect>,
+) -> SchemaOp {
+    SchemaOp::AddTransition(
+        Transition::new(
+            key(k),
+            key(model),
+            key(from),
+            key(to),
+            requirements.into_iter().map(key).collect(),
+            actors,
+            None,
+            timing,
+            effects,
+        )
+        .expect("shape"),
+    )
+}
+
+fn within(deadline_ms: u64, on_deadline: &str) -> TransitionTiming {
+    TransitionTiming {
+        lag_ms: None,
+        deadline_ms: Some(deadline_ms),
+        on_deadline: Some(key(on_deadline)),
+    }
+}
+
+/// Timed additions to the fixture:
+/// - `stale`: `title` is 100 ms old in journal time (`epoch_gte`);
+/// - `hold_flow`: `sweep` (Human) needs `stale` — no timers at all (a
+///   finalizing model needs both terminals, hence `drop_hold`);
+/// - `order_flow`: `approve` (Human) within 100 ms of `pending`, else the
+///   engine fires `expire` (engine-only);
+/// - `task_flow`: `start_review` (Human) within 100 ms of `open`, else the
+///   engine fires `escalate` — to `running`, with a `subtask` spawned
+///   (parent type `task`); a re-run instance keeps ranks strictly forward
+///   (SGT-8.4), so a deadline never lands in a terminal a later state shares.
+///   The spawn is declared, not executed: BACKLOG SQ-60.
+fn timed_ops() -> Vec<SchemaOp> {
+    vec![
+        SchemaOp::CreateRule(NamedRule {
+            key: key("stale"),
+            form: PredicateForm::EpochGte {
+                attr: key("title"),
+                age_us: 100_000,
+            },
+        }),
+        SchemaOp::CreateStateModel(
+            StateModel::new(
+                key("hold_flow"),
+                ModelClass::Finalizing,
+                vec![
+                    state("held", "Held", false, false),
+                    state("swept", "Swept", true, false),
+                    state("dropped", "Dropped", false, true),
+                ],
+                key("held"),
+            )
+            .unwrap(),
+        ),
+        SchemaOp::CreateNodeType(NodeType {
+            key: key("hold"),
+            display_name: "Hold".into(),
+            parent_type: None,
+            state_model: key("hold_flow"),
+            attribute_sets: vec![key("task_meta")],
+            key_type: key("ordinal"),
+            state_locks: vec![],
+        }),
+        timed_op(
+            "sweep",
+            "hold_flow",
+            "held",
+            "swept",
+            vec!["stale"],
+            vec![ActorClass::Human],
+            TransitionTiming::default(),
+            vec![],
+        ),
+        timed_op(
+            "drop_hold",
+            "hold_flow",
+            "held",
+            "dropped",
+            vec![],
+            vec![ActorClass::Human],
+            TransitionTiming::default(),
+            vec![],
+        ),
+        SchemaOp::CreateStateModel(
+            StateModel::new(
+                key("order_flow"),
+                ModelClass::Finalizing,
+                vec![
+                    state("pending", "Pending", false, false),
+                    state("approved", "Approved", true, false),
+                    state("expired", "Expired", false, true),
+                ],
+                key("pending"),
+            )
+            .unwrap(),
+        ),
+        SchemaOp::CreateNodeType(NodeType {
+            key: key("order"),
+            display_name: "Order".into(),
+            parent_type: None,
+            state_model: key("order_flow"),
+            attribute_sets: vec![key("task_meta")],
+            key_type: key("ordinal"),
+            state_locks: vec![],
+        }),
+        timed_op(
+            "approve",
+            "order_flow",
+            "pending",
+            "approved",
+            vec![],
+            vec![ActorClass::Human],
+            within(100, "expire"),
+            vec![],
+        ),
+        timed_op(
+            "expire",
+            "order_flow",
+            "pending",
+            "expired",
+            vec![],
+            vec![],
+            TransitionTiming::default(),
+            vec![],
+        ),
+        timed_op(
+            "start_review",
+            "task_flow",
+            "open",
+            "running",
+            vec![],
+            vec![ActorClass::Human],
+            within(100, "escalate"),
+            vec![],
+        ),
+        timed_op(
+            "escalate",
+            "task_flow",
+            "open",
+            "running",
+            vec![],
+            vec![],
+            TransitionTiming::default(),
+            vec![Effect::Spawn {
+                instance_of: key("subtask"),
+            }],
+        ),
+    ]
+}
+
+fn open_timed(name: &str) -> (Kernel, std::path::PathBuf) {
+    let (mut kernel, dir) = open_fixture(name);
+    schema(&mut kernel, timed_ops()).expect("timed schema");
+    (kernel, dir)
+}
+
+fn advance(kernel: &mut Kernel, to_us: u64) -> Refusal {
+    kernel.execute(0, &subject(), &Command::AdvanceTime { to_us })
+}
+
+fn state_key(kernel: &Kernel, node: NodeId) -> String {
+    kernel
+        .state()
+        .machine()
+        .state_key_of(node)
+        .expect("the node has a state")
+        .to_string()
+}
+
+/// Committed txns of a database directory, in journal order: the decoded
+/// records of each (the COMMIT frame excluded).
+fn journal_units(dir: &std::path::Path) -> Vec<Vec<RecordData>> {
+    let mut out = Vec::new();
+    journal::recover(&dir.join("journal"), |txn| {
+        out.push(
+            txn.records
+                .iter()
+                .filter(|r| r.kind != RecordKind::Commit)
+                .map(|r| {
+                    Record::decode(r.kind, &r.payload)
+                        .expect("record decodes")
+                        .data
+                })
+                .collect(),
+        );
+    })
+    .expect("journal recovers");
+    out
+}
+
+fn kinds(unit: &[RecordData]) -> Vec<RecordKind> {
+    unit.iter().map(|d| Record::new(d.clone()).kind()).collect()
+}
+
+#[test]
+fn sgt_9_3_kernel_a_deadline_fires_through_the_journal_as_a_timer_authored_action() {
+    let (mut kernel, dir) = open_timed("jt-9-3");
+    let order = create(&mut kernel, "order", None, vec![]);
+    assert_eq!(kernel.logical_us(), 0, "journal time starts at 0");
+    assert_eq!(state_key(&kernel, order), "pending");
+
+    // Before the deadline nothing fires, and the reply says so.
+    let units_before = journal_units(&dir).len();
+    match advance(&mut kernel, 50_000).expect("advance") {
+        Reply::Advanced { to_us, fired } => {
+            assert_eq!(to_us, 50_000);
+            assert!(fired.is_empty(), "nothing is due at 50 ms: {fired:?}");
+        }
+        other => panic!("expected an Advanced reply, got {other:?}"),
+    }
+    assert_eq!(state_key(&kernel, order), "pending");
+    assert_eq!(kernel.logical_us(), 50_000);
+    let units = journal_units(&dir);
+    assert_eq!(units.len(), units_before + 1, "one unit per advance");
+    assert_eq!(kinds(&units[units_before]), [RecordKind::AdvanceTime]);
+
+    // Past the deadline the engine fires `expire` — ONE unit holding the
+    // time record and the timer-authored ACTION.
+    match advance(&mut kernel, 200_000).expect("advance") {
+        Reply::Advanced { to_us, fired } => {
+            assert_eq!(to_us, 200_000);
+            assert_eq!(fired, vec![(order, key("expire"))]);
+        }
+        other => panic!("expected an Advanced reply, got {other:?}"),
+    }
+    assert_eq!(state_key(&kernel, order), "expired");
+    assert_eq!(kernel.logical_us(), 200_000);
+    let units = journal_units(&dir);
+    let unit = units.last().expect("the unit");
+    assert_eq!(kinds(unit), [RecordKind::AdvanceTime, RecordKind::Action]);
+    assert_eq!(unit[0], RecordData::AdvanceTime { to_us: 200_000 });
+    assert_eq!(
+        unit[1],
+        RecordData::Action {
+            node: order.0,
+            transition: key("expire"),
+            actor: ActorClass::Timer,
+            subject: String::from("timer"),
+            payload: None,
+            from: key("pending"),
+            to: key("expired"),
+        }
+    );
+
+    // The original transition is now rejected: the from-state was left.
+    refused(
+        action(&mut kernel, order, "approve"),
+        codes::ORDER_CONFLICT,
+        &[],
+    );
+    kernel.close().expect("close");
+}
+
+#[test]
+fn journal_time_is_monotone_and_a_refusal_appends_nothing() {
+    let (mut kernel, dir) = open_timed("jt-monotone");
+    advance(&mut kernel, 1_000).expect("the first advance");
+    let lsn = kernel.last_lsn();
+    let units = journal_units(&dir).len();
+    for to_us in [1_000u64, 999, 0] {
+        let err = advance(&mut kernel, to_us).expect_err("journal time never goes backwards");
+        assert_eq!(err.code, codes::NOT_MONOTONE, "{err}");
+        assert!(
+            format!("{} {}", err.hint, err.detail).contains("never goes backwards"),
+            "the message says why: {err}"
+        );
+    }
+    assert_eq!(kernel.logical_us(), 1_000, "a refusal moves nothing");
+    assert_eq!(kernel.last_lsn(), lsn, "and consumes no LSN");
+    assert_eq!(journal_units(&dir).len(), units, "and appends no unit");
+    kernel.close().expect("close");
+}
+
+/// One transition may carry BOTH timers (SPEC-01 §9): the lag gates its
+/// invocation, the deadline fires `on_deadline` if it was not invoked in
+/// time. The wheel keeps the two apart.
+#[test]
+fn a_transition_may_carry_both_a_lag_and_a_deadline() {
+    let (mut kernel, _dir) = open_timed("jt-both");
+    schema(
+        &mut kernel,
+        vec![timed_op(
+            "settle",
+            "order_flow",
+            "pending",
+            "approved",
+            vec![],
+            vec![ActorClass::Human],
+            TransitionTiming {
+                lag_ms: Some(50),
+                deadline_ms: Some(100),
+                on_deadline: Some(key("expire")),
+            },
+            vec![],
+        )],
+    )
+    .expect("a transition with a lag and a deadline");
+    let early = create(&mut kernel, "order", None, vec![]);
+    // Both timers are armed on entering `pending`.
+    assert!(
+        kernel
+            .state()
+            .machine()
+            .wheel
+            .deadline_armed(early, &key("settle")),
+        "the deadline is armed beside the lag"
+    );
+    // Before the lag: not invokable.
+    advance(&mut kernel, 49_000).expect("advance");
+    refused(
+        action(&mut kernel, early, "settle"),
+        codes::ORDER_CONFLICT,
+        &["lag 50 ms not elapsed"],
+    );
+    // After the lag, before the deadline: invokable.
+    advance(&mut kernel, 60_000).expect("advance");
+    assert!(matches!(
+        action(&mut kernel, early, "settle").expect("in the window"),
+        Reply::Action { .. }
+    ));
+    assert_eq!(state_key(&kernel, early), "approved");
+    // A second order misses the window: at 100 ms the deadline fires.
+    let late = create(&mut kernel, "order", None, vec![]);
+    match advance(&mut kernel, 200_000).expect("advance") {
+        Reply::Advanced { fired, .. } => {
+            assert_eq!(
+                fired,
+                vec![(late, key("expire"))],
+                "`early` left `pending`: dropped"
+            )
+        }
+        other => panic!("expected an Advanced reply, got {other:?}"),
+    }
+    assert_eq!(state_key(&kernel, late), "expired");
+    kernel.close().expect("close");
+}
+
+#[test]
+fn a_deadline_whose_transition_fired_in_time_is_dropped() {
+    let (mut kernel, dir) = open_timed("jt-in-time");
+    let order = create(&mut kernel, "order", None, vec![]);
+    advance(&mut kernel, 50_000).expect("advance");
+    assert!(matches!(
+        action(&mut kernel, order, "approve").expect("approved in time"),
+        Reply::Action { .. }
+    ));
+    assert_eq!(state_key(&kernel, order), "approved");
+
+    // Past expiry the deadline pops, but `expire` is dropped: the node is
+    // not in `pending`. The unit holds the time record alone.
+    match advance(&mut kernel, 200_000).expect("advance") {
+        Reply::Advanced { fired, .. } => assert!(fired.is_empty(), "dropped: {fired:?}"),
+        other => panic!("expected an Advanced reply, got {other:?}"),
+    }
+    assert_eq!(state_key(&kernel, order), "approved");
+    let units = journal_units(&dir);
+    assert_eq!(
+        kinds(units.last().expect("the unit")),
+        [RecordKind::AdvanceTime]
+    );
+    refused(
+        action(&mut kernel, order, "approve"),
+        codes::ORDER_CONFLICT,
+        &[],
+    );
+    kernel.close().expect("close");
+}
+
+#[test]
+fn the_engine_fires_an_on_deadline_transition_whatever_actors_it_declares() {
+    let (mut kernel, _dir) = open_timed("jt-actors");
+    // `mark_expired` is a transition users may invoke too; as an
+    // `on_deadline` the engine still fires it by its own authority
+    // (SPEC-01 §9). It is due at 50 ms, `approve`'s at 100 ms.
+    schema(
+        &mut kernel,
+        vec![
+            timed_op(
+                "mark_expired",
+                "order_flow",
+                "pending",
+                "expired",
+                vec![],
+                vec![ActorClass::Human],
+                TransitionTiming::default(),
+                vec![],
+            ),
+            timed_op(
+                "renew",
+                "order_flow",
+                "pending",
+                "approved",
+                vec![],
+                vec![ActorClass::Human],
+                within(50, "mark_expired"),
+                vec![],
+            ),
+        ],
+    )
+    .expect("a deadline whose on_deadline users may also invoke");
+    let order = create(&mut kernel, "order", None, vec![]);
+    match advance(&mut kernel, 60_000).expect("advance") {
+        Reply::Advanced { fired, .. } => {
+            assert_eq!(
+                fired,
+                vec![(order, key("mark_expired"))],
+                "the 50 ms deadline"
+            )
+        }
+        other => panic!("expected an Advanced reply, got {other:?}"),
+    }
+    assert_eq!(state_key(&kernel, order), "expired");
+    // `approve`'s deadline pops later and is dropped: the node moved on.
+    match advance(&mut kernel, 200_000).expect("advance") {
+        Reply::Advanced { fired, .. } => assert!(fired.is_empty(), "{fired:?}"),
+        other => panic!("expected an Advanced reply, got {other:?}"),
+    }
+    assert_eq!(state_key(&kernel, order), "expired");
+    kernel.close().expect("close");
+}
+
+#[test]
+fn a_deleted_node_s_timers_die_with_it() {
+    let (mut kernel, dir) = open_timed("jt-dead");
+    let order = create(&mut kernel, "order", None, vec![]);
+    let armed = |kernel: &Kernel| {
+        kernel
+            .state()
+            .machine()
+            .wheel
+            .deadline_armed(order, &key("approve"))
+    };
+    assert!(armed(&kernel), "armed on entering `pending`");
+    kernel
+        .execute(
+            0,
+            &subject(),
+            &Command::DeleteNode {
+                node: order,
+                cascade: true,
+            },
+        )
+        .expect("delete");
+    assert!(
+        !armed(&kernel),
+        "the wheel lets go of a deleted node's timers"
+    );
+    match advance(&mut kernel, 200_000).expect("advance") {
+        Reply::Advanced { fired, .. } => {
+            assert!(
+                fired.is_empty(),
+                "a dead node's deadline does not fire: {fired:?}"
+            )
+        }
+        other => panic!("expected an Advanced reply, got {other:?}"),
+    }
+    let units = journal_units(&dir);
+    assert_eq!(
+        units.last().expect("the unit"),
+        &[RecordData::AdvanceTime { to_us: 200_000 }],
+        "the unit holds the time record alone"
+    );
+    kernel.close().expect("close");
+    let reopened = Kernel::open(&dir, options()).expect("reopen").0;
+    assert_eq!(reopened.logical_us(), 200_000, "replay agrees");
+    reopened.close().expect("close");
+}
+
+/// What the code does today, pinned so it cannot drift silently: the
+/// engine's derived path fires a transition as STATE MOTION ONLY — the
+/// declared effects of an engine-fired transition are not executed
+/// (BACKLOG SQ-60; the same holds for guard-fired transitions). When that
+/// question is decided this test changes with it, and a timer-fired spawn
+/// must then meet ED-17 containment like any other.
+#[test]
+fn a_deadline_fires_every_due_node_in_one_unit_as_state_motion_only() {
+    let (mut kernel, dir) = open_timed("jt-spawn");
+    let project = create(&mut kernel, "project", None, vec![]);
+    let task = create(&mut kernel, "task", Some(project), vec![]);
+    // Both sit in `open` with the 100 ms deadline; both are due at once.
+    match advance(&mut kernel, 150_000).expect("advance") {
+        Reply::Advanced { to_us, fired } => {
+            assert_eq!(to_us, 150_000);
+            assert_eq!(
+                fired,
+                vec![(project, key("escalate")), (task, key("escalate"))],
+                "in arming order"
+            );
+        }
+        other => panic!("expected an Advanced reply, got {other:?}"),
+    }
+    assert_eq!(state_key(&kernel, project), "running");
+    assert_eq!(state_key(&kernel, task), "running");
+    assert!(
+        kernel.state().arrays().children_of(task).is_empty(),
+        "`escalate` declares a spawn; the engine-fired motion executes no effects (SQ-60)"
+    );
+    let units = journal_units(&dir);
+    let unit = units.last().expect("the unit");
+    assert_eq!(
+        kinds(unit),
+        [
+            RecordKind::AdvanceTime,
+            RecordKind::Action,
+            RecordKind::Action
+        ],
+        "one unit: the time record, then each firing"
+    );
+    for (rec, node) in unit[1..].iter().zip([&project, &task]) {
+        assert_eq!(
+            rec,
+            &RecordData::Action {
+                node: node.0,
+                transition: key("escalate"),
+                actor: ActorClass::Timer,
+                subject: String::from("timer"),
+                payload: None,
+                from: key("open"),
+                to: key("running"),
+            }
+        );
+    }
+    kernel.close().expect("close");
+    let reopened = Kernel::open(&dir, options()).expect("reopen").0;
+    assert_eq!(state_key(&reopened, project), "running");
+    assert_eq!(state_key(&reopened, task), "running");
+    assert!(
+        reopened.state().arrays().children_of(task).is_empty(),
+        "replay agrees"
+    );
+    reopened.close().expect("close");
+}
+
+#[test]
+fn replay_reproduces_journal_time_and_the_place_of_every_cell_on_it() {
+    let (mut kernel, dir) = open_timed("jt-replay");
+    let order = create(&mut kernel, "order", None, vec![]);
+    // `hold`'s title is written at journal time 0.
+    let hold = create(&mut kernel, "hold", None, vec![("title", string("kept"))]);
+    advance(&mut kernel, 50_000).expect("advance");
+    // 50 ms old: not stale yet.
+    refused(
+        action(&mut kernel, hold, "sweep"),
+        codes::REQUIREMENTS_UNMET,
+        &[],
+    );
+    // `fresh`'s title is written at journal time 50_000.
+    let fresh = create(&mut kernel, "hold", None, vec![("title", string("new"))]);
+    // The order's deadline fires at 100 ms; `fresh` is 70 ms old at 120 ms.
+    match advance(&mut kernel, 120_000).expect("advance") {
+        Reply::Advanced { fired, .. } => assert_eq!(fired, vec![(order, key("expire"))]),
+        other => panic!("expected an Advanced reply, got {other:?}"),
+    }
+    refused(
+        action(&mut kernel, fresh, "sweep"),
+        codes::REQUIREMENTS_UNMET,
+        &[],
+    );
+
+    // Plain replay: the D2 oracle sees journal time and every cell's place
+    // on it.
+    let live = digest(kernel.state());
+    kernel.close().expect("close");
+    let (mut reopened, _) = Kernel::open(&dir, options()).expect("reopen");
+    assert_eq!(
+        digest(reopened.state()),
+        live,
+        "replay reproduces the state"
+    );
+    assert!(
+        live.contains("logical_us=120000\n"),
+        "the digest carries journal time: {}",
+        live.lines().next().unwrap_or("")
+    );
+    // …and each cell's place on it: `hold`'s title was written at 0,
+    // `fresh`'s at 50_000.
+    for (node, written_us) in [(hold, "0"), (fresh, "50000")] {
+        let line = live
+            .lines()
+            .find(|l| l.starts_with(&format!("c{}:", node.0)))
+            .unwrap_or_else(|| panic!("no cell for node {node}: {live}"));
+        assert!(
+            line.ends_with(&format!("@{written_us}")),
+            "node {node} written at {written_us}: {line}"
+        );
+    }
+    assert_eq!(
+        reopened.logical_us(),
+        120_000,
+        "journal time is the last ADVANCE_TIME"
+    );
+    assert_eq!(state_key(&reopened, order), "expired");
+    // A restored cell reads as fresh as it did live — not as 120 ms old.
+    refused(
+        action(&mut reopened, fresh, "sweep"),
+        codes::REQUIREMENTS_UNMET,
+        &[],
+    );
+
+    // After a checkpoint — with NO later ADVANCE_TIME — the times come
+    // from the pre-checkpoint journal alone.
+    reopened.checkpoint().expect("checkpoint");
+    let live = digest(reopened.state());
+    reopened.close().expect("close");
+    let (mut reopened, _) = Kernel::open(&dir, options()).expect("reopen after checkpoint");
+    assert_eq!(
+        digest(reopened.state()),
+        live,
+        "the pre-checkpoint journal carries the times"
+    );
+    assert_eq!(reopened.logical_us(), 120_000);
+
+    // Time continues from there: `fresh` is 80 ms old at 130 ms.
+    advance(&mut reopened, 130_000).expect("advance");
+    refused(
+        action(&mut reopened, fresh, "sweep"),
+        codes::REQUIREMENTS_UNMET,
+        &["stale"],
+    );
+    // `hold` is 130 ms old: stale, as it was live.
+    assert!(matches!(
+        action(&mut reopened, hold, "sweep").expect("stale → swept"),
+        Reply::Action { .. }
+    ));
+    assert_eq!(state_key(&reopened, hold), "swept");
+    reopened.close().expect("close");
+}
+
+#[test]
+fn advance_time_never_joins_an_explicit_txn() {
+    let (mut kernel, dir) = open_timed("jt-txn");
+    kernel.begin_txn(0).expect("begin");
+    refused(
+        advance(&mut kernel, 1_000),
+        codes::INVALID_KEY,
+        &["never joins an explicit txn"],
+    );
+    // The txn is intact: its command still lands on the scratch…
+    create(&mut kernel, "hold", None, vec![]);
+    // …and time moves on the live state from outside the session.
+    match kernel
+        .advance_time(7, &subject(), 1_000)
+        .expect("another session moves time")
+    {
+        Reply::Advanced { to_us, fired } => {
+            assert_eq!(to_us, 1_000);
+            assert!(fired.is_empty());
+        }
+        other => panic!("expected an Advanced reply, got {other:?}"),
+    }
+    assert_eq!(kernel.logical_us(), 1_000);
+    // …and the txn, planned against the world as it was, is refused.
+    assert_eq!(
+        kernel.commit_txn(0).expect_err("ORDER_CONFLICT").code,
+        codes::ORDER_CONFLICT
+    );
+    assert_eq!(
+        journal_units(&dir)
+            .iter()
+            .filter(|u| kinds(u) == [RecordKind::AdvanceTime])
+            .count(),
+        1,
+        "exactly one ADVANCE_TIME unit"
+    );
+    kernel.close().expect("close");
 }

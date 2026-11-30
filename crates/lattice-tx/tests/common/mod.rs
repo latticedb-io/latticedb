@@ -379,18 +379,21 @@ pub fn reopen(dir: &std::path::Path) -> Kernel {
 }
 
 /// Everything the in-memory state holds, as comparable text: catalog epoch,
-/// per-node structure / type / state / epoch / attr count, the edge table,
-/// every cell with its attr id and LSN, and the views of the declared
-/// IndexDefs — derived state the replay must reproduce just the same.
+/// journal time, per-node structure / type / state / epoch / attr count, the
+/// edge table, every cell with its attr id, LSN and journal-time of writing,
+/// and the views of the declared IndexDefs — derived state the replay must
+/// reproduce just the same.
 pub fn digest(state: &EngineState) -> String {
     let machine = state.machine();
     let arrays = state.arrays();
     // Op count, not txn count: a snapshot squashes the pre-checkpoint txns
     // into one op-log blob, and the logical state is the same either way.
     let schema_ops: usize = state.schema.ops_log.iter().map(Vec::len).sum();
+    // Journal time is state too (SPEC-03 §9.12): replay reproduces it.
     let mut out = format!(
-        "schema_epoch={} schema_ops={schema_ops}\n",
-        state.schema.catalog.schema_epoch
+        "schema_epoch={} schema_ops={schema_ops} logical_us={}\n",
+        state.schema.catalog.schema_epoch,
+        machine.logical_us()
     );
     for id in 0..arrays.len() as u32 {
         let node = NodeId(id);
@@ -417,8 +420,8 @@ pub fn digest(state: &EngineState) -> String {
         .cells()
         .map(|((node, attr, k), cell)| {
             format!(
-                "c{}:{}:{}={:?}@{}",
-                node.0, attr.0, k.0, cell.value, cell.lsn.0
+                "c{}:{}:{}={:?}@{}@{}",
+                node.0, attr.0, k.0, cell.value, cell.lsn.0, cell.written_us
             )
         })
         .collect();

@@ -331,3 +331,61 @@ fn the_decoder_refuses_everything_that_is_not_exactly_one_record() {
         Err(RecordError::BadOps { .. })
     ));
 }
+
+/// `ADVANCE_TIME {to_us}` (SPEC-03 §9.12): the fourteenth kind — appended
+/// after the frozen thirteen, so every earlier tag keeps its number — and
+/// exactly one little-endian µs value.
+#[test]
+fn advance_time_layout() {
+    // The registry as frozen (SPEC-03 §6) and the new kind at its end.
+    let numbered = [
+        (RecordKind::BeginTxn, 1u8),
+        (RecordKind::AddVertex, 2),
+        (RecordKind::DelVertex, 3),
+        (RecordKind::AddEdge, 4),
+        (RecordKind::DelEdge, 5),
+        (RecordKind::SetAttr, 6),
+        (RecordKind::AppendCells, 7),
+        (RecordKind::RowAppendBatch, 8),
+        (RecordKind::Action, 9),
+        (RecordKind::SchemaTxn, 10),
+        (RecordKind::Grant, 11),
+        (RecordKind::Revoke, 12),
+        (RecordKind::Commit, 13),
+        (RecordKind::AdvanceTime, 14),
+    ];
+    for (kind, tag) in numbered {
+        assert_eq!(kind as u8, tag, "{kind:?}");
+        assert_eq!(RecordKind::from_u8(tag), Some(kind));
+    }
+    assert_eq!(RecordKind::from_u8(0), None);
+    assert_eq!(RecordKind::from_u8(15), None);
+
+    golden(
+        Record::new(RecordData::AdvanceTime {
+            to_us: 0x0000_00C8_0000_0001,
+        }),
+        RecordKind::AdvanceTime,
+        // to_us
+        "01000000c8000000",
+    );
+    golden(
+        Record::new(RecordData::AdvanceTime { to_us: 0 }),
+        RecordKind::AdvanceTime,
+        "0000000000000000",
+    );
+
+    // Strictly eight bytes.
+    let bytes = Record::new(RecordData::AdvanceTime { to_us: 7 }).encode();
+    assert_eq!(bytes.len(), 8);
+    assert_eq!(
+        Record::decode(RecordKind::AdvanceTime, &bytes[..7]),
+        Err(RecordError::Truncated { need: 8, have: 7 })
+    );
+    let mut long = bytes.clone();
+    long.push(0);
+    assert_eq!(
+        Record::decode(RecordKind::AdvanceTime, &long),
+        Err(RecordError::Trailing { bytes: 1 })
+    );
+}

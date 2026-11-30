@@ -354,6 +354,7 @@ fn load(dir: &Path, upto_lsn: Option<u64>) -> Result<Loaded, TxError> {
         guards: BTreeMap::new(),
         txns_replayed: 0,
         epoch: 0,
+        times: Vec::new(),
     };
     let mut failure: Option<TxError> = None;
     let info = journal::recover(&journal_dir(dir), |txn| {
@@ -374,6 +375,17 @@ fn load(dir: &Path, upto_lsn: Option<u64>) -> Result<Loaded, TxError> {
             state.restore_guard_param(aux, sigma, tau);
         }
     }
+    // Journal time and every cell's place on it are journal facts
+    // (SPEC-03 §9.12): the last `ADVANCE_TIME` is now, and a cell's
+    // `written_us` is the time of the last `ADVANCE_TIME` before its LSN.
+    if let Some(&(_, to_us)) = recovery.times.last() {
+        state.restore_logical_us(to_us);
+    }
+    let times = &recovery.times;
+    state.restore_written_us(&|lsn| {
+        let at = times.partition_point(|(record_lsn, _)| *record_lsn < lsn);
+        at.checked_sub(1).map_or(0, |i| times[i].1)
+    });
     Ok(Loaded {
         state,
         manifest,
@@ -727,6 +739,27 @@ impl Kernel {
         self.state.schema.plan(ops)
     }
 
+    /// SPEC-03 §9.12: move journal time — the only clock — to `to_us`
+    /// (absolute, µs; monotone, `NOT_MONOTONE` otherwise). One unit holds
+    /// the `ADVANCE_TIME` record and every deadline it fired, as
+    /// timer-authored `ACTION` records; the reply lists what fired. The
+    /// Host drives it from its monotonic clock on a configured interval;
+    /// it never joins an explicit txn.
+    pub fn advance_time(
+        &mut self,
+        session: u64,
+        subject: &Subject,
+        to_us: u64,
+    ) -> Result<Reply, KernelError> {
+        self.execute(session, subject, &Command::AdvanceTime { to_us })
+    }
+
+    /// Journal time now (µs): 0 until the first `ADVANCE_TIME`; after a
+    /// reopen, the last `ADVANCE_TIME` the journal holds.
+    pub fn logical_us(&self) -> u64 {
+        self.state.machine().logical_us()
+    }
+
     // -- write path ------------------------------------------------------------
 
     /// Execute one command. Auto-commit, unless `session` holds the explicit
@@ -739,12 +772,19 @@ impl Kernel {
     ) -> Result<Reply, KernelError> {
         self.check_healthy()?;
         let in_txn = self.in_txn(session);
-        if in_txn && matches!(cmd, Command::SchemaTxn { .. }) {
-            return Err(KernelError::new(
-                codes::INVALID_KEY,
-                "",
-                "SCHEMA_TXN is a read/meta frame and never joins an explicit txn",
-            ));
+        if in_txn {
+            let never_joins = match cmd {
+                Command::SchemaTxn { .. } => {
+                    Some("SCHEMA_TXN is a read/meta frame and never joins an explicit txn")
+                }
+                Command::AdvanceTime { .. } => {
+                    Some("ADVANCE_TIME is a global fact and never joins an explicit txn")
+                }
+                _ => None,
+            };
+            if let Some(reason) = never_joins {
+                return Err(KernelError::new(codes::INVALID_KEY, "", reason));
+            }
         }
         if !in_txn {
             let planned = self.state.plan(cmd, subject)?;
@@ -1676,6 +1716,10 @@ struct Recovery {
     txns_replayed: usize,
     /// COMMIT LSN of the last txn applied.
     epoch: u64,
+    /// Every `ADVANCE_TIME` at or before the read epoch as `(record lsn,
+    /// to_us)` — before the checkpoint too: journal time lives in the
+    /// journal, not in the snapshot (SPEC-03 §9.12, BACKLOG ED-15).
+    times: Vec<(u64, u64)>,
 }
 
 impl Recovery {
@@ -1689,6 +1733,15 @@ impl Recovery {
         upto_lsn: Option<u64>,
     ) -> Result<(), TxError> {
         let decoded = decode_txn(txn)?;
+        // Past the read epoch a time-travel reader sees nothing.
+        let beyond = upto_lsn.is_some_and(|upto| txn.last_lsn > upto);
+        if !beyond {
+            for (rec, lsn) in &decoded {
+                if let RecordData::AdvanceTime { to_us } = &rec.data {
+                    self.times.push((*lsn, *to_us));
+                }
+            }
+        }
         for (rec, _) in &decoded {
             match &rec.data {
                 RecordData::AddEdge {

@@ -90,6 +90,8 @@ fn status(session: &mut Session<'_>, out: &mut Out) -> Result<(), CliError> {
         ("snapshot_id", Json::from(snapshot_id)),
         ("schema_epoch", Json::from(schema_epoch)),
         ("last_lsn", Json::from(kernel.last_lsn())),
+        // Journal time (SPEC-03 §9.12): 0 until the first ADVANCE_TIME.
+        ("logical_us", Json::from(kernel.logical_us())),
         (
             "journal_bytes_since_checkpoint",
             Json::from(kernel.journal_bytes_since_checkpoint()),

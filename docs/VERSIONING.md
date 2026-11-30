@@ -40,6 +40,40 @@ public number to an internal plan, and the plan already changed once (the
 sequence re-cut). The pre-release number carries the progress; the changelog
 says which milestone a cut belongs to.
 
+## 2a. X.Y.Z — what each number means and when it moves
+
+The product version is three numbers, `X.Y.Z`, read **major.minor.patch**,
+plus the stage label before 1.0:
+
+```
+0 . 1 . 0 - alpha . 2
+│   │   │          └ the cut: +1 at every tag
+│   │   └─────────── the stage: alpha → beta → rc → (nothing)
+│   │   └ the stage line stays 0.1.0 until 1.0.0
+│   └─────────────── Z  PATCH
+└─────────────────── (before 1.0.0 the first two numbers do not move)
+```
+
+| Number | Name | It moves when… | The question to ask |
+|---|---|---|---|
+| **X** | major | something a user depends on **changes incompatibly**: a database the previous version wrote needs a migration; a config that worked no longer starts; the wire protocol changes in a way old clients cannot talk; a CLI command or flag is removed or changes its meaning | *Did the user have to do anything?* |
+| **Y** | minor | something **new and compatible**: a new command, a new schema op, a new config key, a new read shape, faster — and nothing that worked stops working | *Can the user do something new without changing anything?* |
+| **Z** | patch | something **wrong is now right**, and nothing else changed: a bug fix, a clearer error message, a documentation fix | *Was it broken, is it fixed, is that all?* |
+
+Examples from this project, once 1.0 exists: a new schema op → **Y**; a new
+`latticedb-cli` flag → **Y**; a cursor that returned a wrong page → **Z**;
+a journal layout change that makes old databases need a rebuild → **X**.
+
+**Before 1.0.0 the rules are relaxed — by design.** While the first number
+is `0`, users are told to expect anything: X and Y stay `0.1` and only the
+stage label and the cut number move (`0.1.0-alpha.7` → `-alpha.8`). A change
+that would be an **X** later is simply a `BREAKING` line in the changelog —
+alpha promises nothing about databases, beta promises "newer opens older".
+That is exactly why the product is not called 1.0 yet.
+
+**Within one cut**, `main` carries the version the next tag will name, so a
+build always knows what it is.
+
 ## 3. One product version, seven versioned parts
 
 The product version is the one users see. These parts have their own

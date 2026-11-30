@@ -638,6 +638,25 @@ pub fn graph_view(
             value: cell.value.clone(),
         })
         .collect();
+    // Declared defaults for absent cells (DEC-06): `lsn == 0` — no write
+    // made them, no byte stores them.
+    for node in &nodes {
+        let present: Vec<&Key> = scalars
+            .iter()
+            .filter(|c| c.node == node.node)
+            .filter_map(|c| attr_key_of(state, c.attr))
+            .collect();
+        for (key, default) in declared_defaults(state, node.type_key.as_ref(), present) {
+            let attr = compiled_attr_id(state, &key)?;
+            scalars.push(CellRow {
+                node: node.node,
+                attr,
+                k: 0,
+                lsn: 0,
+                value: default,
+            });
+        }
+    }
     scalars.sort_by_key(|c| (c.node, c.attr.0));
     Ok(GraphView {
         epoch,
@@ -645,6 +664,37 @@ pub fn graph_view(
         edges,
         scalars,
     })
+}
+
+/// The compiled id of an attribute key — a key the catalog compiles.
+fn compiled_attr_id(
+    state: &EngineState,
+    key: &Key,
+) -> Result<lattice_core::ids::AttrId, KernelError> {
+    state
+        .machine()
+        .compiled_ref()
+        .attr_ids
+        .get(key)
+        .copied()
+        .ok_or_else(|| {
+            KernelError::new(
+                codes::INTERNAL,
+                "",
+                format!("attribute `{key}` has no compiled id in this epoch"),
+            )
+        })
+}
+
+/// The key of a compiled attribute id.
+fn attr_key_of(state: &EngineState, attr: lattice_core::ids::AttrId) -> Option<&Key> {
+    state
+        .machine()
+        .compiled_ref()
+        .attr_ids
+        .iter()
+        .find(|(_, id)| **id == attr)
+        .map(|(key, _)| key)
 }
 
 /// A node's scalars and vector previews, from the state's cells.
@@ -721,11 +771,52 @@ pub fn node_view(
             scalars.push((key, value));
         }
     }
+    let node = node_row(state, node);
+    // DEC-06: a declared default is returned when the cell is absent and is
+    // never stored (SPEC-01 §5: defaults evaluate at read).
+    let present: Vec<&Key> = scalars.iter().map(|(key, _)| key).collect();
+    scalars.extend(declared_defaults(state, node.type_key.as_ref(), present));
+    scalars.sort_by(|(a, _), (b, _)| a.cmp(b));
     Ok(NodeView {
-        node: node_row(state, node),
+        node,
         scalars,
         vectors,
     })
+}
+
+/// The declared defaults a read answers with for a node whose type has the
+/// attribute, the attribute is not a vector, is not deprecated and holds no
+/// cell (DEC-06) — as `(attribute, default)`. `present` are the keys the node
+/// already answers for.
+fn declared_defaults<'a>(
+    state: &EngineState,
+    type_key: Option<&'a Key>,
+    present: impl IntoIterator<Item = &'a Key>,
+) -> Vec<(Key, Value)> {
+    let mut out = Vec::new();
+    let Some(type_key) = type_key else { return out };
+    let compiled = state.machine().compiled_ref();
+    let Some(mask) = compiled.effective_attrs.get(type_key) else {
+        return out;
+    };
+    let present: BTreeSet<&Key> = present.into_iter().collect();
+    for (key, id) in &compiled.attr_ids {
+        if !mask.test(usize::from(id.0)) || present.contains(key) {
+            continue;
+        }
+        let Some(def) = state.catalog().attributes.get(key) else {
+            continue;
+        };
+        let vector = matches!(def.attr_type, AttrType::Vector { .. });
+        let deprecated = state.schema.deprecations.attributes.contains(key);
+        if vector || deprecated {
+            continue;
+        }
+        if let Some(default) = &def.default {
+            out.push((key.clone(), default.clone()));
+        }
+    }
+    out
 }
 
 /// Why none of the node's transitions can fire right now.

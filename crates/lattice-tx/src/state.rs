@@ -29,7 +29,9 @@ use lattice_engine::dispatch::{DispatchError, EngineFact, kinds};
 use lattice_engine::propagation::{Derivation, Propagator};
 use lattice_schema::catalog::Catalog;
 use lattice_schema::compile::compile_with_lineage;
-use lattice_schema::entities::{ActorClass, AttrType, ElemType, SetKind};
+use lattice_schema::entities::{
+    ActorClass, AttrType, AttributeDef, ElemType, Monotonicity, SetKind,
+};
 use lattice_schema::key::Key;
 use lattice_schema::txn::{SchemaOp, SchemaState};
 use lattice_validate::{RequiredScope, Validators};
@@ -100,6 +102,15 @@ impl Event {
 pub struct Planned {
     pub records: Vec<Record>,
     pub reply: Reply,
+}
+
+/// How a planned deadline firing ended.
+enum PlanTimer {
+    /// The target moved away or lacks its requirements — dropped, as the
+    /// engine always dropped it.
+    Dropped,
+    /// Anything else: a schema or model bug, surfaced loudly.
+    Invariant(String),
 }
 
 /// Which key a cell write targets — the R12 rule differs per case.
@@ -309,6 +320,7 @@ impl EngineState {
                 payload,
             } => self.plan_action(*node, transition, *actor, payload.as_ref(), subject),
             Command::SchemaTxn { ops } => {
+                self.check_defaults(ops)?;
                 self.check_live_references(ops)?;
                 let outcomes = self.schema.plan(ops);
                 if let Some(bad) = outcomes.iter().find(|o| !o.accepted) {
@@ -370,6 +382,118 @@ impl EngineState {
                     reply: Reply::Ok,
                 })
             }
+            Command::AdvanceTime { to_us } => self.plan_advance_time(*to_us),
+        }
+    }
+
+    /// SPEC-03 §9.12: plan `ADVANCE_TIME {to_us}` and every deadline firing
+    /// it causes — as ONE unit. The firings are planned on a scratch clone
+    /// (the engine's timer path), journaled as timer-authored `ACTION`
+    /// records right after the time record, and applied in that order; a
+    /// deadline whose target moved away or lacks its requirements is
+    /// dropped, as the engine always dropped it. Replay applies the same
+    /// records and so reproduces `logical_us` and the wheel.
+    fn plan_advance_time(&self, to_us: u64) -> Result<Planned, KernelError> {
+        let now = self.machine().logical_us();
+        if to_us <= now {
+            return Err(KernelError::new(
+                codes::NOT_MONOTONE,
+                "journal time never goes backwards",
+                format!("now {now} µs, asked {to_us} µs"),
+            ));
+        }
+        let mut scratch = self.clone();
+        let dues = scratch.prop.machine.advance_journal_time(to_us);
+        let mut records = vec![Record::new(RecordData::AdvanceTime { to_us })];
+        let mut fired = Vec::new();
+        for due in dues {
+            let lattice_engine::timer::TimerKind::Deadline { on_deadline } = due.kind else {
+                continue; // a lag marker: eligibility only, nothing fires
+            };
+            // `DEL_VERTEX` cancels a node's timers; a timer on a dead node
+            // is a model bug, surfaced loudly — never fired, never skipped.
+            if !scratch.arrays().is_alive(due.node) {
+                return Err(KernelError::new(
+                    codes::INTERNAL,
+                    "",
+                    format!(
+                        "deadline `{on_deadline}` is due on node {}, which is deleted",
+                        due.node.0
+                    ),
+                ));
+            }
+            let first = scratch.prop.machine.peek_next_node_id().0;
+            let graph = scratch.arrays().graph_of(due.node).0;
+            match scratch.fire_timer(due.node, &on_deadline) {
+                Ok((from, to, spawned)) => {
+                    // Whatever the engine did on the scratch is journaled:
+                    // the motion, then its spawns as engine-authored
+                    // vertices. (Today a timer-fired transition reports no
+                    // spawns — BACKLOG SQ-60.)
+                    records.push(Record::new(RecordData::Action {
+                        node: due.node.0,
+                        transition: on_deadline.clone(),
+                        actor: ActorClass::Timer,
+                        subject: String::from("timer"),
+                        payload: None,
+                        from,
+                        to,
+                    }));
+                    for (offset, instance_of) in spawned.iter().enumerate() {
+                        records.push(Record::new(RecordData::AddVertex {
+                            node: first + offset as u32,
+                            parent: Some(due.node.0),
+                            graph,
+                            node_type: instance_of.clone(),
+                            authored: Author::Engine,
+                        }));
+                    }
+                    fired.push((due.node, on_deadline));
+                }
+                Err(PlanTimer::Dropped) => {}
+                Err(PlanTimer::Invariant(reason)) => {
+                    return Err(KernelError::new(codes::INTERNAL, "", reason));
+                }
+            }
+        }
+        Ok(Planned {
+            records,
+            reply: Reply::Advanced { to_us, fired },
+        })
+    }
+
+    /// Fire a timer-authored transition on the scratch and report what it
+    /// did — the engine's own derived path (state motion; BACKLOG SQ-60 for
+    /// effects); a deadline whose target moved away or lacks its
+    /// requirements is `Dropped`, everything else is an invariant.
+    fn fire_timer(
+        &mut self,
+        node: NodeId,
+        transition: &Key,
+    ) -> Result<(Key, Key, Vec<Key>), PlanTimer> {
+        match self.prop.machine.apply_journaled(
+            node,
+            transition,
+            ActorClass::Timer,
+            String::from("timer"),
+            None,
+        ) {
+            Ok(outcome) => {
+                let spawned = outcome
+                    .engine_facts
+                    .iter()
+                    .filter_map(|f| match f {
+                        EngineFact::AddVertex { node_type, .. } => Some(node_type.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                Ok((outcome.from, outcome.to, spawned))
+            }
+            Err(DispatchError::StateMismatch { .. })
+            | Err(DispatchError::RequirementsUnmet { .. }) => Err(PlanTimer::Dropped),
+            Err(e) => Err(PlanTimer::Invariant(format!(
+                "timer-fired `{transition}` on node {node} failed to plan: {e}"
+            ))),
         }
     }
 
@@ -769,6 +893,48 @@ impl EngineState {
             ));
         }
         self.type_key_of(node)?;
+        // DEC-06: an action payload must conform to its transition's
+        // `payload_type`. An absent payload is allowed; a wrong one is not.
+        if let (Some(declared), Some(value)) = (
+            self.schema
+                .catalog
+                .transitions
+                .get(transition)
+                .and_then(|t| t.payload_type.clone()),
+            payload,
+        ) {
+            let as_record = AttributeDef {
+                key: declared.clone(),
+                attr_type: AttrType::Record(declared.clone()),
+                required: false,
+                default: None,
+                codec_override: None,
+                monotonicity: Monotonicity::None,
+                write_scope: None,
+            };
+            if let Err(v) = Validators::r6_attr_type(
+                &as_record,
+                value,
+                &self.schema.catalog.enums,
+                &self.schema.catalog.records,
+            ) {
+                let fields: Vec<String> = self
+                    .schema
+                    .catalog
+                    .records
+                    .get(&declared)
+                    .map(|r| r.fields.iter().map(|(f, t)| format!("{f}:{t:?}")).collect())
+                    .unwrap_or_default();
+                return Err(KernelError::new(
+                    codes::SCHEMA,
+                    format!(
+                        "transition `{transition}` takes a payload of record `{declared}` — fields: {}",
+                        fields.join(", ")
+                    ),
+                    format!("the payload does not conform: {}", v.reason),
+                ));
+            }
+        }
         // A deprecated state takes no new occupants; leaving it stays legal —
         // that IS the drain (SPEC-01 §16). A schema matter, asked before the
         // node's own requirements.
@@ -806,6 +972,56 @@ impl EngineState {
             .machine()
             .check_action(node, transition, actor, payload)
             .map_err(|e| self.dispatch_err(e))?;
+        // DEC-06: `required` means "has a value before the node leaves its
+        // initial state" — asked on the transition out, never on creation.
+        let type_key = self.type_key_of(node)?;
+        let model = self.schema.catalog.node_types[&type_key]
+            .state_model
+            .clone();
+        if self.schema.catalog.state_models[&model].initial == check.from {
+            let compiled = self.machine().compiled_ref();
+            let held: Vec<lattice_core::ids::AttrId> = self
+                .machine()
+                .cells()
+                .filter(|((n, _, _), _)| *n == node)
+                .map(|((_, attr, _), _)| attr)
+                .collect();
+            let mut missing: Vec<String> = Vec::new();
+            for (key, def) in &self.schema.catalog.attributes {
+                let Some(id) = compiled.attr_ids.get(key) else {
+                    continue;
+                };
+                let effective = compiled
+                    .effective_attrs
+                    .get(&type_key)
+                    .is_some_and(|mask| mask.test(usize::from(id.0)));
+                if def.required && effective && !held.contains(id) {
+                    missing.push(key.as_str().to_string());
+                }
+            }
+            if !missing.is_empty() {
+                missing.sort();
+                return Err(KernelError::new(
+                    codes::REQUIREMENTS_UNMET,
+                    format!(
+                        "required attributes without a value: {}",
+                        missing.join(", ")
+                    ),
+                    format!(
+                        "node {node} may not leave `{}` of model `{model}` before they have one",
+                        check.from
+                    ),
+                ));
+            }
+        }
+        // ED-17: containment is enforced at node creation (SPEC-01 §11) —
+        // for a spawned child too: it hangs under a node of its type's
+        // parent type. The compiler refuses a transition no type of its model
+        // can host; this covers a transition shared by several types.
+        for (instance_of, _) in &check.spawns {
+            let spawned = &self.schema.catalog.node_types[instance_of];
+            Self::containment(instance_of, spawned.parent_type.as_ref(), &type_key)?;
+        }
         let graph = self.arrays().graph_of(node).0;
         let first = self.machine().peek_next_node_id().0;
         let spawned: Vec<NodeId> = (0..check.spawns.len())
@@ -1394,7 +1610,10 @@ impl EngineState {
                     .arrays
                     .delete_node(node)
                     .map_err(|e| invariant(format!("DEL_VERTEX {} failed: {e}", node.0)))?;
-                // Cells die with their node — in the store and in staging.
+                // Cells die with their node — in the store and in staging —
+                // and so do its timers (SPEC-01 §9: a timer lives from
+                // entering a state; a dead node is in no state).
+                self.prop.machine.cancel_timers(node);
                 self.prop.machine.drop_cells(node);
                 self.staging.retain(|(n, _), _| *n != node.0);
                 self.touch(node);
@@ -1495,7 +1714,7 @@ impl EngineState {
                 let outcome = self
                     .prop
                     .machine
-                    .apply_action(node, transition, *actor, subject.clone(), payload.clone())
+                    .apply_journaled(node, transition, *actor, subject.clone(), payload.clone())
                     .map_err(|e| {
                         invariant(format!(
                             "journaled ACTION `{transition}` failed to apply: {e}"
@@ -1527,6 +1746,12 @@ impl EngineState {
                 for (sibling, _) in &outcome.cancelled {
                     self.mark_state(*sibling);
                 }
+            }
+            RecordData::AdvanceTime { to_us } => {
+                // The dues are NOT fired here: the timer-authored ACTION
+                // records that follow in this txn do it (SPEC-03 §9.12), so
+                // replay applies exactly the records the planner wrote.
+                self.prop.machine.advance_journal_time(*to_us);
             }
             RecordData::SchemaTxn { ops } => {
                 self.apply_schema_ops(ops.clone())?;
@@ -1672,6 +1897,18 @@ impl EngineState {
         self.prop.machine.restore_guard_param(aux, sigma, tau);
     }
 
+    /// Recovery (SPEC-03 §9.12): journal time IS the last `ADVANCE_TIME`
+    /// record — the kernel restores it from the journal at open.
+    pub fn restore_logical_us(&mut self, to_us: u64) {
+        self.prop.machine.restore_logical_us(to_us);
+    }
+
+    /// Recovery (SPEC-03 §9.12): every cell's `written_us` is the journal
+    /// time at its LSN — see [`lattice_engine::Machine::restore_written_us`].
+    pub fn restore_written_us(&mut self, time_at: &dyn Fn(u64) -> u64) {
+        self.prop.machine.restore_written_us(|lsn| time_at(lsn.0));
+    }
+
     /// Live nodes a unit's records name (for the enabled-action diff).
     fn unit_nodes(&self, records: &[Record]) -> BTreeSet<NodeId> {
         let mut nodes = BTreeSet::new();
@@ -1699,7 +1936,8 @@ impl EngineState {
                 }
                 RecordData::SchemaTxn { .. }
                 | RecordData::Grant { .. }
-                | RecordData::Revoke { .. } => {}
+                | RecordData::Revoke { .. }
+                | RecordData::AdvanceTime { .. } => {}
             }
         }
         nodes
@@ -1732,6 +1970,35 @@ fn schema_rejection(bad: &lattice_schema::txn::OpResult) -> KernelError {
 /// §16; SQ-24, T-317): the catalog layer guards catalog references; cells and
 /// node counts live here.
 impl EngineState {
+    /// DEC-06: a declared default must conform to its attribute's type (R6)
+    /// — asked at commit, where the validators are.
+    fn check_defaults(&self, ops: &[SchemaOp]) -> Result<(), KernelError> {
+        for (index, op) in ops.iter().enumerate() {
+            let SchemaOp::CreateAttribute(def) = op else {
+                continue;
+            };
+            let Some(default) = &def.default else {
+                continue;
+            };
+            if let Err(v) = Validators::r6_attr_type(
+                def,
+                default,
+                &self.schema.catalog.enums,
+                &self.schema.catalog.records,
+            ) {
+                return Err(KernelError::new(
+                    codes::SCHEMA,
+                    String::new(),
+                    format!(
+                        "op[{index}]: default of attribute `{}` does not conform to its type: {}",
+                        def.key, v.reason
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// R13 against LIVE data (SPEC-01 §16): what only this database knows —
     /// cells and nodes. The schema layer checks catalog references on a
     /// staged copy; these cases need the data: an enum value a live cell

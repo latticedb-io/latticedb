@@ -73,7 +73,8 @@ key outside the grammar (exit 2), an unregistered directory in the way,
 |---|---|
 | `checkpoint` | the explicit checkpoint (SPEC-03 §7): generation, snapshot, parts, cells |
 | `reindex` | rebuilds the IndexDef views on request (SGT-12.2) |
-| `status` | the open database's live facts: epochs, last LSN, journal bytes since the checkpoint, automatic checkpoints, index hits |
+| `advance-time <to_us>` | moves journal time (SPEC-03 §9.12): absolute µs, forward only — `NOT_MONOTONE` at or before now; the reply lists the deadlines that fired. The Host moves time on its own in `serve`; this verb moves it by hand |
+| `status` | the open database's live facts: epochs, journal time (`logical_us`), last LSN, journal bytes since the checkpoint, automatic checkpoints, index hits |
 | `verify` | replay identity (SPEC-03 D2): two fresh copies are opened and must digest the same |
 
 `verify` opens copies under the system temp dir, never the live directory as

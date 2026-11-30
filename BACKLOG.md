@@ -247,6 +247,15 @@ journal-authored timestamp fact") is still supplied by the caller of `SCHEMA_TXN
 to SPEC-03 §6; timer firings then enter the write path as ACTION records (author=timer);
 (b) stamp journal time on every record and derive. Any choice = DEC in SPEC-03.
 
+**SQ-09 · IMPLEMENTED 2026-11-30 (T-317, as decided).** `RecordKind::AdvanceTime = 14`
+(appended after the frozen thirteen) and `Command::AdvanceTime {to_us}` →
+`Kernel::advance_time` / `Kernel::logical_us`. One unit = the time record + every
+deadline firing as a timer-authored `ACTION`. Open rebuilds `logical_us` and every
+restored cell's `written_us` from the journal's `ADVANCE_TIME` records (pre-checkpoint
+included — the same scan T-313 uses for GUARD params), so `epoch_gte`, lag gates and
+deadlines read the same time after a restart and the D2 digest carries both. What remains
+open is the wheel: timers armed before a restart are still lost at open (ED-15).
+
 **SQ-10 · No wire code for a state-locked attribute write · found T-313 · owner
 decision required.** SPEC-01 §7/§11: attribute locking is a consequence of state
 (SGT-7.3) but the closed code registry (SPEC-02 §7) has no code for it and SGT-7.3 names
@@ -475,7 +484,11 @@ from the committing writer. Proposal:
 (T-205) but nothing advances journal time in a running database, timer-fired transitions
 never reach the journal, and no TASKS row covers it. Decide: who advances time (a host
 thread on a monotonic clock, journaled), and where the work lands (T-317, T-318 or a new
-row).
+row). **DONE 2026-11-30 (T-317):** the kernel moves time (`Command::AdvanceTime`);
+`latticedb::clock::JournalClock` derives one tick per `engine.timer_wheel_tick_ms`
+(`to_us` = restored time + monotonic elapsed, so a restart never moves time back);
+the Host loop that runs the clock lands with T-319's `serve`. The interval is the
+configured timer-wheel tick — no new parameter.
 
 **SQ-28 · Cascade delete: what happens to edges and references from outside · found on
 the model re-read 2026-11-28 · owner confirmation.** **DECIDED 2026-11-28 (SPEC-02 §12.10):** as implemented. T-313 removes the subtree's
@@ -901,6 +914,9 @@ completion (T-506) or DEC.** `guard_params` (GUARD sigma/tau), the timer wheel a
 catalog only. T-313 rebuilds guard params at open by scanning the full journal for
 `ADD_EDGE` records of live GUARD edges — correct only while the journal is never
 truncated. Timers/time: SQ-09. A durable home (snapshot field or DEC) is still needed.
+**2026-11-30 (T-317):** `logical_us` and every cell's `written_us` are now rebuilt at
+open from the journal's `ADVANCE_TIME` records, by the same full-journal scan; only the
+timer wheel is still outside every durable form.
 
 **ED-16 · Journal horizon cannot advance · found T-313 · M5.** `recover()` starts at LSN 1
 and fails with `LsnGap` if early segments are missing, so the kernel never retires
@@ -1232,6 +1248,37 @@ a node may still LEAVE a deprecated state (that is the drain), existing nodes
 take writes to their other attributes. Removal stays the step that needs the
 drain to be finished. `docs/MODEL.md` §6 says the same.
 
+**SQ-60 · Engine-fired transitions execute no effects · found on the T-317 journal-time
+pass 2026-11-30 · owner decision required (not blocking T-317).** The engine's derived
+path — `on_deadline` (T-205) and guard-fired τ (T-204) — moves the state and returns
+`engine_facts: []`: a transition that declares `spawn` / `select_branch` /
+`cancel_siblings` executes them when a user invokes it and not when the engine fires
+it. Nothing records that as a decision: SPEC-01 §9 defines effects on the TRANSITION
+("creates a child instance under the acting node"; "Engine-applied structure ops are
+journal facts authored by the engine") and says of timing only "the engine fires the
+`on_deadline` transition". T-317's journal-time path mirrors the engine (state motion
+only) and pins it with a test; it does not choose. Options: (a) effects apply to every
+firing — for timers the journaled path already carries spawns as engine-authored
+`ADD_VERTEX` records and must add ED-17 containment; for GUARD firings the propagation
+fixpoint would create nodes whose ids and cancellation effects replay must reproduce
+(P7/P9: derived state is re-derived, not journaled) — a real design item, its own task;
+(b) DEC: engine-fired transitions are state motion only, and the compiler refuses
+effects on an engine-only transition. Recommendation: (a) is the plain reading of §9
+and what a schema author expects of an escalation deadline; decide it together with
+SQ-61 before T-318, since both touch the derived path.
+
+**SQ-61 · A GUARD edge's lag / deadline / predicate have no kernel surface · found on
+the T-317 pass 2026-11-30 · owner decision required (not blocking).** SPEC-01 §10
+gives a GUARD `{sigma, tau, lag_ms?, deadline_ms?, predicate: rule_key?}` and DEC-10
+(SPEC-01 §19) makes the lag run from the arming event. The kernel's
+`Command::Link { guard: Option<(Key, Key)> }` carries only (σ, τ); the engine's
+`KindParams::Guard { lag_ms, deadline_ms, predicate }` exists and nothing fills it, so
+every GUARD edge fires the moment σ is reached. Options: (a) extend `LINK`'s GUARD
+params to the full §10 shape (wire grammar + record layout 3 + ED-15's recovery
+scan); (b) DEC: v1 GUARD edges carry timing on the TRANSITION τ only (SPEC-01 §9
+`timing`), and the edge-level fields are removed from the entity. Recommendation: (b)
+for v1 — one place for timing — unless T-323's research needs per-edge slack.
+
 **ED-36 · The host config is validated and read by nothing; three keys cannot act in v1 ·
 found on the T-316 re-read 2026-11-29 · T-316 wires the kernel limits; the rest lands with
 its own task.** A scan for every `HostConfig` field outside `config/` finds no reader:
@@ -1262,3 +1309,13 @@ writer would have truncated another process's in-flight append as a "torn tail".
 from create / open to close; a second open is refused; a crashed writer's lock dies with
 its file descriptor. A load that opens no writer (time travel's read-only path) takes no
 lock.
+
+**ED-38 · Three defects on the engine's timer path, hidden because nothing moved journal
+time · found T-317 · FIXED in T-317.** Until `ADVANCE_TIME` existed, `logical_us` was
+always 0 in the kernel and the timer path ran only in engine tests: (1) `on_deadline`
+was fired through the derived path's actor gate, so a deadline could only target an
+engine-armed transition (SPEC-01 §9: the engine fires it, whatever its actors); (2)
+nothing cancelled a deleted node's timers — a dead node's deadline would fire; (3) the
+wheel held ONE slot per (node, transition), so a transition with both a lag and a
+deadline (§9 `timing`) could not arm the second. All three are fixed, each with a
+kernel test, and recorded in `docs/MODEL.md` §11.

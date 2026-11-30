@@ -34,7 +34,7 @@ pub fn dispatch(
     }
     match verb.as_str() {
         "create-node" | "delete-node" | "link" | "unlink" | "set-attr" | "append-rows"
-        | "append-cells" | "action" | "grant" | "revoke" => {
+        | "append-cells" | "action" | "grant" | "revoke" | "advance-time" => {
             write::dispatch(session, verb, rest, out)
         }
         "snapshot" | "read-node" | "cursor" | "blockers" | "history" | "watch" => {

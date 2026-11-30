@@ -2,7 +2,8 @@
 //! replays (SPEC-03 D2: replay on a fresh copy gives the same state). The
 //! same facts the kernel test fixture digests: schema epoch and op count,
 //! every node's structure, the edge table, every cell with its LSN, the
-//! IndexDef views.
+//! IndexDef views — and journal time with every cell's place on it
+//! (SPEC-03 §9.12).
 
 use lattice_core::ids::{EdgeId, NodeId};
 use lattice_tx::EngineState;
@@ -11,9 +12,11 @@ pub fn state_digest(state: &EngineState) -> String {
     let machine = state.machine();
     let arrays = state.arrays();
     let schema_ops: usize = state.schema.ops_log.iter().map(Vec::len).sum();
+    // Journal time is state too (SPEC-03 §9.12): replay reproduces it.
     let mut out = format!(
-        "schema_epoch={} schema_ops={schema_ops}\n",
-        state.schema.catalog.schema_epoch
+        "schema_epoch={} schema_ops={schema_ops} logical_us={}\n",
+        state.schema.catalog.schema_epoch,
+        machine.logical_us()
     );
     for id in 0..arrays.len() as u32 {
         let node = NodeId(id);
@@ -41,8 +44,8 @@ pub fn state_digest(state: &EngineState) -> String {
         .cells()
         .map(|((node, attr, k), cell)| {
             format!(
-                "c{}:{}:{}={:?}@{}",
-                node.0, attr.0, k.0, cell.value, cell.lsn.0
+                "c{}:{}:{}={:?}@{}@{}",
+                node.0, attr.0, k.0, cell.value, cell.lsn.0, cell.written_us
             )
         })
         .collect();

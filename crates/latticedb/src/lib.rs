@@ -4,6 +4,8 @@
 //! embedders; `main.rs` is the Host binary itself.
 
 pub mod bundles;
+/// The Host clock over journal time (SPEC-03 §9.12).
+pub mod clock;
 pub mod config;
 /// The Host directory and its database registry (ARCHITECTURE §4).
 pub mod host;

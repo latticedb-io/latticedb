@@ -354,7 +354,7 @@ impl Machine {
                     // State mismatch (node already moved) drops silently;
                     // REQUIREMENTS_UNMET is observable, not fatal. Anything
                     // else is a schema/model bug surfaced loudly.
-                    match self.fire_derived(
+                    match self.fire_engine(
                         d.node,
                         &on_deadline,
                         ActorClass::Timer,
@@ -377,8 +377,46 @@ impl Machine {
         fired
     }
 
+    /// Move journal time to `to_us` and hand back every timer that fell
+    /// due — WITHOUT firing anything (SPEC-03 §9.12). The journal path is
+    /// plan → journal → apply: the kernel plans the deadline firings on a
+    /// scratch, journals them as timer-authored `ACTION` records after the
+    /// `ADVANCE_TIME` record, and replay applies those records in order.
+    pub fn advance_journal_time(&mut self, to_us: JournalUs) -> Vec<crate::timer::Due> {
+        let due = self.wheel.advance(to_us);
+        if to_us > self.logical_us {
+            self.logical_us = to_us;
+        }
+        due
+    }
+
     pub fn logical_us(&self) -> JournalUs {
         self.logical_us
+    }
+
+    /// Recovery (SPEC-03 §9.12): journal time IS the last `ADVANCE_TIME`
+    /// record, so open restores it from the journal — forward only, like
+    /// every other move of journal time.
+    pub fn restore_logical_us(&mut self, to_us: JournalUs) {
+        if to_us > self.logical_us {
+            self.logical_us = to_us;
+        }
+    }
+
+    /// Recovery (SPEC-03 §9.12): a cell's `written_us` is the journal time
+    /// at its LSN — the last `ADVANCE_TIME` before it. Parts carry the LSN,
+    /// the journal carries the times, so a reopened cell reads as fresh or
+    /// as stale as it did live (`epoch_gte`).
+    pub fn restore_written_us(&mut self, time_at: impl Fn(Lsn) -> JournalUs) {
+        for cell in self.cells.values_mut() {
+            cell.written_us = time_at(cell.lsn);
+        }
+    }
+
+    /// A deleted node's timers die with it (SPEC-01 §9: a timer lives from
+    /// entering a state; a dead node is in no state).
+    pub fn cancel_timers(&mut self, node: NodeId) -> usize {
+        self.wheel.cancel_node(node)
     }
 
     pub fn node_type_code(&self, key: &Key) -> Option<u16> {
@@ -614,6 +652,29 @@ impl Machine {
     ) -> Result<ActionOutcome, DispatchError> {
         let check = self.check_action(node, transition_key, actor, payload.as_ref())?;
         self.apply_checked(node, check, subject.into(), payload)
+    }
+
+    /// Apply a JOURNALED action (SPEC-01 §9: "a fired transition appends an
+    /// Action journal record"). A user or agent author goes through
+    /// [`Self::apply_action`]; an engine author — `timer` (SPEC-03 §9.12) —
+    /// goes through the derived path with no actor gate: the engine fires
+    /// `on_deadline` whatever actors that transition declares.
+    pub fn apply_journaled(
+        &mut self,
+        node: NodeId,
+        transition_key: &Key,
+        actor: ActorClass,
+        subject: impl Into<String>,
+        payload: Option<Value>,
+    ) -> Result<ActionOutcome, DispatchError> {
+        match actor {
+            ActorClass::Human | ActorClass::Agent => {
+                self.apply_action(node, transition_key, actor, subject, payload)
+            }
+            ActorClass::System | ActorClass::Timer | ActorClass::Guard => {
+                self.fire_engine(node, transition_key, actor, subject)
+            }
+        }
     }
 
     /// Read-only pre-flight of an action: every check `apply_action` performs
@@ -1177,6 +1238,24 @@ impl Machine {
                 actor: author,
             });
         }
+        self.fire_engine(node, transition_key, author, subject)
+    }
+
+    /// Fire a transition by the engine's own authority — no actor gate.
+    fn fire_engine(
+        &mut self,
+        node: NodeId,
+        transition_key: &Key,
+        author: ActorClass,
+        subject: impl Into<String>,
+    ) -> Result<ActionOutcome, DispatchError> {
+        let t = self
+            .transitions
+            .get(transition_key)
+            .ok_or_else(|| DispatchError::UnknownTransition {
+                key: transition_key.clone(),
+            })?
+            .clone();
         // State match + terminal + requirements + FSM (same as apply_action
         // minus the actor gate).
         let type_code = self.arrays.type_of(node);

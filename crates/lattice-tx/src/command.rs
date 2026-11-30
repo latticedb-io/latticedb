@@ -72,6 +72,11 @@ pub enum Command {
         subject: String,
         target: GrantTarget,
     },
+    /// `ADVANCE_TIME {to_us}` — journal time (SPEC-03 §9.12). Monotone: the
+    /// Host advances it from its monotonic clock; a `to_us` at or before the
+    /// current journal time is refused `NOT_MONOTONE`. Never joins an
+    /// explicit txn: time is a global fact, not a session's private view.
+    AdvanceTime { to_us: u64 },
 }
 
 /// The reply to an accepted command (SPEC-04 §3 "Returns" column).
@@ -96,6 +101,11 @@ pub enum Reply {
     },
     Schema {
         epoch: u64,
+    },
+    /// The time reached and every deadline that fired, in firing order.
+    Advanced {
+        to_us: u64,
+        fired: Vec<(NodeId, Key)>,
     },
     Ok,
 }

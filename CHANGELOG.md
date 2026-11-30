@@ -10,7 +10,7 @@ and, where a contract decision is involved, its DEC.
 
 ### Added
 
-- **T-317 (first part): the attribute and evolution rules, enforced in the kernel.**
+- **T-317: the attribute and evolution rules, enforced in the kernel.**
   R13 against live data: an enum value a live cell holds, a record field a live
   cell holds, a state a live node occupies cannot be removed (`R13_IN_USE`).
 - **Deprecation stops new use** and touches nothing existing — for enum values,
@@ -20,20 +20,47 @@ and, where a contract decision is involved, its DEC.
   --add-set/--remove-set` (SPEC-01 §19); a set can be attached to a live type
   and its existing nodes take writes to the new attributes at once. Op-log tags
   29–31; a catalog blob from an earlier alpha still decodes.
+- **DEC-06 in the kernel** (SPEC-01 §19): `required` gates leaving the initial
+  state (`REQUIREMENTS_UNMET`); `default` is returned for an absent cell and
+  never stored; a payload must conform to `payload_type`; `write_scope` must
+  name a kernel scope (its enforcement is T-318).
+- **ED-19**: only the last state of a model is removable. **ED-17**: a spawn
+  lands under its declared parent type — refused at compile when no type of the
+  model can host it, `CONTAINMENT` at the sequencing point when the acting node
+  cannot.
+- **T-317: journal time (SPEC-03 §9.12).** `ADVANCE_TIME {to_us}` is the
+  fourteenth record kind; `Command::AdvanceTime` → `Kernel::advance_time` /
+  `Kernel::logical_us`. Monotone (`NOT_MONOTONE` otherwise, nothing appended);
+  one unit holds the time record and every deadline it fired as timer-authored
+  `ACTION` records; a dropped deadline (node moved, requirements unmet) writes
+  nothing. It never joins an explicit txn. Open rebuilds `logical_us` and every
+  restored cell's `written_us` from the journal's `ADVANCE_TIME` records, so
+  `epoch_gte`, lag gates and deadlines read the same time after a restart —
+  with or without a checkpoint.
+- **The Host clock**: `latticedb::clock::JournalClock` — one tick per
+  `engine.timer_wheel_tick_ms`, continuing from the restored time (the loop
+  itself is T-319's `serve`).
+- `latticedb-cli advance-time <to_us>` (ops verb).
 - **T-323 scheduled**: the access-control research (grants on a graph, a subtree,
   a node), between T-317 and T-318.
 - **Versioning**: `docs/VERSIONING.md`, this changelog, README badges;
-  `latticedb-cli --version`; `status` reports the binary version.
+  `latticedb-cli --version`; `status` reports the binary version;
+  `docs/VERSIONING.md` §2a says what X, Y and Z mean and when each moves.
 
 ### Changed
 
 - `schema dump` prints `required` and `deprecated` as JSON booleans.
+- `status` reports `logical_us`; `verify`'s state digest carries journal time and
+  every cell's place on it.
 
 ### Fixed
 
 - A script that failed midway lost the output of the lines that had run.
 - String cells inside a `--rows` list kept their quotes.
-
+- **The engine's timer path (ED-38)**, hidden until journal time moved:
+  `on_deadline` fires whatever actors it declares (SPEC-01 §9); a deleted node's
+  timers die with it; a transition may carry both a lag and a deadline. A timer
+  found on a dead node is now an invariant violation — never fired, never skipped.
 
 ## [0.1.0-alpha.1] — 2026-11-30
 

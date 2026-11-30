@@ -48,8 +48,9 @@ WRITES (SPEC-02 §7)                 READS (SPEC-02 §8)
 SCHEMA (SPEC-01 §16–§17)           OPS
     schema plan <file>                     checkpoint
     schema apply <file>                    reindex
-    schema bundle install <name>           status
-    schema bundle list                     verify
+    schema bundle install <name>           advance-time <to_us>
+    schema bundle list                     status
+                                           verify
     schema dump
 
 SCRIPT ONLY (one process = one session)

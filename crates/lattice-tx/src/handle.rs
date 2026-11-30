@@ -126,7 +126,9 @@ pub fn conflict_domain(cmd: &Command) -> Vec<lattice_core::ids::NodeId> {
         | RowAppend { node, .. }
         | Action { node, .. } => vec![*node],
         Link { src, dst, .. } => vec![*src, *dst],
-        Unlink { .. } | SchemaTxn { .. } | Grant { .. } | Revoke { .. } => Vec::new(),
+        Unlink { .. } | SchemaTxn { .. } | Grant { .. } | Revoke { .. } | AdvanceTime { .. } => {
+            Vec::new()
+        }
     }
 }
 

@@ -100,6 +100,18 @@ pub enum SchemaError {
         namespace: &'static str,
         key: Key,
     },
+    /// `write_scope` is not one of the five kernel scopes (DEC-06).
+    InvalidWriteScope {
+        key: Key,
+        scope: String,
+    },
+    /// A transition's spawn effect creates a type no node of its model can
+    /// be a parent of (SPEC-01 §11 containment, ED-17).
+    SpawnContainment {
+        transition: Key,
+        instance_of: Key,
+        parent: Option<Key>,
+    },
 }
 
 impl fmt::Display for SchemaError {
@@ -191,6 +203,25 @@ impl fmt::Display for SchemaError {
             SchemaError::Deprecated { namespace, key } => {
                 write!(f, "{namespace} `{key}` is deprecated — no new use")
             }
+            SchemaError::InvalidWriteScope { key, scope } => write!(
+                f,
+                "`{key}` declares write_scope `{scope}`, which is not a kernel scope \
+                 (read_subtree, write_structure, write_attribute, invoke_action, administer)"
+            ),
+            SchemaError::SpawnContainment {
+                transition,
+                instance_of,
+                parent,
+            } => match parent {
+                Some(parent) => write!(
+                    f,
+                    "transition `{transition}` spawns `{instance_of}`, whose parent type is `{parent}` — no node type of its model is that parent"
+                ),
+                None => write!(
+                    f,
+                    "transition `{transition}` spawns `{instance_of}`, a root type — nothing can be its parent"
+                ),
+            },
         }
     }
 }

@@ -24,11 +24,12 @@ M0–M2 tagged. M3 in progress under the re-cut order (MANIFEST §10 "Sequence r
   Host lock), `latticedb-cli` skeleton + `database create|list|drop|status`
   (`docs/CLI.md`). Tests: `single_writer` (4), `host_registry` (9), `database_cli` (4),
   `grammar_golden` (9).
-- **T-317 kernel semantics I — in progress** (first part landed 2026-11-30):
-  live-data R13, deprecation semantics, DEC-07/08 ops, 13 of 14 SGT ids at
-  kernel level (`lattice-tx` kernel_semantics 15, `lattice-schema` opslog_dec 2,
-  CLI acceptance 12). Next inside T-317: DEC-06 (`required`, `default`,
-  `payload_type`), journal time + the timer path, ED-17/ED-19.
+- **T-317 kernel semantics I — `review`** (2026-11-30): live-data R13, deprecation
+  semantics, DEC-07/08 ops, DEC-06 in the kernel, ED-17/ED-19, journal time (SPEC-03
+  §9.12: `ADVANCE_TIME` kind 14, timer-authored `ACTION`s, recovery of `logical_us` +
+  `written_us`, Host clock `latticedb::clock`), engine timer-path fixes (ED-38). Tests:
+  `lattice-tx` kernel_semantics 31, records_golden 8; `lattice-schema` opslog_dec 2;
+  `latticedb` journal_clock 3; CLI acceptance 13. Open for the owner: SQ-58/59/60/61.
 - **T-316 full CLI — `review`** (`docs/CLI.md`, SPEC-02 §12.16): the command
   registry (writes, reads, cursors, watch, schema plan/apply/bundle/dump, ops, script
   mode + txn), the config completion it is the first consumer of (53 parameters), the
@@ -94,12 +95,13 @@ entry + the owning spec + `docs/MODEL.md`.
 
 ## Next (in order = TASKS.md M3 ID order, two exceptions)
 
-1. **T-317 / T-318 kernel semantics completion** — DEC-06 (`required`, `default`,
-   `write_scope`, `payload_type`; the CLI's `attr create` gets their flags with it),
-   DEC-07/08 (the three new ops — the CLI's schema grammar gets `attr deprecate|remove`
-   and `node-type alter`), journal time SPEC-03 §9.12 (`ADVANCE_TIME`); T-317's lag path
-   must honour DEC-10's arming rule. Also lands here: the override NAME validated at
-   schema commit (today: refused when a part is written — ED-09).
+1. **T-323 access-control research** is next (T-317 is in review); then **T-318**
+   (R11 scope checks + grants — its authorization half waits on T-323's DEC;
+   `children_state` aggregation; cross-graph dependency edges). T-318 touches the
+   derived path: SQ-60 (effects on engine-fired transitions) and SQ-61 (GUARD edge
+   timing vs DEC-10's arming rule) should be decided before it. Also lands there: the
+   override NAME validated at schema commit (today: refused when a part is written —
+   ED-09).
    Then **T-323 access-control research** (owner request 2026-11-30; BACKLOG SQ-57 has
    the questions and a first-pass recommendation; paper in `docs/ACCESS-CONTROL.md`;
    the owner's decisions become DECs for SPEC-01 §14) BEFORE T-318's authorization half.

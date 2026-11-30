@@ -882,3 +882,97 @@ fn t_317_the_schema_grammar_carries_the_dec_ops_and_keeps_the_whitelist_closed()
         "{stderr}"
     );
 }
+
+/// T-317 — journal time through the binary (SPEC-03 §9.12). One process per
+/// command, so every command after the first restores the time from the
+/// journal: forward only, `NOT_MONOTONE` otherwise and nothing appended; a
+/// deadline fires as a timer-authored `ACTION` in the same unit;
+/// `status` reports the time.
+#[test]
+fn t_317_journal_time_moves_forward_only_and_is_restored_by_the_next_process() {
+    let lab = Lab::tracker("journal-time", "jtime");
+    let file = lab.write(
+        "timed.txt",
+        "transition add review --model task_flow --from open --to running --actor human \
+         --deadline 100 --on-deadline lapse\n\
+         transition add lapse --model task_flow --from open --to running\n",
+    );
+    assert_eq!(lab.db(&["schema", "apply", &file]).0, 0);
+    lab.ok(&[
+        "create-node",
+        "--graph",
+        "pm",
+        "--type",
+        "project",
+        "title=P",
+    ]);
+    let status = record(&lab.ok(&["status", "--format", "json"]));
+    assert_eq!(status["logical_us"], 0, "journal time starts at 0");
+
+    let advanced = record(&lab.ok(&["advance-time", "50000", "--format", "json"]));
+    assert_eq!(advanced["to_us"], 50_000);
+    assert_eq!(advanced["fired"], 0);
+    assert_eq!(advanced["firings"], serde_json::json!([]));
+
+    // In place and backwards are refused; nothing moves, nothing is appended.
+    let lsn = lab.last_lsn();
+    for to_us in ["50000", "10"] {
+        let stderr = lab.fails(1, &["advance-time", to_us]);
+        assert!(
+            stderr.contains("NOT_MONOTONE") && stderr.contains("never goes backwards"),
+            "{stderr}"
+        );
+    }
+    let stderr = lab.fails(2, &["advance-time", "soon"]);
+    assert!(stderr.contains("journal time in µs"), "{stderr}");
+    assert_eq!(lab.last_lsn(), lsn, "a refusal appends no unit");
+    let status = record(&lab.ok(&["status", "--format", "json"]));
+    assert_eq!(status["logical_us"], 50_000);
+
+    // Past the deadline of `review` the engine fires `lapse` — journaled in
+    // the same unit as the time record, authored by the timer.
+    let advanced = record(&lab.ok(&["advance-time", "200000", "--format", "json"]));
+    assert_eq!(advanced["to_us"], 200_000);
+    assert_eq!(advanced["fired"], 1);
+    assert_eq!(advanced["firings"], serde_json::json!(["0:lapse"]));
+    let node = record(&lab.ok(&["read-node", "0", "--format", "json"]));
+    assert_eq!(node["state"], "running", "{node}");
+    let mut units = Vec::new();
+    recover(&lab.host.join("jtime").join("journal"), |txn| {
+        units.push(
+            txn.records
+                .iter()
+                .filter(|r| r.kind != RecordKind::Commit && r.kind != RecordKind::BeginTxn)
+                .map(|r| Record::decode(r.kind, &r.payload).expect("record decodes"))
+                .collect::<Vec<Record>>(),
+        );
+    })
+    .expect("journal recovers");
+    let last = units.pop().expect("the unit");
+    assert_eq!(
+        last.iter().map(|r| r.kind()).collect::<Vec<RecordKind>>(),
+        vec![RecordKind::AdvanceTime, RecordKind::Action],
+        "the time record, then the firing"
+    );
+    assert_eq!(last[0].data, RecordData::AdvanceTime { to_us: 200_000 });
+    let RecordData::Action {
+        node,
+        transition,
+        actor,
+        subject,
+        from,
+        to,
+        ..
+    } = &last[1].data
+    else {
+        panic!("the firing is an Action record: {:?}", last[1]);
+    };
+    assert_eq!(*node, 0);
+    assert_eq!(transition.as_str(), "lapse");
+    assert_eq!(*actor, lattice_schema::entities::ActorClass::Timer);
+    assert_eq!(subject, "timer");
+    assert_eq!((from.as_str(), to.as_str()), ("open", "running"));
+    let status = record(&lab.ok(&["status", "--format", "json"]));
+    assert_eq!(status["logical_us"], 200_000);
+    lab.runs(0, &["verify", "--format", "json"]);
+}

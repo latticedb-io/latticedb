@@ -618,7 +618,10 @@ fn apply_op_inner(staged: &mut SchemaState, op: &SchemaOp) -> Result<(), OpError
             Ok(())
         }
         SchemaOp::CreateKeyType(k) => catalog.create_key_type(k.clone()).map_err(|e| (e, None)),
-        SchemaOp::CreateAttribute(a) => catalog.create_attribute(a.clone()).map_err(|e| (e, None)),
+        SchemaOp::CreateAttribute(a) => {
+            check_write_scope(&a.key, a.write_scope.as_deref())?;
+            catalog.create_attribute(a.clone()).map_err(|e| (e, None))
+        }
         SchemaOp::AlterAttributeCodec { attr_key, codec } => {
             let a = catalog.attributes.get_mut(attr_key).ok_or_else(|| {
                 (
@@ -633,6 +636,7 @@ fn apply_op_inner(staged: &mut SchemaState, op: &SchemaOp) -> Result<(), OpError
             Ok(())
         }
         SchemaOp::CreateAttributeSet(s) => {
+            check_write_scope(&s.key, s.write_scope.as_deref())?;
             if let Some(member) = s
                 .members
                 .iter()
@@ -765,6 +769,17 @@ fn apply_op_inner(staged: &mut SchemaState, op: &SchemaOp) -> Result<(), OpError
                 return r13(
                     "R13_IN_USE",
                     format!("state `{state_key}` is the initial state of model `{model_key}`"),
+                );
+            }
+            // State codes are declaration-order indices (ED-19): removing a
+            // state that is not the last one would re-type every node in a
+            // later state. Same rule as enum values.
+            if m.states.last().map(|s| &s.key) != Some(state_key) {
+                return r13(
+                    "R13_INDEX_STABILITY",
+                    format!(
+                        "state `{state_key}` is not the last declared state of model `{model_key}`; removal would re-type live nodes"
+                    ),
                 );
             }
             let mut refs = Vec::new();
@@ -999,6 +1014,29 @@ fn apply_op_inner(staged: &mut SchemaState, op: &SchemaOp) -> Result<(), OpError
 
 /// Paths of catalog-level live references to enum value at dict index `idx`:
 /// attribute defaults and rule parameters carrying `Value::Enum(idx)`.
+/// `write_scope` names one of the five kernel scopes and nothing else
+/// (DEC-06: a free-form vocabulary would be a second authorization model).
+fn check_write_scope(key: &Key, scope: Option<&str>) -> Result<(), OpError> {
+    const KERNEL_SCOPES: [&str; 5] = [
+        "read_subtree",
+        "write_structure",
+        "write_attribute",
+        "invoke_action",
+        "administer",
+    ];
+    match scope {
+        None => Ok(()),
+        Some(scope) if KERNEL_SCOPES.contains(&scope) => Ok(()),
+        Some(scope) => Err((
+            SchemaError::InvalidWriteScope {
+                key: key.clone(),
+                scope: scope.to_string(),
+            },
+            None,
+        )),
+    }
+}
+
 /// Every attribute key a predicate form reads.
 fn predicate_attrs(form: &PredicateForm) -> Vec<Key> {
     match form {

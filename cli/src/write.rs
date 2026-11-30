@@ -86,6 +86,15 @@ pub fn dispatch(
                 target: grant.target,
             })?
         }
+        // Journal time (SPEC-03 §9.12): absolute, µs, forward only. The
+        // Host moves it on its own interval; this verb moves it by hand.
+        "advance-time" => {
+            let args = Args::parse(words, &[], &[]).map_err(arg)?;
+            let to_us = one(&args, "to_us (journal time, µs)")?;
+            session.execute(Command::AdvanceTime {
+                to_us: parse_u64(to_us, "journal time in µs")?,
+            })?
+        }
         other => return Err(usage(format!("unknown command `{other}`; try --help"))),
     };
     reply_record(&reply, out);
@@ -376,6 +385,21 @@ fn reply_record(reply: &Reply, out: &mut Out) {
             ("cancelled", Json::from(cancelled.len())),
         ],
         Reply::Schema { epoch } => vec![("schema_epoch", Json::from(*epoch))],
+        Reply::Advanced { to_us, fired } => vec![
+            ("to_us", Json::from(*to_us)),
+            ("fired", Json::from(fired.len())),
+            (
+                "firings",
+                Json::Array(
+                    fired
+                        .iter()
+                        .map(|(node, transition)| {
+                            Json::String(format!("{}:{}", node.0, transition.as_str()))
+                        })
+                        .collect(),
+                ),
+            ),
+        ],
         Reply::Ok => vec![("ok", Json::Bool(true))],
     };
     out.record(&fields);

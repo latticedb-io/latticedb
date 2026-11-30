@@ -212,13 +212,32 @@ pub fn compile_with_lineage(
             });
         }
         for e in &t.effects {
-            if let Effect::Spawn { instance_of } = e
-                && !catalog.node_types.contains_key(instance_of)
-            {
-                return Err(SchemaError::NotFound {
-                    namespace: "node_type",
-                    key: instance_of.clone(),
+            if let Effect::Spawn { instance_of } = e {
+                let spawned =
+                    catalog
+                        .node_types
+                        .get(instance_of)
+                        .ok_or_else(|| SchemaError::NotFound {
+                            namespace: "node_type",
+                            key: instance_of.clone(),
+                        })?;
+                // Containment is enforced at node creation (SPEC-01 §11): a
+                // spawned child hangs under a node of its type's parent type.
+                // A transition of model M runs on nodes of the types that use
+                // M — one of them must be that parent (ED-17).
+                let hosted = spawned.parent_type.as_ref().is_some_and(|parent| {
+                    catalog
+                        .node_types
+                        .values()
+                        .any(|nt| nt.state_model == t.model && nt.key == *parent)
                 });
+                if !hosted {
+                    return Err(SchemaError::SpawnContainment {
+                        transition: t.key.clone(),
+                        instance_of: instance_of.clone(),
+                        parent: spawned.parent_type.clone(),
+                    });
+                }
             }
         }
         for r in &t.requirements {

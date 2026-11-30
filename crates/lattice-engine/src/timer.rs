@@ -19,7 +19,7 @@
 
 use lattice_core::ids::NodeId;
 use lattice_schema::key::Key;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// What happens when a timer fires.
@@ -78,12 +78,29 @@ pub struct Due {
     pub armed_us: u64,
 }
 
+/// Which of a transition's two timers an entry is — a transition may
+/// declare BOTH a lag and a deadline, so they are indexed apart (ED-40).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TimerClass {
+    Lag,
+    Deadline,
+}
+
+impl TimerKind {
+    fn class(&self) -> TimerClass {
+        match self {
+            TimerKind::Lag => TimerClass::Lag,
+            TimerKind::Deadline { .. } => TimerClass::Deadline,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TimerWheel {
     /// fire_at_us → entries (BTreeMap = chronological pop).
     heap: BTreeMap<u64, Vec<TimerEntry>>,
-    /// (node id, transition) → fire_at_us (cancellation index).
-    index: BTreeMap<(u32, Key), u64>,
+    /// (node id, transition, timer class) → fire_at_us (cancellation index).
+    index: BTreeMap<(u32, Key, TimerClass), u64>,
 }
 
 impl TimerWheel {
@@ -137,7 +154,7 @@ impl TimerWheel {
         fire_at: u64,
         armed_us: u64,
     ) -> Result<(), TimerError> {
-        let idx = (node.0, transition.clone());
+        let idx = (node.0, transition.clone(), kind.class());
         if self.index.contains_key(&idx) {
             return Err(TimerError::AlreadyArmed {
                 node: node.0,
@@ -156,19 +173,24 @@ impl TimerWheel {
 
     /// Cancel both timers for (node, transition) — on state exit.
     pub fn cancel(&mut self, node: NodeId, transition: &Key) -> Result<(), TimerError> {
-        let idx = (node.0, transition.clone());
-        let Some(&fire_at) = self.index.get(&idx) else {
+        let mut any = false;
+        for class in [TimerClass::Lag, TimerClass::Deadline] {
+            let idx = (node.0, transition.clone(), class);
+            if let Some(fire_at) = self.index.remove(&idx) {
+                any = true;
+                if let Some(list) = self.heap.get_mut(&fire_at) {
+                    list.retain(|e| !(e.node == node && &e.transition == transition));
+                    if list.is_empty() {
+                        self.heap.remove(&fire_at);
+                    }
+                }
+            }
+        }
+        if !any {
             return Err(TimerError::NotArmed {
                 node: node.0,
                 transition: transition.clone(),
             });
-        };
-        self.index.remove(&idx);
-        if let Some(list) = self.heap.get_mut(&fire_at) {
-            list.retain(|e| !(e.node == node && &e.transition == transition));
-            if list.is_empty() {
-                self.heap.remove(&fire_at);
-            }
         }
         Ok(())
     }
@@ -176,11 +198,11 @@ impl TimerWheel {
     /// Cancel ALL timers for a node (state exit invalidates every timer
     /// armed from the departed state).
     pub fn cancel_node(&mut self, node: NodeId) -> usize {
-        let keys: Vec<(u32, Key)> = self
+        let keys: BTreeSet<(u32, Key)> = self
             .index
             .keys()
-            .filter(|(n, _)| *n == node.0)
-            .cloned()
+            .filter(|(n, _, _)| *n == node.0)
+            .map(|(n, t, _)| (*n, t.clone()))
             .collect();
         let mut cancelled = 0usize;
         for (n, t) in keys {
@@ -194,7 +216,10 @@ impl TimerWheel {
     /// Has the lag elapsed for (node, transition) at `now_us`? True when no
     /// lag timer is armed (never armed, or already cancelled by state exit).
     pub fn lag_ok(&self, node: NodeId, transition: &Key, now_us: u64) -> bool {
-        match self.index.get(&(node.0, transition.clone())) {
+        match self
+            .index
+            .get(&(node.0, transition.clone(), TimerClass::Lag))
+        {
             Some(&fire_at) => now_us >= fire_at,
             None => true,
         }
@@ -202,19 +227,19 @@ impl TimerWheel {
 
     /// The fire_at timestamp for an armed timer (lag remaining math).
     pub fn fire_at(&self, node: NodeId, transition: &Key) -> Option<u64> {
-        self.index.get(&(node.0, transition.clone())).copied()
+        self.index
+            .get(&(node.0, transition.clone(), TimerClass::Lag))
+            .copied()
     }
 
-    /// Is a deadline armed for (node, transition)?
+    /// Is a deadline armed for (node, transition)? The transition may also
+    /// hold a lag entry — either order in the heap.
     pub fn deadline_armed(&self, node: NodeId, transition: &Key) -> bool {
-        matches!(
-            self.heap
-                .values()
-                .flatten()
-                .find(|e| e.node == node && &e.transition == transition)
-                .map(|e| &e.kind),
-            Some(TimerKind::Deadline { .. })
-        )
+        self.heap.values().flatten().any(|e| {
+            e.node == node
+                && &e.transition == transition
+                && matches!(e.kind, TimerKind::Deadline { .. })
+        })
     }
 
     /// Pop all entries due at or before `now_us`, chronologically.
@@ -224,7 +249,8 @@ impl TimerWheel {
         for fire_at in keys {
             if let Some(list) = self.heap.remove(&fire_at) {
                 for e in list {
-                    self.index.remove(&(e.node.0, e.transition.clone()));
+                    self.index
+                        .remove(&(e.node.0, e.transition.clone(), e.kind.class()));
                     due.push(Due {
                         node: e.node,
                         transition: e.transition,
