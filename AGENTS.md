@@ -90,6 +90,16 @@ decision log or MANIFEST §10) approved by the architect pair. **No silent spec 
     (BACKLOG SQ) to put to the architect pair, NEVER an implementation choice. When a
     concept turns out to have been guessed, fix the code AND record it in
     `docs/MODEL.md` §11 so it is not guessed again after a restart.
+12. **Schema updates never delete data (owner-mandated).** A schema txn may add,
+    deprecate, tighten, restructure and remove definitions; it never deletes a cell, a
+    node or an edge. A removal is refused `R13_IN_USE` while live data depends on it
+    (SPEC-01 §19 DEC-15); data dies only with an explicit data command. Every new schema
+    op states its live-data guard or deletes nothing, and a test proves it.
+13. **Version discipline (owner-mandated).** One product version — the workspace's in
+    `Cargo.toml`. Every change a user could notice adds a line to `CHANGELOG.md` under
+    *Unreleased*, citing its task and DEC. `main` is always releasable. A version is cut
+    only as an annotated, pushed `v…` tag, by the checklist in `docs/VERSIONING.md`;
+    before 1.0.0 only the stage label and the cut number move.
 
 ## Rust rules (owner-mandated)
 

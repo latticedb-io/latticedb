@@ -32,9 +32,10 @@ M0–M2 tagged. M3 in progress under the re-cut order (MANIFEST §10 "Sequence r
   evaluation point). Tests: `lattice-tx` kernel_semantics 31, records_golden 8,
   guard_arming 6; `lattice-schema` opslog_dec 2; `latticedb` journal_clock 3; CLI
   acceptance 13. Decided 2026-11-30: SQ-60 → DEC-11 (T-324 proposed), SQ-61 → DEC-13
-  (T-325 proposed). Open for the owner: SQ-58, SQ-59, the placement of T-324/T-325, the
-  release enforcement's timing, VERSIONING §8, the dwell rule of DEC-13 (included as
-  proposed), and SQ-10 (touches T-317).
+  SQ-59 → DEC-14, SQ-58 → DEC-15 (a schema update never deletes data — AGENTS rule
+  12), SQ-10 → SPEC-02 §12.17; order T-318 → T-325 → T-324 → T-321; versioning in
+  force (AGENTS rule 13; the release command and tag check in T-319). Open: SQ-62
+  (where the SDKs live — decide by M4).
 - **T-316 full CLI — `review`** (`docs/CLI.md`, SPEC-02 §12.16): the command
   registry (writes, reads, cursors, watch, schema plan/apply/bundle/dump, ops, script
   mode + txn), the config completion it is the first consumer of (53 parameters), the

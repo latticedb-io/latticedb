@@ -477,3 +477,11 @@ are never exposed here.
     attribute's declared type, rows, schema-op lines — are code-owned by one parser
     module with a golden test, documented in `--help` and `docs/CLI.md`; this DEC pins
     the verb set and the output forms.
+17. **A state-locked write — DEC (2026-11-30, architect pair — found T-313 (BACKLOG
+    SQ-10), owner's go-ahead).** A write to an attribute the node's state locks is
+    `FORBIDDEN`; the hint says why — "state lock: `<attr>` is not writable while the node
+    is in state `<state>`". No dedicated code. **Registry discipline (owner):** one code
+    per KIND of failure, and the hint always carries the specific reason — so
+    near-synonyms of an existing code are not added (the §12.11 precedent: `NOT_FOUND` +
+    hint). A new code needs a kind of failure nothing existing describes — one a client
+    must branch on.

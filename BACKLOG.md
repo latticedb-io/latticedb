@@ -90,7 +90,7 @@ plus a `.checkpoint` — from memory).
 | 26 | SQ-07 | T-316, T-319 | Host → Database has no task | DECIDED 2026-11-29 — MANIFEST §10 + ARCH §4: new task T-322 (Host database registry) BEFORE T-316; T-319 depends on it |
 | 27 | SQ-32 | T-319 | tag and record registries only in code | write into the specs by DEC |
 | 28 | SQ-04 | T-319 | control-frame wire contract unpinned | DEC in SPEC-02 §12 |
-| 29 | SQ-10 | T-317 | no code for a state-locked write | add `ATTR_LOCKED` |
+| 29 | SQ-10 | T-317 | no code for a state-locked write | DECIDED 2026-11-30 — SPEC-02 §12.17: `FORBIDDEN` + hint, no new code; one code per kind of failure |
 | 30 | SQ-11 | T-319 | `CURSOR_EXPIRED` has no code | DECIDED — SPEC-02 §12.11 |
 | 31 | SQ-05 | T-319 | PROXY v2 length read little-endian | upstream network order |
 | 32 | SQ-34 | T-402 | TLS design | rustls, pin frame + config |
@@ -111,15 +111,16 @@ plus a `.checkpoint` — from memory).
 | 49 | SQ-56 | T-316 review | `schema plan` numbers planned steps, a set is two — not file lines | RECORDED 2026-11-30 — recommendation (a): keep, documented in `docs/CLI.md` |
 | 50 | SQ-25 | T-316 review | the §9.14 readings — "temporal" = a Timestamp / Duration attribute; bool has no frame stage | CONFIRMED by the owner 2026-11-30 |
 | 51 | SQ-57 | T-318 | the grant model over the containment tree — graph, subtree, node — and its edge cases are not written down | RESEARCH T-323 (owner request 2026-11-30) — options paper + recommendation in `docs/ACCESS-CONTROL.md`, before T-318's authorization half |
-| 52 | SQ-58 | T-317 review | no op edits a set's members, and no command deletes a cell — so an attribute that ever joined a set can never be removed | RECORDED 2026-11-30 — recommendation: leave for v1, document; an `AlterAttributeSet` and a cell delete are post-v1 candidates |
-| 53 | SQ-59 | T-317 review | SGT-13.1 names a code the §7 registry does not have (`NON_MONOTONE_PREDICATE`) | RECORDED 2026-11-30 — the kernel refuses with `SCHEMA`, the CLI grammar with exit 2; recommendation: reword the test row |
+| 52 | SQ-58 | T-317 review | no op edits a set's members, and no command deletes a cell — so an attribute that ever joined a set can never be removed | DECIDED 2026-11-30 — SPEC-01 §19 DEC-15: a schema update never deletes data; (a) for v1; v2 lifecycle ED-41 |
+| 53 | SQ-59 | T-317 review | SGT-13.1 names a code the §7 registry does not have (`NON_MONOTONE_PREDICATE`) | DECIDED 2026-11-30 — SPEC-01 §19 DEC-14; the row is corrected in place |
 | 47 | ED-36 | T-501 | the whole host config is parsed and read by nothing; three `storage` keys can have no effect in v1 | RECORDED 2026-11-29 — T-316 wires the kernel limits; the rest lands with its task |
 | 48 | ED-37 | T-322 | a database directory has no single-writer lock — two opens corrupt the journal | RECORDED 2026-11-29 — FIXED in T-322 (kernel-held `LOCK`, ARCH §4) |
 | 54 | SQ-60 | T-318, T-324 | engine-fired transitions execute no effects — state motion only | DECIDED 2026-11-30 — SPEC-01 §19 DEC-11: effects apply to every firing; implement T-324 (after T-318) |
 | 55 | SQ-61 | T-318 | a GUARD edge's `lag_ms` / `deadline_ms` / `predicate` have no kernel surface | DECIDED 2026-11-30 — SPEC-01 §19 DEC-13: `{sigma, tau, lag_ms?, predicate?}`, the lag from arming, `deadline_ms` removed; implement T-325 (staged: the predicate first) |
 | 56 | ED-38 | T-317 review | three defects on the engine's timer path, hidden while journal time never moved | FIXED in T-317 |
 | 57 | ED-39 | T-317 review | a guard on a τ with a lag poisoned the kernel; a lag elapsing was no evaluation point | FIXED in T-317 (SPEC-01 §19 DEC-12) |
-| 58 | ED-40 | T-318 | two GUARD edges with the same σ between one source and target — only the first is ever fired | RECORDED 2026-11-30 (verified) — fix with the SQ-61 implementation: every matching edge is evaluated |
+| 58 | ED-40 | T-318 | two GUARD edges with the same σ between one source and target — only the first is ever fired | RECORDED 2026-11-30 (verified) — fix in T-325: every matching edge is evaluated |
+| 59 | SQ-62 | M4 (the Kotlin SDK) | where the SDKs live — one repository or one each | owner's question 2026-11-30 — recommendation (b): the Rust workspace stays, each non-Rust SDK its own repository, the contract shared; decide by M4 |
 
 
 **SQ-01 · RemoveAttribute op missing from the §16 registry · found T-209 ·
@@ -266,7 +267,10 @@ decision required.** SPEC-01 §7/§11: attribute locking is a consequence of sta
 (SGT-7.3) but the closed code registry (SPEC-02 §7) has no code for it and SGT-7.3 names
 none. T-313 maps the rejection to `FORBIDDEN` with a "state lock" hint so agents are not
 told to request a grant for a lock. Options: (a) keep `FORBIDDEN` + hint; (b) DEC adding a
-dedicated code (e.g. `ATTR_LOCKED`).
+dedicated code (e.g. `ATTR_LOCKED`). **DECIDED 2026-11-30 (owner): (a) — SPEC-02 §12.17:
+`FORBIDDEN` + hint, no new code.** The rule behind it: one code per KIND of failure, and
+the hint always carries the specific reason — near-synonyms of an existing code are not
+added (the SQ-11 precedent).
 
 **SQ-11 · `CURSOR_EXPIRED` has no code in the closed registry · found T-314 · owner
 decision required.** **DECIDED 2026-11-28 (SPEC-02 §12.11):** `NOT_FOUND` + hint; no new code. SPEC-02 §8 says an idle cursor is server-side GC'd and a later fetch
@@ -1231,6 +1235,16 @@ is a v2 lifecycle: `AlterAttributeSet {add, remove}` + a cell delete);
 (b) add both ops now. Recommendation: (a) — it is what the frozen registry
 says, and a schema change that deletes data deserves its own decision.
 
+**DECIDED 2026-11-30 (owner): (a) for v1 — and the rule behind it is now
+written: a schema update never deletes data (SPEC-01 §19 DEC-15; `docs/MODEL.md`
+§6; AGENTS.md rule 12).** The owner's reading: the database is non-destructive
+storage as well — an attribute any node instance ever used stays while that node
+exists; data dies with an explicit command (the node's deletion), never with a
+schema update. Audited the same day: every removing or altering op in the registry
+is guarded by live data or touches none; none deletes a cell, a node or an edge.
+The v2 lifecycle — `AlterAttributeSet` and the question of clearing a cell — is
+ED-41.
+
 **SQ-59 · `NON_MONOTONE_PREDICATE` is not a code the registry has · found on the
 T-317 pass 2026-11-30 · owner decision required (wording).** SGT-13.1 expects a
 rule with an unknown form or an embedded expression to be "rejected
@@ -1240,7 +1254,8 @@ the kernel does: a transition naming a rule key that does not exist is refused
 `SCHEMA` at the schema txn; the CLI grammar refuses an unknown form or an
 expression at parse (exit 2), naming the whitelist. Options: (a) reword the
 test row to "`SCHEMA` at commit; refused at the grammar" (recommendation);
-(b) add the code to the registry by DEC.
+(b) add the code to the registry by DEC. **DECIDED 2026-11-30 (owner): (a) —
+SPEC-01 §19 DEC-14; the SGT-13.1 row is corrected in place.**
 
 **A reading for the owner's eye — what DEPRECATION does (T-317, 2026-11-30).**
 SPEC-01 §16 gives the discipline "deprecate → drain → remove" and the law
@@ -1440,3 +1455,9 @@ deadline (§9 `timing`) could not arm the second. All three are fixed, each with
 kernel test, and recorded in `docs/MODEL.md` §11.
 
 **ED-39 · A guard on a transition with a lag poisoned the kernel, and a lag elapsing was no evaluation point · found T-317 · FIXED in T-317 (SPEC-01 §19 DEC-12).** STATE.md asked T-317's lag path to honour DEC-10's arming rule, and no test covered a guard onto a τ that carries `timing.lag_ms`. Probed: `LINK` of such a GUARD while the lag had not elapsed failed with "kernel invariant broken: propagation failed: … lag 100ms not elapsed" and poisoned the database — `fire_guard_if_armed` mapped every dispatch error but `RequirementsUnmet` and `StateMismatch` onto a propagation error, and the kernel treats one as a post-sequencing fault. Had the link succeeded, the guard would never have fired either: DEC-10's evaluation points are the edge, the source's motion and cell writes — not time — so nothing re-evaluated the guard when its lag elapsed. Both fixed: a lag-blocked guard is armed and waits (`BLOCKERS`: `lag_pending` with what remains), and the `ADVANCE_TIME` unit that pops a lag marker puts the node on the worklist as `Dirty::Lag`, which re-evaluates the guards pointing at it — live and replay alike. Test: `guard_arming::a_guard_fired_transition_respects_its_lag_and_fires_when_the_lag_elapses` (four mutations killed). Before T-317 nothing could hit it twice over: `logical_us` never moved, so a lag never elapsed.
+
+**ED-40 · Two GUARD edges with the same σ between one source and target — only the first is ever fired · found on the SQ-61 worked examples 2026-11-30 · for T-325 (DEC-13).** `Machine::guard_tau_for` walks the source's outgoing GUARD edges and returns the τ of the FIRST edge whose σ equals the source's current state; `fire_guard_if_armed` fires that one and never looks at the next. Verified: "catch, then wait" on a project — one guard into a `cooling` state, a second onto the same σ with a 3-day lag — left it in `cooling` thirty days later, while the same lagged τ behind ONE guard fires on time (`guard_arming`). No test covered a pair with two guards. A defect, not a reading: DEC-10 evaluates every edge. T-325 evaluates every matching edge, each with its own lag.
+
+**SQ-62 · Where the SDKs live — one repository, or one each · the owner's question 2026-11-30 · to decide by M4 (the Kotlin SDK).** Facts: the product is one Rust workspace today (kernel, Host, CLI, wire, pooler, admin); the Kotlin SDK is M4 (SQ-40); the wire protocol is versioned apart from the product (SPEC-02 §3; `docs/VERSIONING.md` §3); an SDK is published to its language's channel (Maven Central, npm, PyPI) on its own cadence. Options: (a) everything in one repository; (b) the Rust workspace stays, each non-Rust SDK gets its own repository, and the CONTRACT is shared — the specs, a machine-readable frame schema and the conformance suite, produced here and consumed there; (c) one separate repository for all the SDKs. How it is usually done: databases keep the server — and sometimes one reference driver — in the main repository and the other drivers in their own, tied together by a shared driver-conformance suite; a company with a monorepo practice keeps SDKs as directories. Recommendation: (b). An SDK versions against the WIRE protocol, not the product; its toolchain, CI, release channel and issue tracker are its own; the core repository stays Rust-only; an SDK contributor never clones the database. A Rust client, if ever, is the exception — same toolchain, a workspace crate. The cost of (b) is coordination on a protocol change, and the wire version rule ("same major, client minor ≤ server minor") plus the conformance suite are what pay it. When decided: wording in ARCHITECTURE §2 and §13.
+
+**ED-41 · The attribute lifecycle after v1 — editing a set's members, and clearing a cell · from SQ-58 · owner 2026-11-30: after v1.** `AlterAttributeSet {set_key, add, remove}` — a reference edit, refused `R13_IN_USE` while a live cell of the member exists on a node of a type carrying the set — is what lets an unused attribute leave its set and then be removed (DEC-15). Separate, and a DATA command that needs its own decision: clearing a cell, so an attribute can be drained on nodes that stay. Until it exists, "ever used by a live node" and "holds a live cell" are the same fact; the day it exists, removal must say which of the two it means.

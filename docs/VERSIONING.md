@@ -1,9 +1,9 @@
 # Versioning and releases
 
-> **Status: proposal, first half implemented (2026-11-30).** Sections 1–6 are
-> in force from the first tag; §8 lists the decisions still open for the owner.
-> The normative meaning of each version axis is the spec that defines it; this
-> page is how we use them.
+> **Status: in force (owner, 2026-11-30).** §1–§8 are decided as written; §9's
+> enforcement lands as stated there — the AGENTS.md rule now, the command and the CI
+> job with T-319. The normative meaning of each version axis is the spec that defines
+> it; this page is how we use them.
 
 ## 1. Two different things called "v1"
 
@@ -150,17 +150,17 @@ Compatibility promises per stage:
 4. **Promised in writing:** the 1.0 column of §3 is the policy, and every
    known limitation is in the release notes.
 
-## 8. Open for the owner
+## 8. The owner's decisions (2026-11-30)
 
-| # | Question | Recommendation |
+| # | Question | Decision |
 |---|---|---|
-| 1 | The naming line | `0.1.0-alpha.N → -beta.N → -rc.N → 1.0.0` (§2), not milestone-numbered minors |
-| 2 | When beta starts | when an outsider can install and use it: listeners + Kotlin SDK, after T-320 (end of M4) |
-| 3 | crates.io | at 1.0.0; betas from tags |
-| 4 | A rule for AGENTS.md | add "Version discipline" beside rule 9: one version in `Cargo.toml`, a changelog line per visible change, a version tag per cut, `main` always releasable |
-| 5 | The dogfooding project | which project, and when it may start (at beta.1?) |
+| 1 | The naming line | as recommended: `0.1.0-alpha.N → -beta.N → -rc.N → 1.0.0` (§2), not milestone-numbered minors |
+| 2 | When beta starts | as recommended: when an outsider can install and use it — listeners + Kotlin SDK, after T-320 (end of M4) |
+| 3 | crates.io | as recommended: at 1.0.0; betas from tags |
+| 4 | A rule for AGENTS.md | agreed — AGENTS.md rule 13, "Version discipline" |
+| 5 | The dogfooding project | named after v1 (M5 passed), when the owner picks the project; until then gate 3 of §7 is open by design |
 
-## 9. Making it binding — proposed (owner's question 2026-11-30: "how to strongly implement it")
+## 9. Making it binding — agreed 2026-11-30 (the owner's question: "how to strongly implement it")
 
 A version rule that depends on remembering is not a rule. Six steps turn §2–§6 into
 things a machine refuses to violate:
@@ -185,10 +185,11 @@ things a machine refuses to violate:
 6. **A rule in AGENTS.md** ("Version discipline", §8 #4) so every session follows it
    between releases: a changelog line per visible change, `main` always releasable.
 
-Steps 2–5 are one script and one CI job. Proposed to land with the first release
-that ships binaries (T-319), or at once if the owner wants it binding today.
+Steps 2–5 are one script and one CI job; they land with T-319, the first release
+that ships binaries (T-319's row carries them). Step 6 is in force from today
+(AGENTS.md rule 13).
 
-**When minors start.** After `1.0.0` — the owner's reading is right. Until then X and
+**When minors start.** After `1.0.0` — the owner's reading, confirmed. Until then X and
 Y stay `0.1` (§2a): a breaking change costs a `BREAKING` line, nothing more, which is
 exactly what the pre-1.0 stage is for. The first compatible addition after 1.0.0 is
 `1.1.0`; the first fix after it is `1.1.1`; anything we already know will break

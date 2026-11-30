@@ -243,8 +243,17 @@ checkpoint makes a stream seek again.
   touches nothing that exists. That IS the drain: what exists may leave (a node
   still moves out of a deprecated state), nothing new arrives. Removal is
   refused `R13_IN_USE` while anything live still holds the thing: a cell, a
-  node, a rule, an index, a set (BACKLOG SQ-58: with no op to edit a set, a
-  set member is held forever).
+  node, a rule, an index, a set (SQ-58 → DEC-15: with no op to edit a set, a set
+  member is held for v1).
+- **A schema update never deletes data [S]** (SPEC-01 §19 DEC-15; AGENTS.md
+  rule 12). Definitions may be added, deprecated, tightened, restructured and
+  removed — a removal is refused while live data depends on it, and a
+  definition nothing holds is the only thing a schema op removes. Data dies only
+  with an explicit data command (`DELETE_NODE`, `UNLINK`). Audited at T-317: no
+  op in the registry deletes a cell, a node or an edge.
+- **[S] One code per kind of failure; the hint carries the reason** (SPEC-02
+  §12.17): a state-locked write is `FORBIDDEN` + "state lock: …", never a
+  near-synonym code.
 
 ## 7. Time and epochs [S]
 

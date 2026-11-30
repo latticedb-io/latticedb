@@ -319,7 +319,7 @@ R7).
 
 | ID | Purpose | Principal target | Expected outcome | Level |
 |---|---|---|---|---|
-| SGT-13.1 | whitelist closed | rule with unknown form / embedded expression | rejected `NON_MONOTONE_PREDICATE` | unit |
+| SGT-13.1 | whitelist closed | rule with unknown form / embedded expression; a transition naming a rule key that does not exist | an unknown form or an expression cannot be built (the whitelist is closed by construction): the grammar refuses it and names the whitelist; a missing rule key is rejected `SCHEMA` at the schema txn — no code `NON_MONOTONE_PREDICATE` exists (DEC-14) | unit |
 | SGT-13.2 | monotone attr pairing | rule `latest_cmp` over non-monotone attr | rejected at rule creation `SCHEMA` | unit |
 | SGT-13.3 | wall-clock ban | attempt time-based rule via non-catalog means | no such form compiles; only `epoch_gte` (journal time) accepted | unit |
 | SGT-13.4 | children aggregation | rule `children_state(success, all)` over 3 children | transitions false→true exactly when 3rd child reaches success terminal | integration |
@@ -548,3 +548,30 @@ exception.
   in two stages — the predicate first, then the edge lag. Record layout 3 gains optional
   fields; the arming moment is machine-local state on the edge and is made durable
   together with the timers (BACKLOG ED-15).
+- **DEC-14 (2026-11-30, architect pair — found on the T-317 pass (BACKLOG SQ-59), owner's
+  go-ahead):** the SGT-13.1 row named a code the registry does not have — a slip, and
+  one that describes the NEXT row's case. The whitelist is a closed set: an unknown form
+  or an embedded expression cannot be constructed; the grammar refuses it and names the
+  whitelist, and a transition naming a rule key that does not exist is rejected `SCHEMA`
+  at the schema txn. Monotonicity stays where SGT-13.2 puts it. The row above is
+  corrected in place. With SPEC-02 §12.17, the registry discipline: one code per KIND of
+  failure; a new code needs a kind nothing existing describes.
+- **DEC-15 (2026-11-30, owner — proposed on the T-317 review (BACKLOG SQ-58), wording by
+  the lead agent):** **a schema update never deletes data.** Definitions may be added,
+  deprecated, tightened, restructured and removed; a removal is refused `R13_IN_USE`
+  while live data depends on it, and a definition nothing holds is the only thing a
+  schema op may remove. Data dies only with an explicit data command — `DELETE_NODE`
+  (with its subtree, cells and edges) or `UNLINK` — never as a side effect of a schema
+  txn. This is what §16's "deprecate → drain → remove" and R13 already say, made one rule
+  every future op must satisfy: a new op states its live-data guard, or deletes nothing.
+  Audit at decision time (T-317): every removing or altering op in the registry is
+  guarded or touches no data — `DropGraph` (live nodes); `RemoveEnumValue`,
+  `RemoveRecordField`, `RemoveAttribute`, `AlterNodeType {remove_sets}` (live cells);
+  `RemoveState` (occupied); `RemoveRule` and `DropIndex` (definitions — an index is
+  derived state, DEC-09); `AlterAttributeCodec` (a part records the codec it was written
+  with); `AlterTransitionTiming` (future arming only). No op drops a node type, a model,
+  an enum, a record or a set. Consequence, accepted for v1 (SQ-58): an attribute that
+  ever joined a set stays, because no op edits a set's members. Until a command clears a
+  cell — none exists in v1, and it would be a data command needing its own decision
+  (BACKLOG ED-41) — "ever used by a live node" and "holds a live cell" are the same fact,
+  which is what `RemoveAttribute` checks.
