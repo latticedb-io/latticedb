@@ -332,6 +332,7 @@ fn column_rows(
                 attr: key(attr),
                 selector: Selector::All,
                 filter,
+                kernel: None,
             },
         )
         .expect("open a column cursor")

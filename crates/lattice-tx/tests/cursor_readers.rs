@@ -101,6 +101,7 @@ fn column_cursor(kernel: &mut Kernel) -> u64 {
                 attr: key("log"),
                 selector: Selector::All,
                 filter: CursorFilter::default(),
+                kernel: None,
             },
         )
         .expect("open")

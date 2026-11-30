@@ -200,6 +200,25 @@ attribute, per node; `top-k` = the greatest/least `k` cells; `aggregate` = over 
 attribute's cells; `merge-join-on-key` also aligns vectors of DIFFERENT nodes on equal
 `k` (nodes sharing a KeyType).
 
+**[S] The three folds (SPEC-02 §12.14; T-321).** A column cursor takes an optional
+`kernel` (`Read::CursorOpen {…, kernel}`); omitted, it lists the cells. With one, each
+node's cells — the cells the cursor would return, after its selector and its filter —
+are folded per node, and the pages carry the results in `(node, k)` order:
+- `latest_per_node` — the cell with the greatest `k`; a node without cells yields
+  nothing.
+- `top_k {k, direction}` — **[D] by KEY**: the `k` cells with the greatest keys (the
+  LAST `k` — "give me the latest N", SQ-54) or the least (the first `k`); a node with
+  fewer cells keeps them all; `k ≥ 1`. `cells_head` is this with a preview size.
+- `aggregate {fn}` — one value per node: `count`, `first`, `latest`, `min`, `max`,
+  `sum`, `avg`. `first` and `latest` ARE cells (their own `k` and `lsn`); every other
+  aggregate row carries the node's greatest `k` and `lsn` — what it was computed over.
+  `sum` needs a number, `avg` a number that is never a decimal, `min`/`max` an order;
+  anything else is refused at open (`INVALID_KIND_PARAMS`, naming what applies). A sum
+  that does not fit its type is refused (`LIMIT_EXCEEDED`) — the cursor stays usable.
+  `avg` of integers is an `f64`.
+- One node is paged at a time, whole: never more than one node's cells in memory,
+  whatever the vector (MCT-4.3).
+
 **Decided:** the `shared_key` cursor's parameters (SQ-13 → SPEC-02 §12.12); that no index
 image is persisted in v1 (SQ-53 → DEC-09, SPEC-01 §19); the read shapes (SQ-33 → SPEC-02
 §12.13): every cursor kind returns ONE ascending `(node_id, k)` sequence over every graph,

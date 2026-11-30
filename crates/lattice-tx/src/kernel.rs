@@ -36,10 +36,11 @@ use crate::command::{Command, Reply};
 use crate::error::{KernelError, TxError, codes, invariant};
 use crate::index::IndexStats;
 use crate::read::{
-    AlignedBatch, AlignedCell, AlignedFilter, AlignedRow, AlignedSchema, Batch, Budget, CellRow,
-    ColumnReader, ColumnSchema, CursorFilter, HistoryEvent, KeyScope, Read, ReadReply, Selection,
-    Selector, StreamPosition, StreamSpec, blockers_of, column_schema, graph_view, history_events,
-    node_view, select_nodes_from, value_bytes,
+    AggFn, AlignedBatch, AlignedCell, AlignedFilter, AlignedRow, AlignedSchema, Batch, Budget,
+    CellRow, ColumnReader, ColumnSchema, CursorFilter, Direction, HistoryEvent,
+    Kernel as CursorKernel, KeyScope, Read, ReadReply, Selection, Selector, StreamPosition,
+    StreamSpec, blockers_of, column_schema, graph_view, history_events, node_view,
+    select_nodes_from, value_bytes,
 };
 use crate::records::{Record, RecordData};
 use crate::state::{EngineState, Event, Subject};
@@ -194,6 +195,10 @@ struct CursorBody {
     /// The last node fully drained — a stream without a usable position
     /// seeks to the node after it.
     done_through: Option<u32>,
+    /// The per-node fold over the cells (SPEC-02 §12.14); a column cursor
+    /// only. One node is paged at a time, whole, and its RESULT rows are what
+    /// the pages carry.
+    kernel: Option<CursorKernel>,
 }
 
 /// One column of one graph: what it reads, and where its reader stopped.
@@ -1116,8 +1121,9 @@ impl Kernel {
                 attr,
                 selector,
                 filter,
+                kernel,
             } => self
-                .cursor_open(session, attr, selector, filter)
+                .cursor_open(session, attr, selector, filter, *kernel)
                 .map(ReadReply::Cursor),
             Read::SharedCursorOpen {
                 key_type,
@@ -1153,8 +1159,12 @@ impl Kernel {
         attr: &Key,
         selector: &Selector,
         filter: &CursorFilter,
+        kernel: Option<CursorKernel>,
     ) -> Result<u64, KernelError> {
         let (attr_id, schema) = column_schema(&self.state, attr)?;
+        if let Some(kernel) = &kernel {
+            check_kernel(&self.state, attr, kernel)?;
+        }
         let elem = self
             .state
             .catalog()
@@ -1184,6 +1194,7 @@ impl Kernel {
                 session,
                 body: CursorBody {
                     shape: Shape::Column,
+                    kernel,
                     key_type: None,
                     columns: vec![schema],
                     attrs: vec![attr_id],
@@ -1288,14 +1299,34 @@ impl Kernel {
             ));
         }
         let mut cursor = self.take_cursor(session, id)?;
-        let outcome = self.stream_aligned(&mut cursor.body, budget).and_then(
-            |(rows, remaining)| match cursor.body.shape {
-                Shape::Column => column_batch(&cursor.body, rows, remaining).map(Fetched::Column),
-                Shape::Aligned => {
-                    aligned_batch(&cursor.body, rows, remaining).map(Fetched::Aligned)
-                }
-            },
-        );
+        // A kernel cursor's fold may refuse (a sum that does not fit): that
+        // is not a storage fault — the cursor stays usable and the kernel
+        // stays healthy.
+        let outcome: Result<Fetched, CursorFault> = match cursor.body.kernel {
+            Some(kernel) => self
+                .stream_kernel(&mut cursor.body, kernel, budget)
+                .map(Fetched::Column),
+            None => self
+                .stream_aligned(&mut cursor.body, budget)
+                .and_then(|(rows, remaining)| match cursor.body.shape {
+                    Shape::Column => {
+                        column_batch(&cursor.body, rows, remaining).map(Fetched::Column)
+                    }
+                    Shape::Aligned => {
+                        aligned_batch(&cursor.body, rows, remaining).map(Fetched::Aligned)
+                    }
+                })
+                .map_err(CursorFault::Storage),
+        };
+        let outcome = match outcome {
+            Ok(fetched) => Ok(fetched),
+            Err(CursorFault::Refused(e)) => {
+                cursor.last_touch_us = (self.options.clock)();
+                self.cursors.insert(id, cursor);
+                return Err(e);
+            }
+            Err(CursorFault::Storage(e)) => Err(e),
+        };
         cursor.last_touch_us = (self.options.clock)();
         self.cursors.insert(id, cursor);
         match outcome {
@@ -1370,6 +1401,7 @@ impl Kernel {
                     streams,
                     buffer: None,
                     done_through: None,
+                    kernel: None,
                 },
                 last_touch_us: now,
             },
@@ -1537,6 +1569,45 @@ impl Kernel {
 
     /// Pull the next rows out of a cursor: ONE `(node_id, k)` sequence over
     /// every node in scope — `(rows, more are waiting)`.
+    /// A kernel cursor's page (SPEC-02 §12.14): whole nodes, one at a time,
+    /// each folded to its result rows — never more than one node's cells in
+    /// memory, whatever the vector. Stops when the row budget is reached, and
+    /// says `remaining` exactly: only when a further node is really there.
+    fn stream_kernel(
+        &mut self,
+        cursor: &mut CursorBody,
+        kernel: CursorKernel,
+        budget: Budget,
+    ) -> Result<Batch, CursorFault> {
+        let attr = cursor.attrs[0];
+        let mut rows: Vec<CellRow> = Vec::new();
+        let mut remaining = false;
+        loop {
+            // The next node, loaded before the budget is judged — so the
+            // answer about "more" is the reader's, not a guess.
+            if cursor.buffer.is_none() && !self.next_aligned_node(cursor)? {
+                break;
+            }
+            if rows.len() >= budget.rows {
+                remaining = true;
+                break;
+            }
+            let (node_rows, _) = self.stream_aligned(
+                cursor,
+                Budget {
+                    rows: usize::MAX,
+                    bytes: usize::MAX,
+                },
+            )?;
+            rows.extend(fold_kernel(kernel, attr, node_rows)?);
+        }
+        Ok(Batch {
+            schema: cursor.columns[0].clone(),
+            rows,
+            remaining,
+        })
+    }
+
     fn stream_aligned(
         &mut self,
         cursor: &mut CursorBody,
@@ -1576,6 +1647,10 @@ impl Kernel {
             if let Some(node) = drained {
                 cursor.done_through = Some(node);
                 cursor.buffer = None;
+                // A kernel folds one whole node at a time: stop at its end.
+                if cursor.kernel.is_some() {
+                    break 'fill;
+                }
             }
         }
         Ok((rows, remaining))
@@ -2336,6 +2411,284 @@ fn aligned_row(
 /// A one-column cursor's page: the cells of its single column. A row of a
 /// one-column cursor has exactly one cell — its `k` exists because the
 /// column has a cell there — so anything else is an invariant.
+/// Why a kernel cursor's fetch failed: the store's fault (the kernel stops
+/// serving), or the fold's refusal (it does not).
+enum CursorFault {
+    Storage(TxError),
+    Refused(KernelError),
+}
+
+impl From<TxError> for CursorFault {
+    fn from(e: TxError) -> Self {
+        CursorFault::Storage(e)
+    }
+}
+
+/// May this kernel fold this attribute's cells? Refused at open, naming the
+/// attribute's type and the functions that apply to it.
+fn check_kernel(state: &EngineState, attr: &Key, kernel: &CursorKernel) -> Result<(), KernelError> {
+    let def = state.catalog().attributes.get(attr).ok_or_else(|| {
+        KernelError::new(
+            codes::INTERNAL,
+            "",
+            format!("kernel over `{attr}`: the attribute has no definition in this epoch"),
+        )
+    })?;
+    match kernel {
+        CursorKernel::TopK { k, .. } if *k == 0 => Err(KernelError::new(
+            codes::INVALID_KIND_PARAMS,
+            "top_k takes k >= 1",
+            format!("top_k over `{attr}` with k = 0"),
+        )),
+        CursorKernel::Aggregate { f } => {
+            let scalar = match &def.attr_type {
+                AttrType::Scalar(s) => Some(*s),
+                AttrType::Vector {
+                    elem: ElemType::Scalar(s),
+                } => Some(*s),
+                _ => None,
+            };
+            if scalar.is_some_and(|s| f.applies_to(s)) {
+                Ok(())
+            } else {
+                let applicable: Vec<&str> = [AggFn::Count, AggFn::First, AggFn::Latest]
+                    .iter()
+                    .map(|f| f.name())
+                    .collect();
+                Err(KernelError::new(
+                    codes::INVALID_KIND_PARAMS,
+                    format!(
+                        "`{}` does not fold cells of `{}` of type {:?}",
+                        f.name(),
+                        attr,
+                        def.attr_type
+                    ),
+                    format!(
+                        "aggregate over `{attr}`: for this type the functions are {}",
+                        applicable.join(" | ")
+                    ),
+                ))
+            }
+        }
+        CursorKernel::LatestPerNode | CursorKernel::TopK { .. } => Ok(()),
+    }
+}
+
+/// One node's cells through a kernel (SPEC-02 §12.14). The rows arrive in
+/// ascending `k`. An aggregate row carries the node's greatest `k` and `lsn`
+/// — what it was computed over — except `first` and `latest`, which ARE cells.
+fn fold_kernel(
+    kernel: CursorKernel,
+    attr: AttrId,
+    rows: Vec<AlignedRow>,
+) -> Result<Vec<CellRow>, CursorFault> {
+    let cell = |row: &AlignedRow| -> Result<CellRow, CursorFault> {
+        let Some(cell) = row.cells[0].as_ref() else {
+            return Err(TxError::Invariant {
+                detail: format!(
+                    "a one-column cursor row at ({}, {}) without a cell",
+                    row.node, row.k
+                ),
+            }
+            .into());
+        };
+        Ok(CellRow {
+            node: row.node,
+            attr,
+            k: row.k,
+            lsn: cell.lsn,
+            value: cell.value.clone(),
+        })
+    };
+    match kernel {
+        CursorKernel::LatestPerNode => Ok(rows.last().map(cell).transpose()?.into_iter().collect()),
+        CursorKernel::TopK { k, direction } => {
+            let k = k as usize;
+            let kept: Vec<AlignedRow> = match direction {
+                Direction::Greatest => {
+                    let skip = rows.len().saturating_sub(k);
+                    rows.into_iter().skip(skip).collect()
+                }
+                Direction::Least => rows.into_iter().take(k).collect(),
+            };
+            kept.iter().map(cell).collect()
+        }
+        CursorKernel::Aggregate { f } if matches!(f, AggFn::First | AggFn::Latest) => {
+            // They ARE cells: the first, or the last.
+            let picked = if f == AggFn::First {
+                rows.first()
+            } else {
+                rows.last()
+            };
+            Ok(picked.map(cell).transpose()?.into_iter().collect())
+        }
+        CursorKernel::Aggregate { f } => {
+            let Some(&AlignedRow { node, k, .. }) = rows.last() else {
+                return Ok(Vec::new());
+            };
+            let lsn = rows
+                .iter()
+                .filter_map(|r| r.cells[0].as_ref().map(|c| c.lsn))
+                .max()
+                .unwrap_or(0);
+            let mut values = Vec::with_capacity(rows.len());
+            for row in &rows {
+                if let Some(cell) = row.cells[0].as_ref() {
+                    values.push(cell.value.clone());
+                }
+            }
+            let value = aggregate(f, node, &values)?;
+            Ok(vec![CellRow {
+                node,
+                attr,
+                k,
+                lsn,
+                value,
+            }])
+        }
+    }
+}
+
+/// Fold one node's values with one function. A sum that does not fit its type
+/// is refused, never wrapped.
+fn aggregate(f: AggFn, node: u32, values: &[Value]) -> Result<Value, CursorFault> {
+    use Value::*;
+    match f {
+        AggFn::Count => Ok(I64(i64::try_from(values.len()).map_err(|_| {
+            TxError::Invariant {
+                detail: format!("node {node} holds more cells than i64"),
+            }
+        })?)),
+        // `first` and `latest` are cells — handled by the caller.
+        AggFn::First | AggFn::Latest => Err(TxError::Invariant {
+            detail: format!("node {node}: first/latest are cells, not folds"),
+        }
+        .into()),
+        AggFn::Min | AggFn::Max => {
+            let want_greater = f == AggFn::Max;
+            let mut best = values[0].clone();
+            for v in &values[1..] {
+                // `best > v`: `v` is the smaller — the min wants it. `best < v`:
+                // the max does. Equal and incomparable keep the earlier cell.
+                let take = match order(&best, v) {
+                    Some(std::cmp::Ordering::Greater) => !want_greater,
+                    Some(std::cmp::Ordering::Less) => want_greater,
+                    _ => false,
+                };
+                if take {
+                    best = v.clone();
+                }
+            }
+            Ok(best)
+        }
+        AggFn::Sum | AggFn::Avg => {
+            let n = values.len();
+            let sum = match &values[0] {
+                I64(_) => {
+                    let total = values.iter().try_fold(0i128, |acc, v| match v {
+                        I64(x) => Ok(acc + i128::from(*x)),
+                        _ => Err(()),
+                    });
+                    match total {
+                        Ok(total) => Folded::Int(total),
+                        Err(()) => return Err(mixed(node)),
+                    }
+                }
+                F64(_) => {
+                    let total = values.iter().try_fold(0.0f64, |acc, v| match v {
+                        F64(x) => Ok(acc + *x),
+                        _ => Err(()),
+                    });
+                    match total {
+                        Ok(total) => Folded::Float(total),
+                        Err(()) => return Err(mixed(node)),
+                    }
+                }
+                Decimal(d) => {
+                    let scale = d.scale;
+                    let total = values.iter().try_fold(0i128, |acc, v| match v {
+                        Decimal(x) if x.scale == scale => Ok(acc + x.unscaled),
+                        _ => Err(()),
+                    });
+                    match total {
+                        Ok(total) => Folded::Decimal(total, *d),
+                        Err(()) => return Err(mixed(node)),
+                    }
+                }
+                _ => return Err(mixed(node)),
+            };
+            match sum {
+                Folded::Float(total) => Ok(F64(if f == AggFn::Avg {
+                    total / n as f64
+                } else {
+                    total
+                })),
+                Folded::Decimal(total, d) => {
+                    if f == AggFn::Avg {
+                        return Err(TxError::Invariant {
+                            detail: format!("avg of a decimal on node {node}: refused at open"),
+                        }
+                        .into());
+                    }
+                    let fits = -(10i128.pow(u32::from(d.precision))) < total
+                        && total < 10i128.pow(u32::from(d.precision));
+                    if !fits {
+                        return Err(overflow(node, "decimal"));
+                    }
+                    Ok(Decimal(lattice_core::value::Decimal {
+                        unscaled: total,
+                        scale: d.scale,
+                        precision: d.precision,
+                    }))
+                }
+                Folded::Int(total) => {
+                    let total = i64::try_from(total).map_err(|_| overflow(node, "i64"))?;
+                    Ok(if f == AggFn::Avg {
+                        F64(total as f64 / n as f64)
+                    } else {
+                        I64(total)
+                    })
+                }
+            }
+        }
+    }
+}
+
+enum Folded {
+    Int(i128),
+    Float(f64),
+    Decimal(i128, lattice_core::value::Decimal),
+}
+
+fn mixed(node: u32) -> CursorFault {
+    TxError::Invariant {
+        detail: format!("node {node}: cells of more than one type under one attribute"),
+    }
+    .into()
+}
+
+fn overflow(node: u32, ty: &str) -> CursorFault {
+    CursorFault::Refused(KernelError::new(
+        codes::LIMIT_EXCEEDED,
+        format!("the sum of node {node}'s cells does not fit {ty}"),
+        "aggregate sum overflows",
+    ))
+}
+
+/// The order of two values of one scalar type; `None` across types.
+fn order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    use Value::*;
+    Some(match (a, b) {
+        (I64(x), I64(y)) => x.cmp(y),
+        (F64(x), F64(y)) => x.partial_cmp(y)?,
+        (Decimal(x), Decimal(y)) if x.scale == y.scale => x.unscaled.cmp(&y.unscaled),
+        (Str(x), Str(y)) => x.cmp(y),
+        (Timestamp(x), Timestamp(y)) | (Duration(x), Duration(y)) => x.cmp(y),
+        (Bool(x), Bool(y)) => x.cmp(y),
+        _ => return None,
+    })
+}
+
 fn column_batch(
     body: &CursorBody,
     rows: Vec<AlignedRow>,

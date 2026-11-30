@@ -414,6 +414,7 @@ fn sgt_12_1_by_state_index_equals_the_manual_filter_and_drop_rebuild_is_identica
                         state: key("open"),
                     },
                     filter: Default::default(),
+                    kernel: None,
                 },
             )
             .expect("open a by_state cursor")
@@ -639,6 +640,7 @@ fn selectors_fall_back_to_the_scan_only_while_no_index_is_declared() {
                 attr: key("title"),
                 selector: Selector::AttrPresence { attr: key("title") },
                 filter: Default::default(),
+                kernel: None,
             },
         )
         .expect("open cursor")
@@ -689,6 +691,7 @@ fn selectors_fall_back_to_the_scan_only_while_no_index_is_declared() {
                 attr: key("title"),
                 selector: Selector::AttrPresence { attr: key("title") },
                 filter: Default::default(),
+                kernel: None,
             },
         )
         .expect("open cursor")
@@ -735,6 +738,7 @@ fn selectors_fall_back_to_the_scan_only_while_no_index_is_declared() {
                     set: key("no_such_set"),
                 },
                 filter: Default::default(),
+                kernel: None,
             },
         )
         .expect_err("unknown set");

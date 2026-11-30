@@ -129,7 +129,12 @@ entry + the owning spec + `docs/MODEL.md`.
   (ED-42), the enabled-action index kept between units and warmed at open, composition
   never crossing a graph (SGT-15.2), SGT-13.4 / 15.1 / 15.3 tested. Tests:
   `lattice-tx` kernel_aggregation 6; six mutations killed. The authorization half
-  (R11 + grants, SGT-14.x, WPT-7.5) waits on `docs/ACCESS-CONTROL.md` §9 (D1–D9). Also lands there: the
+  (R11 + grants, SGT-14.x, WPT-7.5) waits on `docs/ACCESS-CONTROL.md` §9 (D1–D9).
+- **T-321 cursor kernels — `review`** (2026-11-30): `Read::CursorOpen { kernel }` —
+  `latest_per_node`, `top_k` (by key), `aggregate` (one node at a time; refusals at
+  open; an overflowing sum refused, the cursor kept); CLI `--kernel`. Found and fixed
+  ED-43: a quadratic merge in the column reader (100 000 cells: 52 s → 2.6 s). Tests:
+  `lattice-tx` cursor_kernels 7; CLI acceptance 15. Twelve mutations killed. Also lands there: the
    override NAME validated at schema commit (today: refused when a part is written —
    ED-09).
    Then **T-323 access-control research** (owner request 2026-11-30; BACKLOG SQ-57 has

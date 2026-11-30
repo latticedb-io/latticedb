@@ -314,8 +314,9 @@ fn node_read(session: &mut Session<'_>, node: NodeId, out: &mut Out) -> Result<(
 
 // -- cursors ----------------------------------------------------------------
 
-const CURSOR_FLAGS: [&str; 16] = [
+const CURSOR_FLAGS: [&str; 17] = [
     "attr",
+    "kernel",
     "key-type",
     "attrs",
     "scope",
@@ -393,6 +394,43 @@ fn cursor(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Result<
     }
 }
 
+/// `--kernel latest | top:<k>:<greatest|least> | agg:<sum|avg|min|max|count|first|latest>`
+/// — the per-node fold over a column cursor's cells (SPEC-02 §12.14).
+fn kernel(args: &Args) -> Result<Option<lattice_tx::read::Kernel>, CliError> {
+    let Some(spec) = args.flag("kernel") else {
+        return Ok(None);
+    };
+    let fns = "sum|avg|min|max|count|first|latest";
+    let parsed = match spec.split_once(':') {
+        None if spec == "latest" => lattice_tx::read::Kernel::LatestPerNode,
+        Some(("top", rest)) => {
+            let (k, direction) = rest
+                .split_once(':')
+                .ok_or_else(|| usage("--kernel top takes `top:<k>:<greatest|least>`"))?;
+            if !k.chars().all(|c| c.is_ascii_digit()) || k.is_empty() {
+                return Err(usage(format!(
+                    "`{k}` is not a count: --kernel top:<k>:<greatest|least>"
+                )));
+            }
+            let direction = lattice_tx::read::Direction::parse(direction)
+                .ok_or_else(|| usage("--kernel top takes `top:<k>:<greatest|least>`"))?;
+            let k =
+                u32::try_from(parse_u64(k, "a count")?).map_err(|_| usage("`k` is over u32"))?;
+            lattice_tx::read::Kernel::TopK { k, direction }
+        }
+        Some(("agg", f)) => lattice_tx::read::Kernel::Aggregate {
+            f: lattice_tx::read::AggFn::parse(f)
+                .ok_or_else(|| usage(format!("`{f}` is not an aggregate: {fns}")))?,
+        },
+        _ => {
+            return Err(usage(format!(
+                "`{spec}` is not a kernel: latest | top:<k>:<greatest|least> | agg:<{fns}>"
+            )));
+        }
+    };
+    Ok(Some(parsed))
+}
+
 /// The open request from `--attr …` (a column cursor) or `--key-type …`
 /// (the key-aligned cursor), and the row cap if any.
 fn open_read(session: &Session<'_>, words: &[String]) -> Result<(Read, Option<usize>), CliError> {
@@ -412,12 +450,18 @@ fn open_read(session: &Session<'_>, words: &[String]) -> Result<(Read, Option<us
                 attr,
                 selector: selector(&args)?,
                 filter: filter(session, &args, &ty)?,
+                kernel: kernel(&args)?,
             }
         }
         (None, Some(key_type)) => {
             if args.has("v-min") || args.has("v-max") {
                 return Err(usage(
                     "a key-aligned cursor filters per attribute: --where attr=min..max",
+                ));
+            }
+            if args.flag("kernel").is_some() {
+                return Err(usage(
+                    "--kernel folds one attribute's cells: it goes with --attr, not --key-type",
                 ));
             }
             let attrs = match args.flag("attrs") {

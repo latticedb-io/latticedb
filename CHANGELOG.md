@@ -62,6 +62,11 @@ and, where a contract decision is involved, its DEC.
 - **Composition stays inside a graph** (SPEC-01 §15, SGT-15.2): creating a child under
   a parent of another graph is refused `CONTAINMENT`. Before, it was accepted and
   journaled in one graph while held in another.
+- **T-321: the cursor kernels** (SPEC-02 §12.14). A column cursor takes a `kernel` —
+  `latest_per_node`, `top_k {k, direction}` (the last / first `k` cells of each node),
+  `aggregate {sum | avg | min | max | count | first | latest}` — and folds each node's
+  cells instead of listing them, one node at a time whatever the vector's size.
+  `latticedb-cli cursor --attr a --kernel latest | top:<k>:<greatest|least> | agg:<fn>`.
 - **T-323 scheduled**: the access-control research (grants on a graph, a subtree,
   a node), between T-317 and T-318.
 - **Versioning**: `docs/VERSIONING.md`, this changelog, README badges;
@@ -88,6 +93,9 @@ and, where a contract decision is involved, its DEC.
   found on a dead node is now an invariant violation — never fired, never skipped.
 - **Two guards with the same σ on one source and target: only the first was ever
   fired (ED-40).** Every edge on a pair is now its own guard.
+- **Reading a node with many cells was quadratic** (ED-43): the column reader merged
+  a node's staged cells with a linear search per cell. One node with 70 000 staged
+  cells took 12.6 s to load; it now takes milliseconds.
 - **A guard on a transition that carries a lag poisoned the database (ED-39, DEC-12).**
   The link failed with "kernel invariant broken" and nothing could re-evaluate the
   guard when the lag elapsed. Now the guard is armed and waits, `BLOCKERS` reports

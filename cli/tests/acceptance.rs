@@ -1121,3 +1121,122 @@ fn t_325_a_guard_takes_a_lag_and_a_predicate_through_the_binary() {
     let again = record(&lab.ok(&["read-node", "2", "--format", "json"]));
     assert_eq!(again["state"], "done");
 }
+
+/// T-321 — the cursor kernels through the binary (SPEC-02 §12.14): each
+/// node's cells folded per node — the last, the last `k`, one value — where
+/// the plain cursor lists every cell.
+#[test]
+fn t_321_the_cursor_kernels_fold_each_node_s_cells() {
+    let lab = Lab::tracker("cursor-kernels", "kernels");
+    lab.ok(&[
+        "create-node",
+        "--graph",
+        "pm",
+        "--type",
+        "project",
+        "title=P",
+    ]);
+    for (i, amount) in ["10", "40", "70"].into_iter().enumerate() {
+        lab.ok(&[
+            "create-node",
+            "--graph",
+            "pm",
+            "--type",
+            "task",
+            "--parent",
+            "0",
+            &format!("title=T{i}"),
+            &format!("amount={amount}"),
+        ]);
+    }
+    lab.ok(&[
+        "append-rows",
+        "1",
+        "--set",
+        "task_table",
+        "--rows",
+        "log=1,reading=0.5;log=2,reading=1.5;log=3,reading=2.5",
+    ]);
+    lab.ok(&[
+        "append-rows",
+        "2",
+        "--set",
+        "task_table",
+        "--rows",
+        "log=10,reading=0.25;log=20,reading=0.75",
+    ]);
+
+    let latest = json_lines(&lab.ok(&[
+        "cursor", "--attr", "log", "--kernel", "latest", "--format", "json",
+    ]));
+    let latest: Vec<(f64, f64)> = latest
+        .iter()
+        .filter(|l| l.get("k").is_some())
+        .map(|l| {
+            (
+                l["node"].as_f64().unwrap_or(-1.0),
+                l["value"].as_f64().unwrap_or(-1.0),
+            )
+        })
+        .collect();
+    assert_eq!(latest, vec![(1.0, 3.0), (2.0, 20.0)], "{latest:?}");
+
+    let top = json_lines(&lab.ok(&[
+        "cursor",
+        "--attr",
+        "log",
+        "--kernel",
+        "top:2:least",
+        "--format",
+        "json",
+    ]));
+    let top: Vec<f64> = top
+        .iter()
+        .filter(|l| l.get("k").is_some())
+        .map(|l| l["value"].as_f64().unwrap_or(-1.0))
+        .collect();
+    assert_eq!(
+        top,
+        vec![1.0, 2.0, 10.0, 20.0],
+        "the first two cells of each node"
+    );
+
+    let sum = json_lines(&lab.ok(&[
+        "cursor", "--attr", "log", "--kernel", "agg:sum", "--format", "json",
+    ]));
+    let sum: Vec<f64> = sum
+        .iter()
+        .filter(|l| l.get("k").is_some())
+        .map(|l| l["value"].as_f64().unwrap_or(-1.0))
+        .collect();
+    assert_eq!(sum, vec![6.0, 30.0], "one value per node");
+
+    let avg = json_lines(&lab.ok(&[
+        "cursor", "--attr", "reading", "--kernel", "agg:avg", "--format", "json",
+    ]));
+    let avg: Vec<f64> = avg
+        .iter()
+        .filter(|l| l.get("k").is_some())
+        .map(|l| l["value"].as_f64().unwrap_or(-1.0))
+        .collect();
+    assert_eq!(avg, vec![1.5, 0.5], "{avg:?}");
+
+    // The grammar and the kernel's refusals.
+    let stderr = lab.fails(
+        2,
+        &["cursor", "--attr", "log", "--kernel", "top:x:greatest"],
+    );
+    assert!(stderr.contains("is not a count"), "{stderr}");
+    let stderr = lab.fails(2, &["cursor", "--attr", "log", "--kernel", "agg:median"]);
+    assert!(stderr.contains("is not an aggregate"), "{stderr}");
+    let stderr = lab.fails(1, &["cursor", "--attr", "title", "--kernel", "agg:sum"]);
+    assert!(
+        stderr.contains("INVALID_KIND_PARAMS") && stderr.contains("count | first | latest"),
+        "{stderr}"
+    );
+    let stderr = lab.fails(
+        2,
+        &["cursor", "--key-type", "ordinal", "--kernel", "latest"],
+    );
+    assert!(stderr.contains("goes with --attr"), "{stderr}");
+}

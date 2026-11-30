@@ -124,6 +124,7 @@ fn drain(
             attr: key(attr),
             selector,
             filter,
+            kernel: None,
         },
     ) {
         ReadReply::Cursor(id) => id,
@@ -630,6 +631,7 @@ fn wpt_8_3_cursor_pages_a_million_cells_in_order_with_one_schema() {
             attr: key("log"),
             selector: Selector::All,
             filter: CursorFilter::default(),
+            kernel: None,
         },
     ) {
         ReadReply::Cursor(id) => id,
@@ -1232,6 +1234,7 @@ fn cursors_belong_to_their_session_and_expire_after_their_idle_ttl() {
                 attr: key("log"),
                 selector: Selector::All,
                 filter: CursorFilter::default(),
+                kernel: None,
             },
         )
         .expect("open")
@@ -1307,6 +1310,7 @@ fn cursors_belong_to_their_session_and_expire_after_their_idle_ttl() {
             attr: key("log"),
             selector: Selector::All,
             filter: CursorFilter::default(),
+            kernel: None,
         },
     ) {
         ReadReply::Cursor(id) => id,
@@ -1426,6 +1430,7 @@ fn selectors_and_filters_refuse_what_they_cannot_mean() {
                 attr: key(attr),
                 selector,
                 filter,
+                kernel: None,
             },
         )
     };

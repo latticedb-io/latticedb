@@ -152,6 +152,7 @@ fn vector_cells(kernel: &mut Kernel, node: NodeId, attr: &str) -> Vec<(u64, Valu
                 attr: key(attr),
                 selector: lattice_tx::Selector::Subtree(node),
                 filter: Default::default(),
+                kernel: None,
             },
         )
         .expect("open");

@@ -417,6 +417,7 @@ fn framed_parts_read_back_identically_before_and_after_a_restart() {
                         attr: key(attr),
                         selector: lattice_tx::Selector::Subtree(task),
                         filter: Default::default(),
+                        kernel: None,
                     },
                 )
                 .expect("open");

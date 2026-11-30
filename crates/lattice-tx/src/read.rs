@@ -112,6 +112,9 @@ pub enum Read {
         attr: Key,
         selector: Selector,
         filter: CursorFilter,
+        /// The per-node fold over the cursor's cells (SPEC-02 §12.14):
+        /// `None` = the cells themselves, as before.
+        kernel: Option<Kernel>,
     },
     /// `CURSOR_OPEN {index: shared_key, params}` — the key-aligned cursor
     /// over the vectors that share a node key (SPEC-02 §12.12;
@@ -140,6 +143,99 @@ pub enum Read {
         node: NodeId,
         range: Option<(u64, u64)>,
     },
+}
+
+/// A cursor kernel (SPEC-02 §12.14; MANIFEST P14): a per-node fold over the
+/// cells a column cursor would return. One node's cells go in, its result
+/// rows come out, in `(node, k)` order; a node with no cell yields nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kernel {
+    /// The cell with the greatest `k`, per node.
+    LatestPerNode,
+    /// The `k` cells with the greatest — the last `k` — or the least keys,
+    /// per node ("give me the latest N": BACKLOG SQ-54).
+    TopK { k: u32, direction: Direction },
+    /// One value per node over its cells.
+    Aggregate { f: AggFn },
+}
+
+/// Which end of a node's key range `top_k` keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Greatest,
+    Least,
+}
+
+/// The aggregate functions of the kernel set (MANIFEST P14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggFn {
+    Sum,
+    Avg,
+    Min,
+    Max,
+    Count,
+    First,
+    Latest,
+}
+
+impl Direction {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Direction::Greatest => "greatest",
+            Direction::Least => "least",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "greatest" => Some(Direction::Greatest),
+            "least" => Some(Direction::Least),
+            _ => None,
+        }
+    }
+}
+
+impl AggFn {
+    pub fn name(&self) -> &'static str {
+        match self {
+            AggFn::Sum => "sum",
+            AggFn::Avg => "avg",
+            AggFn::Min => "min",
+            AggFn::Max => "max",
+            AggFn::Count => "count",
+            AggFn::First => "first",
+            AggFn::Latest => "latest",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "sum" => Some(AggFn::Sum),
+            "avg" => Some(AggFn::Avg),
+            "min" => Some(AggFn::Min),
+            "max" => Some(AggFn::Max),
+            "count" => Some(AggFn::Count),
+            "first" => Some(AggFn::First),
+            "latest" => Some(AggFn::Latest),
+            _ => None,
+        }
+    }
+
+    /// May `self` fold cells of the scalar type `ty`? `sum` needs a number
+    /// (`avg` an exact-divisible one: never a decimal); `min`/`max` need an
+    /// order; the others need nothing.
+    pub fn applies_to(&self, ty: ScalarType) -> bool {
+        use ScalarType::*;
+        match self {
+            AggFn::Sum => matches!(ty, I64 | F64 | Decimal { .. }),
+            AggFn::Avg => matches!(ty, I64 | F64),
+            AggFn::Min | AggFn::Max => matches!(
+                ty,
+                I64 | F64 | Decimal { .. } | String | Timestamp | Duration | Bool
+            ),
+            AggFn::Count | AggFn::First | AggFn::Latest => true,
+        }
+    }
 }
 
 /// A fetch budget (SPEC-02 §8: "`budget` bytes/rows").
@@ -1195,17 +1291,19 @@ impl<'a> ColumnReader<'a> {
         if let Some((staged_node, staged)) = self.staged_current
             && staged_node == node
         {
-            for (k, (lsn, value)) in staged {
-                match cells.iter_mut().find(|(run_k, _, _)| run_k == k) {
-                    Some(slot) => *slot = (*k, *lsn, value.clone()),
-                    None => cells.push((*k, *lsn, value.clone())),
-                }
-            }
+            // Both runs in `k` order, merged in one pass; a staged cell wins
+            // at an equal `k` — it is the newer write (ED-43: this was a
+            // linear search per staged cell, quadratic in a node's cells).
+            cells.sort_by_key(|(k, _, _)| *k);
+            let staged_cells: RunCells = staged
+                .iter()
+                .map(|(k, (lsn, value))| (*k, *lsn, value.clone()))
+                .collect();
+            cells = merge_by_k(cells, staged_cells);
             self.staged_current = None;
             self.staged_from = key_after(node, self.spec.attr.0);
             self.park_staged();
         }
-        cells.sort_by_key(|(k, _, _)| *k);
         Ok(Some((node, cells)))
     }
 
@@ -1217,4 +1315,40 @@ impl<'a> ColumnReader<'a> {
             staged_from: self.staged_from,
         }
     }
+}
+
+/// Merge two `k`-ordered runs of one node: at an equal `k` the SECOND — the
+/// staged, newer — cell wins. Linear in the cells.
+fn merge_by_k(part: RunCells, staged: RunCells) -> RunCells {
+    use std::cmp::Ordering;
+    let mut merged = Vec::with_capacity(part.len() + staged.len());
+    let mut part = part.into_iter().peekable();
+    let mut staged = staged.into_iter().peekable();
+    loop {
+        let order = match (part.peek().map(|c| c.0), staged.peek().map(|c| c.0)) {
+            (None, None) => break,
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(a), Some(b)) => a.cmp(&b),
+        };
+        match order {
+            Ordering::Less => {
+                if let Some(cell) = part.next() {
+                    merged.push(cell);
+                }
+            }
+            Ordering::Equal => {
+                part.next();
+                if let Some(cell) = staged.next() {
+                    merged.push(cell);
+                }
+            }
+            Ordering::Greater => {
+                if let Some(cell) = staged.next() {
+                    merged.push(cell);
+                }
+            }
+        }
+    }
+    merged
 }

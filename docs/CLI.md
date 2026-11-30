@@ -104,7 +104,7 @@ count of a row append, an action's `from`/`to`/spawned/cancelled.
 |---|---|
 | `snapshot` | `[--graph <g>] [--subtree <id>] [--at-epoch <lsn>]` — nodes, edges, scalars as of one epoch |
 | `read-node` | `<id>` — the node, its scalars, a head/tail preview of every vector |
-| `cursor` | `--attr <a>` (one column) or `--key-type <kt>` (key-aligned) — one-shot: opens, drains, closes |
+| `cursor` | `--attr <a>` (one column) or `--key-type <kt>` (key-aligned) — one-shot: opens, drains, closes. With `--attr`, `--kernel latest` (the cell with the greatest key per node), `--kernel top:<k>:<greatest\|least>` (the last / first `k` cells per node) or `--kernel agg:<sum\|avg\|min\|max\|count\|first\|latest>` (one value per node over its cells) folds each node's cells instead of listing them (SPEC-02 §12.14); `sum`/`avg` need a numeric attribute, `avg` never a decimal; a sum that does not fit is refused `LIMIT_EXCEEDED` |
 | `blockers` | `<id>` — kind, transition, detail |
 | `history` | `<id> [--from <lsn>] [--to <lsn>]` — lsn, kind, detail, author |
 | `watch` | `[--since <lsn>] [--kinds state,attr,struct,action,enabled] [--subtree <id>]` |
