@@ -109,6 +109,8 @@ plus a `.checkpoint` — from memory).
 | 45 | SQ-54 | T-321 | the kernels `aggregate`, `latest-per-node`, `top-k` have no task and no request surface | DECIDED — SPEC-02 §12.14: optional `kernel` parameter; new task T-321 between T-318 and T-319 |
 | 46 | SQ-55 | T-316 | the CLI's textual grammar (value literals, rows, schema-op lines) has no definition | DECIDED 2026-11-29, with SQ-31 — type-directed literals resolved against the catalog; one code-owned parser, golden-tested (SPEC-02 §12.16) |
 | 49 | SQ-56 | T-316 review | `schema plan` numbers planned steps, a set is two — not file lines | RECORDED 2026-11-30 — recommendation (a): keep, documented in `docs/CLI.md` |
+| 50 | SQ-25 | T-316 review | the §9.14 readings — "temporal" = a Timestamp / Duration attribute; bool has no frame stage | CONFIRMED by the owner 2026-11-30 |
+| 51 | SQ-57 | T-318 | the grant model over the containment tree — graph, subtree, node — and its edge cases are not written down | RESEARCH T-323 (owner request 2026-11-30) — options paper + recommendation in `docs/ACCESS-CONTROL.md`, before T-318's authorization half |
 | 47 | ED-36 | T-501 | the whole host config is parsed and read by nothing; three `storage` keys can have no effect in v1 | RECORDED 2026-11-29 — T-316 wires the kernel limits; the rest lands with its task |
 | 48 | ED-37 | T-322 | a database directory has no single-writer lock — two opens corrupt the journal | RECORDED 2026-11-29 — FIXED in T-322 (kernel-held `LOCK`, ARCH §4) |
 
@@ -1016,7 +1018,11 @@ so a four-line file plans as five steps and the commit names `op[4]` for a rejec
 line 3. Plan and commit agree — SGT-16.3 holds — but a reader counting lines is
 surprised. Options: (a) keep, and say it in `docs/CLI.md` (done); (b) report the
 plan's steps grouped under the op that produced them (a `plan` API change in
-`lattice-schema`). Recommendation: (a) for v1.
+`lattice-schema`). Recommendation: (a) for v1. **DECIDED 2026-11-30 (owner): (a).** The
+owner also confirmed, the same day: the §9.14 readings (SQ-25), `schema plan`
+reporting failure to the shell when an op would be rejected, the explicit config
+(no default profile), the `host` default author, and `verify` as replay identity
+on two fresh copies.
 
 **ED-32 · IndexDef views are not persisted; open rebuilds them · T-315 · SQ-53.** SPEC-01
 §12: IndexDefs are "declared, rebuildable derived views (never journaled)". The kernel
@@ -1104,6 +1110,89 @@ evidence (T-501, SQ-43 scale):** rebuild only what a txn can touch — a `Create
 `DropIndex` drops it, and the full rebuild stays the default for every op not proven
 view-irrelevant, so a new op kind (DEC-07/08) can never go stale by omission. Never by
 op-by-op whitelist of the relevant ones: stale-by-default is the safe direction.
+
+**SQ-57 · Access control: grants on a graph, a subtree, a node — the model and
+its edge cases · owner request 2026-11-30 · RESEARCH T-323, decision before
+T-318's authorization half.** The owner's ask: "something similar with grant on
+graph/subgraph (like grant on table) … it should be simple but care about every
+case", because the database has a composition forest and other entities.
+
+*What the contract already pins [S]:* a **Role** is a named set of the five
+kernel scopes — `read_subtree`, `write_structure`, `write_attribute`,
+`invoke_action`, `administer` (SPEC-01 §14); a **Grant** binds a role to a
+host-level subject at a target that is a graph key or a node reference, is
+journaled, and "every allow/deny decision lands in the journal next to the
+operation" (P9); the host policy table gives a session its scope CEILING and
+catalog grants are checked by R11 in-transaction on every operation (SPEC-02
+§4); an attribute's `write_scope` names one of the five scopes as an extra
+requirement (DEC-06). Tests that bind the shape: SGT-14.1 (a read-only subject
+invoking an action is `FORBIDDEN` and the journal holds the deny), SGT-14.2 (a
+grant scoped to subtree S: writes inside S allowed, a sibling subtree
+rejected), SGT-14.3 (a revoke applies to the next command; one in flight
+completes), WPT-7.5 (grant → allow → revoke → deny, both journal entries carry
+subject + decision).
+
+*What the code has:* `r11_scope(subject_scopes, required)` checks a flat scope
+list; `GrantTarget::{Graph(Key), Node(NodeId)}`; GRANT / REVOKE records; no
+enforcement against a target yet (T-318). The kernel's `Subject` is the
+trusted host process in library mode.
+
+*The questions the research answers (each with the options and a
+recommendation):*
+1. **Resources and inheritance.** Is a grant's target a node of the
+   containment tree — the Database, a graph, the subtree rooted at a node —
+   with a grant covering everything below it (SGT-14.2's "inside S")? Is there
+   a database-level target, and is `administer` database-wide only (schema
+   txns are)?
+2. **What each scope allows, operation by operation** — the full §7 command
+   list plus the §8 reads: create / delete (cascade), link / unlink, set /
+   append, action, the cursors and snapshots (does `read_subtree` filter a
+   cursor's node set, and does naming a node outside the grant fail or return
+   nothing?).
+3. **Boundaries.** An edge from inside a grant to a node outside it; a GUARD
+   or MIRROR whose derived effect lands on a node outside; a spawn effect; a
+   cascade delete that reaches a sub-subtree the subject has no grant on.
+   Which side needs which scope — and which changes are the ENGINE's (author
+   `system`) and therefore not the subject's to be allowed?
+4. **Membership over time.** Can a node ever move between parents (no command
+   does it today — confirm, it is what keeps a subtree's membership stable)?
+   Creation inside, deletion inside, and what a grant on a deleted node means.
+5. **Several grants, denies, escalation.** Roles union; default deny; no
+   explicit deny in v1? Who may GRANT / REVOKE (administer on the covering
+   resource), and may a subject grant a scope it does not hold?
+6. **The attribute dimension.** How `write_scope` (DEC-06) and a subtree grant
+   combine; whether an attribute-level grant is wanted at all in v1.
+7. **The journal.** SQ-21: an allow rides on the operation's record (it
+   already carries the subject); a deny is one `AUTHZ` record — what goes in
+   it, and what that costs in LSNs and replay.
+8. **Cost at the sequencing point.** Ancestors per node are few (the forest's
+   depth): an O(depth) walk per touched node, or a derived "nodes reachable
+   from grant g" view maintained like an IndexDef view (T-315's path).
+9. **The host ceiling.** Effective scopes = the policy-table ceiling ∩ the
+   union of the grant's role scopes — stated, tested, and what the CLI's
+   trusted subject means for it.
+
+*Prior art to read for the paper:* PostgreSQL (object hierarchy database →
+schema → table → column, role membership, `PUBLIC`, `GRANT OPTION`, default
+privileges, implicit deny), Neo4j (`GRANT … ON GRAPH`, `ON NODES`, the
+`TRAVERSE` privilege — the closest analogue to a forest), MongoDB (resource =
+database / collection, built-in and custom roles), Apache Kafka (literal and
+prefixed resource patterns), AWS IAM (allow / deny statements, explicit deny
+wins), and Zanzibar / SpiceDB (relationship-based access — the general form of
+"inside a subtree"; our composition tree makes it an ancestor walk instead).
+
+*First-pass recommendation (to be argued in the paper, not decided here):*
+**a grant is a scope set attached to a node of the containment tree, covering
+that node and every descendant; a command is allowed when the session's
+ceiling and some covering grant both hold the scope the command needs on
+every node it changes; engine-derived changes are not checked; `administer`
+is database-wide; default deny, no explicit denies in v1.** It is the
+directory-permission model on the composition forest: one rule, few cases.
+
+*Deliverable:* `docs/ACCESS-CONTROL.md` — the model, the case table (every
+command × every boundary), the options with trade-offs, the recommendation,
+and the proposed DEC text for SPEC-01 §14 — then the owner's decisions, then
+T-318's authorization half.
 
 **ED-36 · The host config is validated and read by nothing; three keys cannot act in v1 ·
 found on the T-316 re-read 2026-11-29 · T-316 wires the kernel limits; the rest lands with
