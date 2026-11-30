@@ -272,23 +272,21 @@ heal them; corruption inside the journal itself is never auto-healed silently.
    revisited at M5 only with latency evidence. MANIFEST swap durability per §2
    (unchanged).
 
-<!-- -->
-
-10. **Journal record limit enforced on write — DEC (2026-11-28, architect pair — proposed on the decision queue (BACKLOG), owner's go-ahead).** A record is at most
+- **§9.10 — Journal record limit enforced on write** — DEC (2026-11-28, architect pair — proposed on the decision queue (BACKLOG), owner's go-ahead).** A record is at most
     64 MiB (a format constant: recovery treats a longer frame as damage, so the writer
     refuses it before any byte reaches the segment — `FRAME_TOO_LARGE` at the journal,
     `LIMIT_EXCEEDED` at the command). A host may configure a lower limit, never higher.
-11. **Identifier lineage — DEC (2026-11-28, architect pair — proposed on the decision queue (BACKLOG), owner's go-ahead).** Node-type codes, graph ids and attribute ids are
+- **§9.11 — Identifier lineage** — DEC (2026-11-28, architect pair — proposed on the decision queue (BACKLOG), owner's go-ahead).** Node-type codes, graph ids and attribute ids are
     indexes of FIRST APPEARANCE in the committed schema-op history: append-only, never
     reused, rebuildable from the op-log — so snapshots (codes per node) and parts
     (attr ids) restore exactly (§3, §4). Supersedes nothing; pins what T-313 implements.
-12. **Logical time is journaled — DEC (2026-11-28, architect pair — owner's go-ahead on queue items 1–4).** One more record kind,
+- **§9.12 — Logical time is journaled** — DEC (2026-11-28, architect pair — owner's go-ahead on queue items 1–4).** One more record kind,
     `ADVANCE_TIME {to_us}` (monotone; never backwards). Timer-fired transitions enter
     the same write path as `ACTION` records with actor `timer`. Replay reproduces
     `logical_us`, so lag gates, deadlines and `epoch_gte` read the same time after a
     restart (SQ-09, SQ-27). The Host advances journal time from its monotonic clock on a
     configured interval.
-13. **Checkpoint and merge policy — DEC (2026-11-29, architect pair — researched on the T-316 re-read (BACKLOG SQ-26), owner's go-ahead).** (a) *Triggers.* A checkpoint is
+- **§9.13 — Checkpoint and merge policy** — DEC (2026-11-29, architect pair — researched on the T-316 re-read (BACKLOG SQ-26), owner's go-ahead).** (a) *Triggers.* A checkpoint is
     EXPLICIT (`checkpoint` — the CLI, the admin plane) or automatic on ONE condition:
     journal bytes appended since the last checkpoint exceed
     `storage.checkpoint_journal_bytes` (0 = never). The condition is evaluated after
@@ -309,7 +307,7 @@ heal them; corruption inside the journal itself is never auto-healed silently.
     `engine.node_read_preview_cells`; `network.cursor_idle_ttl_s` is the cursor idle
     ttl. The journal horizon does not advance in v1 (segments are never retired —
     BACKLOG ED-16), so the trigger shortens replay, not disk use.
-14. **Default chain and zstd — DEC (2026-11-29, architect pair — researched on the T-316 re-read (BACKLOG SQ-25, ED-09), owner's go-ahead).** §5 and §9.5 stand as written and
+- **§9.14 — Default chain and zstd** — DEC (2026-11-29, architect pair — researched on the T-316 re-read (BACKLOG SQ-25, ED-09), owner's go-ahead).** §5 and §9.5 stand as written and
     are implemented at T-316. *Reading [D] of §5 with §9.5:* "+ zstd" in §5 names the
     FRAME stage of a default chain, and §9.5's threshold says when that frame is
     applied. So per part: a Timestamp or Duration attribute (scalar or vector element —
