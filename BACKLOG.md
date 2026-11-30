@@ -82,12 +82,12 @@ plus a `.checkpoint` — from memory).
 | 18 | SQ-33 | T-319, T-406 | Arrow schemas, `order`, `window` undefined | DECIDED — SPEC-02 §12.13: one `(node_id, k)` order, no `order` field in v1, `window` = largest page / `budget` = per-fetch allowance, Arrow field table |
 | 19 | SQ-12 | T-315, SQ-43 | engine holds every cell in memory | decided by SQ-43 targets |
 | 20 | SQ-43 | SQ-12, M5 | no scale / performance targets | DECIDED 2026-11-28 — config with defaults, nothing hardcoded |
-| 21 | SQ-26 | T-316 | when checkpoints and merges run | explicit + one size trigger, synchronous |
-| 22 | SQ-25 | T-316 | zstd ON in spec, OFF in build | ON, as the spec says |
-| 23 | SQ-22 | T-316, T-319 | who creates subjects and verifiers | CLI commands + pinned secrets file |
+| 21 | SQ-26 | T-316 | when checkpoints and merges run | DECIDED 2026-11-29 — SPEC-03 §9.13: explicit + `storage.checkpoint_journal_bytes`, synchronous; kernel limits = config in the six existing groups (T-316) |
+| 22 | SQ-25 | T-316 | zstd ON in spec, OFF in build | DECIDED 2026-11-29 — SPEC-03 §9.14: ON as the spec says, implemented INSIDE T-316 (owner) — size threshold, temporal chain, config level |
+| 23 | SQ-22 | T-316, T-319 | who creates subjects and verifiers | DECIDED 2026-11-29 — SPEC-02 §12.15: CLI `user …` writes a TOML secrets file; the PostgreSQL / RFC 5802 verifier string (T-316) |
 | 24 | SQ-21 | T-318 | logging facility DELIVERED (ARCH §12.1); allow/deny journal record still open | logging DELIVERED; AUTHZ record still open |
-| 25 | SQ-31 | T-316 | CLI command set and output | see entry |
-| 26 | SQ-07 | T-316, T-319 | Host → Database has no task | V1: multi-Database |
+| 25 | SQ-31 | T-316 | CLI command set and output | DECIDED 2026-11-29 — SPEC-02 §12.16: verbs = the §7–§10 registry + schema + bundles + ops; aligned text, `--format json`; a script mode with no control flow |
+| 26 | SQ-07 | T-316, T-319 | Host → Database has no task | DECIDED 2026-11-29 — MANIFEST §10 + ARCH §4: new task T-322 (Host database registry) BEFORE T-316; T-319 depends on it |
 | 27 | SQ-32 | T-319 | tag and record registries only in code | write into the specs by DEC |
 | 28 | SQ-04 | T-319 | control-frame wire contract unpinned | DEC in SPEC-02 §12 |
 | 29 | SQ-10 | T-317 | no code for a state-locked write | add `ATTR_LOCKED` |
@@ -107,6 +107,9 @@ plus a `.checkpoint` — from memory).
 | 43 | SQ-46, SQ-48, SQ-52 | M6.5 | cross-shard effects; derived graphs; milestone | RESEARCH R-3, R-4 — first-pass recommendation in §7.2; cuts on the composition axis only (DECIDED) |
 | 44 | SQ-53 | T-315 review | SGT-12.2 corrupts "index bytes" — SPEC-03 has no index artifact | DECIDED — DEC-09: SGT-12.2 reworded to the derived-view fact; no index image in v1 (revisit trigger: BL-03) |
 | 45 | SQ-54 | T-321 | the kernels `aggregate`, `latest-per-node`, `top-k` have no task and no request surface | DECIDED — SPEC-02 §12.14: optional `kernel` parameter; new task T-321 between T-318 and T-319 |
+| 46 | SQ-55 | T-316 | the CLI's textual grammar (value literals, rows, schema-op lines) has no definition | DECIDED 2026-11-29, with SQ-31 — type-directed literals resolved against the catalog; one code-owned parser, golden-tested (SPEC-02 §12.16) |
+| 47 | ED-36 | T-501 | the whole host config is parsed and read by nothing; three `storage` keys can have no effect in v1 | RECORDED 2026-11-29 — T-316 wires the kernel limits; the rest lands with its task |
+| 48 | ED-37 | T-322 | a database directory has no single-writer lock — two opens corrupt the journal | RECORDED 2026-11-29 — FIXED in T-322 (kernel-held `LOCK`, ARCH §4) |
 
 
 **SQ-01 · RemoveAttribute op missing from the §16 registry · found T-209 ·
@@ -180,13 +183,30 @@ Kotlin repos. TASKS.md T-405 depends on T-311 (Kotlin SDK); STATE.md described t
 as Kotlin. Options: (a) Rust per ARCH §3 as written (reuses the `lattice-wire` codec and
 SCRAM client); (b) Kotlin, via DEC amending ARCH §3.
 
-**SQ-07 · Host → Database (P6) has no task · found T-311 · owner decision required.**
+**SQ-07 · Host → Database (P6) has no task · found T-311 · owner decision required.** **DECIDED 2026-11-29 (MANIFEST §10, ARCH §4):** multi-Database in v1 — new task T-322, built BEFORE T-316 (owner).
 ARCH §4: `database_id` "assigned at CREATE DATABASE"; P6 / MANIFEST §5: one Host hosts
 many Databases (own catalog, journal, node-id space). The repo has `database_id` only as a
 snapshot-header field: no database registry, no create/open/list, one database directory
 per process, no wire field naming the target database. Options: (a) V1 task (Host
 database registry + `database` in HELLO) — milestone to be chosen; (b) V1 = one Database
 per Host, recorded here as a declared deferral.
+**Research (2026-11-29, T-316 re-read) — (a), as a new task.** The owner went further than the
+recommendation on order: T-322 first, so the CLI addresses databases by key from day one.
+T-322 also takes the single-writer lock — none existed (**ED-37**). The kernel takes the
+id from its caller (`Kernel::create(dir, database_id, _)`), keeps it in the snapshot header
+and on every `kernel.*` event; the policy table (SPEC-02 §4) and HELLO's `database` (SQ-04)
+match a database by KEY. So a Host needs exactly what a path-addressed directory cannot
+give: a key → directory map and an id that is never reissued. **Proposed task T-322 "Host
+database registry"** (M3; T-319 depends on it): a Host directory holds one database
+directory per key (the key grammar is T-322's to pin — clients type it, so the SPEC-01 §2
+key grammar is the natural candidate) and one Host-level `databases.toml`
+(`next_database_id`, `key → {database_id, path}`), written tmp → fsync → atomic rename —
+the SPEC-03 §2 discipline. It is a HOST file, so "MANIFEST is the only mutable file" (per
+database) is untouched. The registry is the id authority; CLI `database create|list|drop`
+on `--host <dir>`. **T-316 is not blocked:** it addresses one database by directory
+(`--db <dir>`) — the form a registry entry resolves to — and `create` takes
+`--database-id` until T-322 assigns ids. Option (b) is one small task cheaper but
+contradicts a pillar (P6) and leaves T-319's `database` field with nothing to resolve.
 
 **SQ-08 · Kernel never assembled: no Database facade, no full CLI · found T-311
 re-read · owner direction given 2026-11-28.** The kernel crates are tested in isolation,
@@ -328,7 +348,39 @@ events on `kernel` / `storage` / `security`); post-v1 items are ED-31.
 file (admin-managed; `pg_authid` pattern)"; the policy table names subjects. No command,
 plane or file format is defined for creating a user / setting a password. Blocks the CLI
 (T-316) and the listeners (T-319). Recommendation: CLI `user create|passwd|drop` writing
-the secrets file; file format pinned in SPEC-02 §4.
+the secrets file; file format pinned in SPEC-02 §4. **DECIDED 2026-11-29 (SPEC-02 §12.15)** — the
+recommendation below as written.
+**Research (2026-11-29, T-316 re-read).** What exists:
+`auth.verifier_path` (profiles: `secrets.toml`), `ScramVerifier {salt, iterations,
+stored_key, server_key}` with RFC 7677's 4096 iterations (`DEFAULT_ITERATIONS` — a
+protocol constant, not a tunable), and NO file parser, writer or text form anywhere:
+verifiers are set programmatically (`AuthEngine::set_verifier`). The admin plane LISTS
+subjects (`ListSubjects`, SPEC-02 §11) and creates none, and data-plane write semantics
+are never exposed there — so subjects are created out of band, as in PostgreSQL (`CREATE
+ROLE` is a catalog write by an administrator, never a data-plane fact). Proposal:
+- **Who:** the Host operator, through the CLI on the host — `latticedb-cli user
+  create|passwd|drop|list` on `auth.verifier_path`. The password is read from the tty or
+  stdin, never from an argument (`ps`, shell history).
+- **Where, in what form:** the secrets file is TOML (the one host-config language, §12.4),
+  one table per subject, file mode 0600:
+  ```toml
+  [subjects.alice]
+  scram_sha_256 = "SCRAM-SHA-256$4096:<salt b64>$<StoredKey b64>:<ServerKey b64>"
+  ```
+  — the verifier string PostgreSQL and libpq exchange (RFC 5802 §9 StoredKey / ServerKey;
+  RFC 7677's fixed 4096), so existing tooling can provision it. A fresh salt on every
+  `create` / `passwd`; written tmp → fsync → rename; the server refuses a file readable by
+  group or other (PostgreSQL's private-key permission rule). ONE parser and ONE writer, in
+  `lattice-wire`, golden-tested — the listener (T-319) loads what the CLI writes.
+- **Drop** is refused `HAS_DEPENDENTS` while the database named by `--db` holds a grant for
+  the subject — the per-database check PostgreSQL makes (`pg_auth_members` is
+  per-database); REVOKE first (the drain discipline).
+- **Audit:** `security.subject_created`, `security.subject_password_changed`,
+  `security.subject_dropped` — subject name and file path, never a verifier (added to
+  ARCHITECTURE §12.1's `security` examples by the DEC).
+- **Library mode** stays `trust` (§4): the CLI's database commands run as the trusted host
+  subject; `--subject <name>` only names the author recorded in ACTION records — default
+  `host`, a constant, never the OS user (a stored byte must not depend on the host, D4).
 
 **SQ-23 · Journal frame cap is enforced only on recovery · found on the model re-read
 2026-11-28 · defect.** **RESOLVED 2026-11-28:** fixed — the writer refuses (`FrameTooLarge`) before any byte reaches the segment; the kernel refuses the command `LIMIT_EXCEEDED` before anything is journaled; host limit `journal_max_record_bytes` ≤ the format constant. SPEC-03 §9.10. `journal::recover` treats a frame over 64 MiB as corrupt/torn; the
@@ -345,7 +397,28 @@ has live nodes (deprecate → drain → remove).
 **SQ-25 · zstd: the spec says ON, the build is OFF · found on the model re-read
 2026-11-28 · owner decision required.** SPEC-03 §9.5 "Default zstd stage ON for parts
 above size threshold — CONFIRMED"; ED-09 keeps the feature off by default. Decide which
-is right for v1 and align the other.
+is right for v1 and align the other. **DECIDED 2026-11-29 (SPEC-03 §9.14):** ON as the spec says,
+implemented INSIDE T-316 — the owner folded it into the CLI task, not a separate one.
+**Research (2026-11-29, T-316 re-read).** The frozen text is unambiguous and owner-CONFIRMED (§9.5; §5 "Default
+zstd stage ON for parts above size threshold"), so ED-09 was a staging deferral, not a rival
+reading. But "turn the feature on" is NOT conformance. Measured against §5, the chain
+selection differs three ways: (1) **no size threshold** — with the feature on every part
+gets a zstd frame: `default_chain` fixes the frame stage before anything is encoded and
+the header is written before the data, where §5 says the default chain is identity *unless
+part bytes > threshold*; (2) **no temporal chain** — the chain is chosen by the storage
+`ColumnType`, which does not tell a Timestamp / Duration column from an i64 (§5: "temporal
+→ delta-of-delta + zstd"; code: every I64 → delta); (3) **a code literal** —
+`zstd_compress` hardcodes level 3 (`codecs.rs`: "the config-tunable lands with parts
+(T-107)" — it never did), against the SPEC-02 §10 law. Dependencies: the `zstd` crate
+compiles libzstd from source (`cc`; fine on the CI image). Determinism scope: D3 holds
+"given identical codec parameters" and the level IS a codec parameter — so it is config
+(`storage.zstd_level`, clamp 1..=19) and so is the threshold (`storage.zstd_min_part_bytes`);
+Cargo.lock pins libzstd, and byte identity holds per pinned version + config (a decoder
+never needs the level: frames are self-describing and the header records the chain).
+**Recommendation: ON, as the spec says** (proposed as its own task; the owner put it in T-316) (the frame stage decided after the value stage is encoded; temporal →
+delta-of-delta; the two parameters in the profiles; SFT-5.3's ratio bound becomes a real
+gate and SFT-5.2's override is honoured against a compressing default), not folded into
+T-316: it changes part bytes and the builder, and the CLI work is independent of it.
 
 **SQ-26 · Checkpoint and merge policy · found on the model re-read 2026-11-28 · owner
 decision required.** T-313 writes parts and a snapshot only on an explicit, synchronous
@@ -354,7 +427,43 @@ parts, size-tiered background merges, and triggers by part count / staging bytes
 says WHEN a checkpoint runs. Decide: (a) v1 = explicit checkpoints (CLI / admin) plus one
 automatic trigger (journal bytes since the last checkpoint, a config value), synchronous;
 (b) the background assembler now. Also: which host-config group owns the kernel limits
-added in T-314 (watch buffer, preview cells, reader grace).
+added in T-314 (watch buffer, preview cells, reader grace). **DECIDED 2026-11-29 (SPEC-03 §9.13)** —
+option (a), kernel limits in the six existing groups.
+**Research (2026-11-29, T-316 re-read).**
+State: `Kernel::checkpoint()` is explicit and synchronous — merge-all (ONE part per
+`(graph, attribute)` holding every live cell) + snapshot + journal rotation + MANIFEST
+swap; cells written since live in the staging tail (`parts ⊕ staging`). So
+`storage.merge_max_parts` can never fire (never more than one part per column) and
+`storage.merge_staging_bytes` is read by nothing (ED-36). Precedent in single-writer
+databases: TigerBeetle checkpoints when its WAL reaches a size threshold, synchronously
+inside the state machine (clients wait); PostgreSQL checkpoints on `max_wal_size` or
+`checkpoint_timeout` or `CHECKPOINT`; SQLite auto-checkpoints its WAL at a page count,
+from the committing writer. Proposal:
+- **Triggers (v1):** explicit (`checkpoint` — CLI now, admin plane T-401) plus ONE
+  automatic trigger — **journal bytes appended since the last checkpoint >
+  `storage.checkpoint_journal_bytes`** (0 = never). Evaluated on the sequencer after each
+  committed unit; the checkpoint runs there, synchronously, before the next unit is
+  admitted. A unit is acked after its journal write and apply as today; a checkpoint it
+  triggered delays only the NEXT unit. Journal bytes rather than a timer: it is the exact
+  durable size of everything staged and the quantity that bounds open's replay time, and
+  it is a pure function of the journal — identical workloads checkpoint at identical LSNs,
+  which a wall-clock trigger (P8) could not promise.
+- **Cost, stated:** a v1 checkpoint is O(live cells) — every column is rewritten — so the
+  trigger bounds replay time, not write amplification. Incremental parts (staging → small
+  parts → size-tiered background merges) are T-501; that is when `merge_max_parts` /
+  `merge_staging_bytes` become live. Until then a profile's trigger should be generous.
+- **Kernel limits are config** (SPEC-02 §10; today only library callers pass them, as
+  literals — and no code outside the config subsystem reads ANY `HostConfig` value,
+  ED-36). They go into the six existing groups: SPEC-03's `journal.*` and `merge.*` names
+  describe parameters, they are not a seventh and eighth group — SPEC-02 §10 already lists
+  "merge trigger (count/bytes), staging buffer sizes" under `storage`, and the registry
+  flattened `merge.*` that way. `storage.journal_max_segment_bytes` (§6: default 256 MiB),
+  `storage.journal_max_record_bytes` (§9.10: at most the 64 MiB format constant),
+  `storage.reader_grace_s`, `engine.watch_buffer_events`,
+  `engine.node_read_preview_cells` (SPEC-04 §4: 16). `network.cursor_idle_ttl_s` is
+  already registered and is the cursor idle ttl.
+- **Journal horizon:** unchanged — ED-16 stands (segments are never retired), so the
+  trigger shortens replay, not disk use.
 
 **SQ-27 · The timer path has no task and no time source · found on the model re-read
 2026-11-28 · owner decision required (extends SQ-09).** Timers exist in the engine
@@ -386,6 +495,44 @@ owner decision required.** T-316 says "full CLI" with no command list or output 
 Recommendation: `init|open|verify|checkpoint|compact`, `schema plan|apply|bundle`, `user
 …` (SQ-22), every write command, `txn begin|commit|rollback`, every read, `watch`;
 output = aligned text for humans, one documented flag for a machine-readable form.
+**DECIDED 2026-11-29 (SPEC-02 §12.16)** — the proposal below as written.
+**Research (2026-11-29, T-316 re-read).** The
+ledger already bounds the set ("admin ops + the SPEC-02 §7–§10 command registry + schema
+plan/apply + bundles") and ARCH §2 makes the CLI "ops and smoke tests; library mode + wire
+mode". Open: the verbs, the invocation model, the output. Proposal:
+- **Two binaries, two jobs (ARCH §3):** `latticedb` = the Host (config; `serve` at T-319);
+  `latticedb-cli` drives a database. `latticedb config validate|autodetect` takes the
+  spec's verb form (SPEC-02 §10 says `latticedb config autodetect`; the binary has
+  `--config` / `--autodetect`). `--smoke` / `--verify` stay — they are T-111's M1 exit
+  smoke.
+- **Invocation:** one-shot — `latticedb-cli --db <dir> <command>` opens, runs, closes —
+  and **script** — `latticedb-cli script <file|->`: ONE open, ONE session, one line per
+  command; the library-mode analogue of a session and the workhorse for restart / replay
+  identity. No control flow — no variables, loops or conditionals: the non-goal "no
+  migration DSL" (MANIFEST §4) binds the script too. `txn begin … txn
+  commit|rollback` groups lines (SPEC-02 §5) and exists in scripts only (one process = one
+  session).
+- **Verbs = the frames, kebab-case, one per registry entry.** Ops: `create <dir>`,
+  `status`, `verify`, `checkpoint`, `reindex`. Schema: `schema plan <file>`,
+  `schema apply <file>`, `schema bundle install <name>`, `schema bundle list`,
+  `schema dump` (SGT-17.1's catalog dump). Writes (§7): `create-node`, `delete-node`,
+  `link`, `unlink`, `set-attr`, `append-rows`, `append-cells`, `action`, `grant`,
+  `revoke`. Txn: `txn begin|commit|rollback`. Reads (§8): `snapshot`, `read-node`,
+  `cursor`, `blockers`, `history` — a one-shot `cursor` opens, drains every page in
+  `(node_id, k)` order (`--max-rows` bounds it) and closes; `cursor open|fetch|close` by
+  id exist in scripts. Watch (§9): `watch --since <lsn> [--kinds …] [--subtree …]` — in
+  library mode a DRAIN of the retained event buffer from an LSN; the long-running
+  subscription is the wire's (T-319). Subjects (SQ-22): `user create|passwd|drop|list`.
+- **Output:** aligned text (default) and ONE machine form — `--format json` = JSON Lines,
+  one object per record, the fields SPEC-02 §12.13 pins for the Arrow batches (`node_id`,
+  `k`, one per attribute, absent = null; LSN included — the kernel API carries it). The
+  non-goal "no JSON type" is about the data model, not tool output. Data → stdout,
+  diagnostics → stderr. Exit status: 0 ok · 1 refused (stderr `CODE: hint — detail`, the
+  §7 registry name) · 2 usage · 3 I/O or internal.
+- **Author:** `--subject <name>` names the trusted host subject recorded in ACTION records
+  (default `host`, a constant — SQ-22).
+- **Ownership of the grammar:** SQ-55 — the DEC pins the verb set and the output forms;
+  the textual grammar is code, golden-tested.
 
 **SQ-32 · Tag and record registries exist only in code · found on the model re-read
 2026-11-28 · owner decision required.** SPEC-02 §2 says TLV tags are "per §7–§10", but
@@ -393,6 +540,28 @@ output = aligned text for humans, one documented flag for a machine-readable for
 encoding in a placeholder decoder (ED-18), journal record layouts in `lattice_tx::records`.
 Decide: (a) write both registries into the specs by DEC (golden tests keep code in step);
 (b) declare them code-owned with mandatory golden tests. Either way one registry per kind.
+
+**SQ-55 · The CLI's textual grammar has no definition · found on the T-316 re-read
+2026-11-29 · owner decision required (with SQ-31).** **DECIDED 2026-11-29 (SPEC-02 §12.16):** (a) —
+code-owned, one parser, golden-tested. Nothing says how a command line
+spells a `Value`, a row, a selector, a filter or a `SchemaOp`. Two readings: a
+type-directed grammar, or TOML files for everything. **Recommendation — type-directed
+literals, resolved against the catalog before a command is built** ([D]: a cell must
+conform to its attribute's declared type, SPEC-01 §3–§7 — a bare `42` is I64, Decimal or
+Timestamp only once the attribute is known): bool `true|false` · i64 decimal · f64 float
+syntax · decimal `12.34` scaled to the declared `(p, s)` · string — TOML basic / literal
+string syntax · bytes `0x…` · timestamp RFC 3339 → µs · duration `300ms|5s|1h30m` → µs ·
+node_ref `node:<id>` · enum = the VALUE key, resolved through the attribute's EnumType
+(declared and not deprecated) · record `{ f0 = 1, f1 = "x" }` — a TOML inline table;
+omitted fields are absent. Rows: `k=v, …` pairs with `--k-skip <n>` between them. A
+schema file is one op per line and `schema apply` is ONE txn: `graph create <key>
+"<display>"`, `attr create <key> <type>`, `node-type create <key> --parent … --model …
+--sets …`, `transition add <key> <model> <from> <to> --require … --actor …` — one line
+per SPEC-01 §16 op. Not TOML `[[ops]]`: the op registry is a 31-variant enum over eight
+entity types with no serialization today, and a second syntax for what the script already
+spells is the drift SQ-32 describes. **Ownership — the owner's call:** (a) code, ONE
+parser module with a golden test, documented in `--help` and `docs/CLI.md` (recommended —
+the SQ-32 (b) precedent); (b) written into a spec by DEC.
 
 **SQ-33 · Arrow schemas, `order`, `window` · found on the model re-read 2026-11-28 ·
 owner decision required.** "Arrow schema stable across batches" (WPT-8.3) names no
@@ -831,6 +1000,15 @@ rotation; (c) OpenTelemetry export; (d) instrument the remaining channels (`sess
 process-wide — a test that captures events with `with_default` must call
 `tracing::callsite::rebuild_interest_cache()` after installing its subscriber, or a
 callsite first hit on another thread stays disabled (the capture helpers do).
+**The parameters, proposed (2026-11-29, T-316 re-read; ARCHITECTURE §12.1 is the
+contract):** `observability.log_dest` — `"stderr"` (the twelve-factor default) or a file
+path; `observability.log_format` — `"json"` (the §12.1 default) or `"text"`;
+`observability.log_rotation` — `"hourly"` or `"daily"`, read only for a file destination
+(`LoggingConfig::Rotation::Never` stays a library-caller option). All three
+restart-required; only `log_level` is hot. Together with them, as the same registry
+completion: DEC-13's cursor window — `network.cursor_window_rows` (0 = no row bound) and
+`network.cursor_window_bytes` (§6's default window is 8 MiB; WPT-8.3 fetches 8 MiB
+windows) — and the kernel limits of SQ-26. The inventory goes from 40 to 53 parameters.
 
 **ED-32 · IndexDef views are not persisted; open rebuilds them · T-315 · SQ-53.** SPEC-01
 §12: IndexDefs are "declared, rebuildable derived views (never journaled)". The kernel
@@ -918,3 +1096,34 @@ evidence (T-501, SQ-43 scale):** rebuild only what a txn can touch — a `Create
 `DropIndex` drops it, and the full rebuild stays the default for every op not proven
 view-irrelevant, so a new op kind (DEC-07/08) can never go stale by omission. Never by
 op-by-op whitelist of the relevant ones: stale-by-default is the safe direction.
+
+**ED-36 · The host config is validated and read by nothing; three keys cannot act in v1 ·
+found on the T-316 re-read 2026-11-29 · T-316 wires the kernel limits; the rest lands with
+its own task.** A scan for every `HostConfig` field outside `config/` finds no reader:
+the 40 parameters are parsed, clamped, profiled — and the kernel takes `KernelOptions`
+built by hand (the tests pass literals). So the SPEC-02 §10 law holds in the direction it
+was written (no module carries a business-relevant literal) but its promise — a key has
+an effect — does not hold yet. Three keys cannot act even once wired: `merge_max_parts`
+and `merge_staging_bytes` (a v1 checkpoint merges all: never more than one part per
+column — SQ-26) and `part_target_bytes` (a checkpoint writes one part per column whatever
+its size). T-501 gives all three their reader (incremental parts, size-tiered merges).
+The kernel limits (segment / record cap, reader grace, watch buffer, preview cells, the
+cursor idle ttl, the cursor window) get theirs at T-316 through
+`KernelOptions::from_config`; every other key is read by the task that builds its
+subsystem (listener: network + auth; Host assembly: engine + resources + arenas). Until
+then the profile files say so, key by key, so an operator is not misled.
+
+**ED-37 · A database directory has no single-writer lock · found on the T-316 re-read
+2026-11-29 · FIXED in T-322.** `Kernel::open` opens the active journal segment in append
+mode and `JournalWriter` numbers LSNs from its own recovery pass; nothing stops a second
+process — or a second `Kernel` in one process — from opening the same directory. Two
+writers then append interleaved frames with duplicate LSNs to one segment, and the next
+open refuses them (SPEC-03 §8: corruption inside the journal is never auto-healed) — the
+database is lost, by design. No earlier task could hit it: every kernel test uses a
+private directory and nothing could open a database twice. The CLI makes it one command
+away (two terminals, one `--db`) — and a read-only CLI verb that opened the kernel as a
+writer would have truncated another process's in-flight append as a "torn tail". Fix
+(T-322, ARCHITECTURE §4): the kernel holds an exclusive advisory lock on `<db_dir>/LOCK`
+from create / open to close; a second open is refused; a crashed writer's lock dies with
+its file descriptor. A load that opens no writer (time travel's read-only path) takes no
+lock.

@@ -424,3 +424,51 @@ are never exposed here.
     omitted = `scan` + `filter`, as today. Additive (a minor version).
     `graph_snapshot.cells_head` (SPEC-04 §4) is `latest_per_node` with a preview size.
     Implementation: T-321.
+15. **Subjects and verifiers — DEC (2026-11-29, architect pair — researched on the T-316 re-read (BACKLOG SQ-22), owner's go-ahead).** Subjects are created OUT OF BAND, by
+    the Host operator through the CLI on the host (`latticedb-cli user
+    create|passwd|drop|list`, on `auth.verifier_path`) — never over the data plane and
+    never on the admin plane, which only lists them (§11; the PostgreSQL `CREATE ROLE`
+    precedent). The secrets file is TOML (§12.4), one table per subject, file mode 0600:
+    ```toml
+    [subjects.alice]
+    scram_sha_256 = "SCRAM-SHA-256$4096:<salt b64>$<StoredKey b64>:<ServerKey b64>"
+    ```
+    The verifier string is the one PostgreSQL and libpq exchange (RFC 5802 §9 StoredKey
+    and ServerKey; RFC 7677's fixed 4096 iterations — a protocol constant, not a
+    tunable). A fresh salt on every `create` and `passwd`; the file is replaced by write
+    → fsync → atomic rename; the server refuses a secrets file readable by group or
+    other. The password is read from the tty or stdin, never from an argument. One
+    parser and one writer in `lattice-wire`, golden-tested: the listener loads exactly
+    what the CLI writes. `user drop` is refused `HAS_DEPENDENTS` while the database
+    named on the command line holds a grant for the subject — REVOKE first. Audit:
+    `security.subject_created`, `security.subject_password_changed`,
+    `security.subject_dropped` (subject name and file path; never a verifier). Library
+    mode stays `trust`: the CLI's database commands run as the trusted host subject,
+    and `--subject` names only the author recorded in `ACTION` records (default
+    `host`, a constant — never a value derived from the host, D4).
+16. **The CLI in library mode — DEC (2026-11-29, architect pair — researched on the T-316 re-read (BACKLOG SQ-31, SQ-55), owner's go-ahead).** ARCHITECTURE §2's
+    "ops and smoke tests; library mode + wire mode" takes this shape. *Binaries:*
+    `latticedb` is the Host (config; `serve` with the listeners) — `latticedb config
+    validate|autodetect` (§10 names `config autodetect`); `latticedb-cli` drives a
+    database. *Invocation:* one-shot (`latticedb-cli --host <dir> --db <key> <command>`
+    opens, runs, closes) and script (`latticedb-cli … script <file|->`: one open, one
+    session, one line per command — the library-mode analogue of a session). A script
+    has NO control flow — no variables, loops or conditionals (MANIFEST §4 "no migration
+    DSL" binds it too). *Verbs, one per registry entry:* ops `create`, `status`,
+    `verify`, `checkpoint`, `reindex`; schema `schema plan`, `schema apply`,
+    `schema bundle install`, `schema bundle list`, `schema dump` (SPEC-01 §16–§17);
+    the §7 write commands (`create-node`, `delete-node`, `link`, `unlink`, `set-attr`,
+    `append-rows`, `append-cells`, `action`, `grant`, `revoke`); `txn
+    begin|commit|rollback` (§5; scripts only — one process is one session); the §8 reads
+    (`snapshot`, `read-node`, `cursor`, `blockers`, `history`) — a one-shot `cursor`
+    opens, drains every page in `(node_id, k)` order and closes, `cursor
+    open|fetch|close` by id exist in scripts; `watch` (§9 — in library mode a drain of
+    the retained event buffer from an LSN; the long-running subscription is the wire's);
+    `user …` (§12.15). *Output:* aligned text by default and ONE machine form,
+    `--format json` = JSON Lines, one object per record, carrying the fields of §12.13
+    (c) plus the LSN; data on stdout, diagnostics on stderr. *Exit status:* 0 ok · 1
+    refused (stderr: `CODE: hint — detail`, a §7 registry name) · 2 usage · 3 I/O or
+    internal. *Grammar:* the textual forms — value literals resolved against the
+    attribute's declared type, rows, schema-op lines — are code-owned by one parser
+    module with a golden test, documented in `--help` and `docs/CLI.md`; this DEC pins
+    the verb set and the output forms.

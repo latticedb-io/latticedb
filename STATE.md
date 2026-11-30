@@ -15,7 +15,7 @@ M0–M2 tagged. M3 in progress under the re-cut order (MANIFEST §10 "Sequence r
 
 - **T-313 kernel assembly — `review`** (committed `04342fd`, pushed).
 - **T-314 kernel read path — `review`** (committed and pushed after T-313).
-- **T-315 indices + `shared_key` cursor — `review`, COMMITTED, not pushed** (owner
+- **T-315 indices + `shared_key` cursor — `review`, COMMITTED through `15d9939`, not pushed** (owner
   approved the research pass on 2026-11-29):
   - `93ac4e0` T-315 as delivered (IndexDef views, `shared_key`, ED-33a fix).
   - `d145317` DEC-09 (SGT-12.2 reworded; `kernel.index_rebuilt`) + DEC-10 (GUARD/MIRROR
@@ -119,8 +119,9 @@ never advances (ED-16); wire command layer still placeholder-grade until T-319 (
 ## Environment facts
 
 - Repo `/home/sergey/dev/latticedb`, remote `origin` = SSH
-  `git@github.com:latticedb-io/latticedb.git`; `main` == `origin/main` at `7e5feaf`
-  (everything after is uncommitted: T-315).
+  `git@github.com:latticedb-io/latticedb.git`; `origin/main` = `7e5feaf`; `main` is 10
+  commits AHEAD of it at `15d9939` (T-315 + its follow-ups, DEC-13/14, AGENTS rule 8) —
+  all committed, NOT pushed. Push only when the owner asks.
 - `~/dev/sdk-kotlin` does not exist; `gh` is logged out (the owner creates remotes).
 - JDK 21 + 25 installed; Gradle 9.9.2 cached in `~/.gradle/wrapper/dists`; no
   `gradle`/`mvn`/`kotlinc` on PATH.

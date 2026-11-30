@@ -308,6 +308,13 @@ compliance time-travel (epoch reads + audit).
   sharing a key, domain = graph → shard group. Phased as M6.0–M6.5 in `docs/SHARDING.md`;
   the only work before M6 is the readiness-seam list in its §6. M6 is post-v1: the v1 non-goal on
   materialized rollups ends with M5 and does not restrict it.
+- **Host database registry (2026-11-29, owner — researched on the T-316 re-read, BACKLOG SQ-07):** v1 is
+  multi-Database (P6, not a deferral). A Host directory holds one database directory per
+  key and `databases.toml`, the registry that assigns `database_id` (never reused); the
+  kernel holds one writer per database (an exclusive lock — two writers on one journal
+  are unrecoverable by design). ARCHITECTURE §4 carries the shape. New task T-322, built
+  BEFORE the full CLI (T-316) so the CLI addresses databases by key from day one; the
+  listeners (T-319) depend on it for HELLO's `database` field.
 - **Frozen invariants:** timer-only time · timer wheel owns deadlines/lags · domain terms
   are labels, not entities · business layer owns ergonomics.
 - **Naming & assets (2026-11-26):** company **Emergenta** (bare, no suffixes), product

@@ -37,6 +37,14 @@
 A Database is an isolated storage domain: own catalog, journal, node-id space. No
 cross-Database references.
 
+**The Host level [S]** (ARCH §4, DEC 2026-11-29): a Host directory is one database
+directory per key plus `databases.toml` — the registry that assigns `database_id` from a
+counter that never reissues. The registry is a HOST file; inside a database the MANIFEST
+is still the only mutable file. **One writer per database [S]:** the kernel holds an
+exclusive lock on `<db_dir>/LOCK` from open to close, because two writers on one journal
+interleave frames with duplicate LSNs and a corrupt journal is refused, never healed
+(SPEC-03 §8).
+
 ## 2. Two axes [S]
 
 - **Composition** (parent → children, a forest): inside ONE graph schema; which children
@@ -110,6 +118,19 @@ T-202 had derived it from the key's trailing digits — fixed).
   `(node, k)`; parts are immutable and rebuildable; the journal is the only authority.
 - Writes go to the journal and to a staging tail; a checkpoint writes staged cells into
   parts (ARCH §8). An attribute read is `parts ⊕ staging`.
+- **When a checkpoint runs [S]** (SPEC-03 §9.13): on request (`checkpoint`), or when the
+  journal has grown by `storage.checkpoint_journal_bytes` since the last one — evaluated
+  after each committed unit, synchronous on the sequencer, never on a timer (identical
+  work ⇒ identical checkpoint LSNs). In v1 a checkpoint IS the merge: one part per
+  `(graph, attribute)`, every column rewritten, so it is O(live cells); incremental
+  parts are M5.
+- **A part's codec chain [S]** (SPEC-03 §5, §9.14, read 2026-11-29 [D]): the VALUE stage
+  follows the attribute's type — Timestamp / Duration → delta-of-delta, f64 → Gorilla,
+  enum / string → dictionary, bool → bit-pack, the rest → identity. The FRAME stage is
+  zstd for every chain but bit-pack, and is applied only when the value-stage bytes
+  exceed `storage.zstd_min_part_bytes`; it is decided after encoding and recorded in the
+  header, which is all a decoder needs. The level (`storage.zstd_level`) is a codec
+  parameter (D3): same configuration ⇒ same bytes.
 
 ## 5. The read model: cursors compose kernels [S]
 
@@ -250,6 +271,12 @@ The decision queue at the top of BACKLOG's "Spec questions" section lists every 
 decision with its status. Rows marked DECIDED are law from their decision date on, even
 where the implementation is still scheduled (DEC-06: `required` / `default` /
 `write_scope` / `payload_type` — T-317, T-318).
+
+Decided 2026-11-29 with the T-316 re-read, implementation T-316 / T-322: the checkpoint
+policy and the config home of the kernel limits (SPEC-03 §9.13); the default codec chain
+with zstd on (SPEC-03 §9.14); who creates subjects and the secrets-file form (SPEC-02
+§12.15); the CLI's verbs, script mode and output forms — its textual grammar is
+code-owned, golden-tested (SPEC-02 §12.16; BACKLOG SQ-55).
 
 ## 10a. Sharding vocabulary (M6, planned — `docs/SHARDING.md`)
 

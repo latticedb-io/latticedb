@@ -279,9 +279,44 @@ heal them; corruption inside the journal itself is never auto-healed silently.
        indexes of FIRST APPEARANCE in the committed schema-op history: append-only, never
        reused, rebuildable from the op-log — so snapshots (codes per node) and parts
        (attr ids) restore exactly (§3, §4). Supersedes nothing; pins what T-313 implements.
-   12. **Logical time is journaled — DEC (2026-11-28, architect pair — owner's go-ahead on queue items 1–4).** One more record kind,
-       `ADVANCE_TIME {to_us}` (monotone; never backwards). Timer-fired transitions enter
-       the same write path as `ACTION` records with actor `timer`. Replay reproduces
-       `logical_us`, so lag gates, deadlines and `epoch_gte` read the same time after a
-       restart (SQ-09, SQ-27). The Host advances journal time from its monotonic clock on a
-       configured interval.
+    12. **Logical time is journaled — DEC (2026-11-28, architect pair — owner's go-ahead on queue items 1–4).** One more record kind,
+        `ADVANCE_TIME {to_us}` (monotone; never backwards). Timer-fired transitions enter
+        the same write path as `ACTION` records with actor `timer`. Replay reproduces
+        `logical_us`, so lag gates, deadlines and `epoch_gte` read the same time after a
+        restart (SQ-09, SQ-27). The Host advances journal time from its monotonic clock on a
+        configured interval.
+    13. **Checkpoint and merge policy — DEC (2026-11-29, architect pair — researched on the T-316 re-read (BACKLOG SQ-26), owner's go-ahead).** (a) *Triggers.* A checkpoint is
+        EXPLICIT (`checkpoint` — the CLI, the admin plane) or automatic on ONE condition:
+        journal bytes appended since the last checkpoint exceed
+        `storage.checkpoint_journal_bytes` (0 = never). The condition is evaluated after
+        every committed unit and the checkpoint runs synchronously on the sequencer before
+        the next unit is admitted; a unit is acked after its journal write and apply, as
+        always. The measure is journal bytes, never a timer: it is the durable size of
+        everything staged and the bound on open's replay time, and it is a function of the
+        journal alone — identical workloads checkpoint at identical LSNs (P8; D2 and D4 are
+        untouched, a checkpoint writing no new fact). (b) *Merges.* In v1 a checkpoint IS
+        the merge of §7 — merge-all, one part per `(graph, attribute)` — and is O(live
+        cells: every column is rewritten). The size-tiered triggers of §7
+        (`merge.max_parts`, `merge.staging_bytes`) belong to the background assembler and
+        are inert until it exists (M5). (c) *Kernel limits are host configuration*
+        (SPEC-02 §10) in the six existing groups; `journal.*` and `merge.*` in this spec
+        name parameters, not groups: `storage.journal_max_segment_bytes` (§6),
+        `storage.journal_max_record_bytes` (§9.10), `storage.checkpoint_journal_bytes`,
+        `storage.reader_grace_s` (§2), `engine.watch_buffer_events`,
+        `engine.node_read_preview_cells`; `network.cursor_idle_ttl_s` is the cursor idle
+        ttl. The journal horizon does not advance in v1 (segments are never retired —
+        BACKLOG ED-16), so the trigger shortens replay, not disk use.
+    14. **Default chain and zstd — DEC (2026-11-29, architect pair — researched on the T-316 re-read (BACKLOG SQ-25, ED-09), owner's go-ahead).** §5 and §9.5 stand as written and
+        are implemented at T-316. *Reading [D] of §5 with §9.5:* "+ zstd" in §5 names the
+        FRAME stage of a default chain, and §9.5's threshold says when that frame is
+        applied. So per part: a Timestamp or Duration attribute (scalar or vector element —
+        the §5 table's "temporal keys, timestamps") → delta-of-delta; f64 → Gorilla; enum
+        and string → dictionary; bool → bit-pack, with no frame stage; everything else →
+        identity. The frame stage is zstd, applied when the value-stage bytes exceed
+        `storage.zstd_min_part_bytes` (0 = always) — decided AFTER the value stage is
+        encoded, recorded in the header like every chain, and honored by the decoder from
+        the header alone (a zstd frame needs no parameter to decode). The level is
+        `storage.zstd_level`: a codec parameter in the sense of D3 — same configuration ⇒
+        same bytes, with the libzstd version pinned by the build — and never a code literal
+        (SPEC-02 §10). An `AttributeDef` codec override (§5, SFT-5.2) wins over the
+        default. The build enables zstd by default (ED-09's deferral ends).

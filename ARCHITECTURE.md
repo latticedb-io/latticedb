@@ -67,7 +67,9 @@ domain neutrality (§7) · polyglot split (P10) · timer wheel as the only time 
 - **MCP gateway** — Kotlin process on the SDK; speaks the wire protocol; maps MCP tools to
   commands; binds tool→scope.
 - **REST/WS gateway** — Kotlin; same protocol client; serves the SPA read views.
-- **CLI (`latticedb-cli`)** — ops and smoke tests; library mode + wire mode.
+- **CLI (`latticedb-cli`)** — drives a database: ops, the command registry (SPEC-02
+  §7–§10), schema plan/apply, bundles — "ops and smoke tests; library mode + wire mode".
+  Its shape is SPEC-02 §12.16: verbs, script mode, output forms.
 
 Layering law: gateways are protocol *clients*; there is no second path into the core.
 
@@ -140,6 +142,32 @@ Host ─► Database (isolated: catalog, journal, node-id space)
 | `graph_id` | Database | u16 | namespace partition; rides in zone maps |
 
 Node addressing = `(database, node_id)`; cell addressing = `(database, node_id, attr_id, k)`.
+
+**The Host directory and its registry (DEC 2026-11-29, owner — BACKLOG SQ-07).** A Host
+that hosts several Databases keeps them under ONE Host directory: `<host>/<key>/` is one
+database directory (SPEC-03 §1) and `<host>/databases.toml` is the registry — a HOST
+file, so SPEC-03 §2's "the only mutable file" stays true inside every database:
+
+```toml
+next_database_id = 3          # the next id CREATE DATABASE assigns; never reissued
+
+[databases.pm]
+database_id = 1
+path = "pm"                   # relative to the Host directory
+```
+
+The registry is the id authority: `database_id` is allocated from `next_database_id`
+and never reused, the registry is replaced by write → fsync → atomic rename (the
+SPEC-03 §2 discipline), and a Host-level lock serializes registry mutations across
+processes. A database key follows the SPEC-01 §2 key grammar — clients type it (the
+policy table and HELLO match a database by key). `CREATE DATABASE` creates the
+directory first and registers it second, so a crash can leave an unregistered directory
+(garbage, visible to the operator) but never a registered database that does not exist;
+`DROP DATABASE` unregisters first and removes the directory second. **One writer per
+database:** the kernel holds an exclusive advisory lock on `<db_dir>/LOCK` from open to
+close — two writers on one journal would interleave frames with duplicate LSNs, which
+recovery must refuse rather than heal (SPEC-03 §8) — so a second open of the same
+database fails instead.
 
 ## 5. Data flow
 
@@ -286,7 +314,7 @@ development. Consumers filter on `event`, never on message text.
 | `kernel` | database lifecycle | `kernel.created`, `kernel.opened` (generation, last LSN, txns replayed, index rebuilds), `kernel.checkpoint`, `kernel.poisoned`, `kernel.index_rebuilt` (reason, views, entries — SGT-12.2) |
 | `storage` | durability events | `storage.torn_tail_dropped`, later `storage.part_rebuilt`, `storage.manifest_swapped` |
 | `session` | session lifecycle (T-319) | `session.opened`, `session.closed`, `session.expired` |
-| `security` | **audit channel** | `security.auth_failed`, `security.auth_succeeded`, `security.cooldown_active`, `security.cancel_foreign_secret` |
+| `security` | **audit channel** | `security.auth_failed`, `security.auth_succeeded`, `security.cooldown_active`, `security.cancel_foreign_secret`, `security.subject_created`, `security.subject_password_changed`, `security.subject_dropped` (SPEC-02 §12.15) |
 | `slow` | above `observability.slow_cursor_trace_ms` | `slow.cursor_fetch` |
 | `admin` | control-plane actions (T-401) | `admin.reload_config`, `admin.compact` |
 
