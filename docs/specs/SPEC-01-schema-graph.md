@@ -518,8 +518,11 @@ exception.
   says of timing only "the engine fires the `on_deadline` transition"; the engine (T-204,
   T-205) fired engine-authored transitions as state motion only, and nothing recorded
   that as a decision — an escalation deadline that declares a spawn silently spawned
-  nothing. Implementation: T-324. Until it lands the kernel keeps the T-204/T-205
-  behaviour, pinned by a test.
+  nothing. Implementation: T-324 — landed 2026-11-30. Two consequences written down
+  with it: `select_branch` reads its branch from a payload, so it needs an invoker (the
+  compiler refuses it on an engine-only transition and on an `on_deadline` target); and
+  where the engine fires, containment (ED-17) is checked where the firing is decided —
+  at the link for a guard's τ, as a refusal of the `ADVANCE_TIME` unit for a deadline.
 - **DEC-12 (2026-11-30, architect pair — found on the T-317 pass (BACKLOG ED-39), owner's
   go-ahead):** a guard blocked by its τ's lag is an armed, blocked guard: `LINK` succeeds,
   `BLOCKERS` reports `lag_pending`, and the lag elapsing — an `ADVANCE_TIME` unit — is an

@@ -427,8 +427,18 @@ impl EngineState {
                 Ok((from, to, spawned)) => {
                     // Whatever the engine did on the scratch is journaled:
                     // the motion, then its spawns as engine-authored
-                    // vertices. (Today a timer-fired transition reports no
-                    // spawns — BACKLOG SQ-60.)
+                    // vertices (DEC-11). A spawn this node cannot host is a
+                    // modelling bug the schema could not see (a transition
+                    // shared by several types): the time unit is refused,
+                    // naming it — never a poison.
+                    if !spawned.is_empty() {
+                        let type_key = scratch.type_key_of(due.node)?;
+                        for instance_of in &spawned {
+                            let parent_type =
+                                &self.schema.catalog.node_types[instance_of].parent_type;
+                            Self::containment(instance_of, parent_type.as_ref(), &type_key)?;
+                        }
+                    }
                     records.push(Record::new(RecordData::Action {
                         node: due.node.0,
                         transition: on_deadline.clone(),
@@ -746,6 +756,15 @@ impl EngineState {
                             e.to_string(),
                         )
                     })?;
+                // ED-17 under DEC-11: the guard fires τ WITH its effects, and a
+                // spawn the target can never host could not land. The target's
+                // type does not change, so the link is the place to say so.
+                for effect in &catalog.transitions[&guard.tau].effects {
+                    if let lattice_schema::entities::Effect::Spawn { instance_of } = effect {
+                        let parent_type = &catalog.node_types[instance_of].parent_type;
+                        Self::containment(instance_of, parent_type.as_ref(), &dst_type)?;
+                    }
+                }
                 (self.machine().peek_next_guard_aux(), Some(guard.clone()))
             }
             (kinds::GUARD, None) => {
@@ -1540,17 +1559,37 @@ impl EngineState {
             .map_err(|e| invariant(format!("propagation failed: {e}")))?;
         for d in self.prop.derivations.clone() {
             if let Derivation::GuardFired {
-                target, transition, ..
+                target,
+                transition,
+                spawned,
+                cancelled,
+                ..
             } = d
             {
                 self.touch(target);
                 self.pending.push(Event {
                     kind: EventKind::Action,
                     node: target,
-                    transition: Some(transition),
+                    transition: Some(transition.clone()),
                     enabled: None,
                 });
                 self.pending.push(Event::simple(EventKind::State, target));
+                // The firing's effects are derived state (DEC-11): created by
+                // the propagation, recreated by replay's — events like any
+                // other structure change.
+                for child in spawned {
+                    self.mark_state(child);
+                    self.pending.push(Event::simple(EventKind::Struct, child));
+                }
+                for (sibling, _) in cancelled {
+                    self.mark_state(sibling);
+                    self.pending.push(Event {
+                        kind: EventKind::Action,
+                        node: sibling,
+                        transition: Some(transition.clone()),
+                        enabled: None,
+                    });
+                }
             } else if let Derivation::Mirrored { target, .. } = d {
                 self.touch(target);
                 self.pending.push(Event::simple(EventKind::State, target));

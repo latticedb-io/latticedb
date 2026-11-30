@@ -236,6 +236,12 @@ checkpoint makes a stream seek again.
   same level-triggered rule — never one pending and the other silent.
 - Validation happens at the sequencing point and is node-local; propagation is confluent
   (ARCH §5.1, P15).
+- **[D] A derived spawn's node id** (DEC-11) is the next id at the moment the
+  propagation creates it. The propagation runs at the same points live and at replay —
+  after every unit — over the same records in the same order, so it creates the same
+  ids; the state digest carries every node's id, parent and state, which is how the
+  kernel tests check it (two runs, and a reopen). An explicit txn's commit re-applies
+  its records on the live state and propagates again: the same ids again.
 - **Deprecate → drain → remove [S]** (SPEC-01 §16). What the first step does is
   read `[D]` (2026-11-30): deprecation refuses NEW use — a cell holding a
   deprecated enum value or attribute, an action entering a deprecated state, a
@@ -270,10 +276,15 @@ checkpoint makes a stream seek again.
   transition declares (SPEC-01 §9: "the engine fires the `on_deadline` transition"); the
   actor gate is for invocations.
 - **[S] Effects apply to every firing** — user-invoked, timer-fired, guard-fired
-  (SPEC-01 §19 DEC-11). A timer-fired `spawn` is journaled as an engine-authored
-  `ADD_VERTEX` after the `ACTION`; a guard-fired transition's effects are derived state,
-  recomputed at replay. **Not yet implemented:** until T-324 lands the engine fires
-  state motion only (the T-204/T-205 behaviour), pinned by a test.
+  (SPEC-01 §19 DEC-11; T-324). A timer-fired `spawn` is journaled as an
+  engine-authored `ADD_VERTEX` after the `ACTION`; a guard-fired transition's effects
+  are derived state, recreated by replay's propagation.
+  **[D] `select_branch` needs an invoker** — it reads the chosen branch from a payload —
+  so the compiler refuses it on an engine-only transition and on an `on_deadline`
+  target. **[D] ED-17 where the engine fires:** a guard fires τ with its effects, so
+  `LINK` refuses a τ whose spawn the target's type can never host; a deadline whose
+  spawn its node cannot host refuses the `ADVANCE_TIME` unit (`CONTAINMENT`, naming
+  the node) — loud, never a poison.
 - **[S] A GUARD edge carries `{sigma, tau, lag_ms?, predicate?}`** (SPEC-01 §19
   DEC-13): the predicate is evaluated on the SOURCE; the edge's lag counts from arming
   and the guard disarms if its condition stops holding; `deadline_ms` is gone from the
@@ -369,5 +380,5 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-205 engine | an `on_deadline` transition was fired through the derived path's ACTOR gate — only engine-armed transitions could be its target | SPEC-01 §9: the engine fires the `on_deadline` transition, whatever its actors | fixed in T-317: `Machine::apply_journaled` routes engine authors to `fire_engine` (no gate); test `the_engine_fires_an_on_deadline_transition_whatever_actors_it_declares`; ED-38 |
 | T-205 engine | `advance_time` fired the deadlines of deleted nodes too (nothing cancelled a node's timers) | a timer lives from entering a state; a dead node is in no state (§9) | fixed in T-317: `DEL_VERTEX` cancels the node's timers; test `a_deleted_node_s_timers_die_with_it`; ED-38 |
 | T-205 wheel | one index slot per (node, transition) — a transition with BOTH a lag and a deadline could not arm the second | SPEC-01 §9: `timing: {lag_ms?, deadline_ms?, on_deadline?}` — both may be present | fixed in T-317: `TimerClass` in the index; test `a_transition_may_carry_both_a_lag_and_a_deadline`; ED-38 |
-| T-204/T-205 engine | an engine-fired transition executes no effects — state motion only | never written down: SPEC-01 §9 defines effects on the transition, not on who fires it | DEC-11: effects apply to every firing; T-324 implements; until then pinned by `a_deadline_fires_every_due_node_in_one_unit_as_state_motion_only` |
+| T-204/T-205 engine | an engine-fired transition executes no effects — state motion only | never written down: SPEC-01 §9 defines effects on the transition, not on who fires it | DEC-11: effects apply to every firing; fixed in T-324 (`fire_engine` = the invocation's check minus the actor gate + the same apply); tests `dec_11_*` |
 | T-315 propagation | a guard on a τ whose lag had not elapsed was raised as a propagation error — a kernel invariant, so the link poisoned the database | DEC-10: an armed guard blocked at arming waits; the lag is one more block, and its elapsing is an evaluation point | fixed in T-317 (DEC-12, ED-39); test `a_guard_fired_transition_respects_its_lag_and_fires_when_the_lag_elapses` |

@@ -46,6 +46,15 @@ and, where a contract decision is involved, its DEC.
   moment the condition holds and starts over if it stops holding; τ's own lag gates too.
   `blockers` names the rule that does not hold and the edge's lag with what remains.
   `latticedb-cli link … --guard <sigma>,<tau>[,lag=<ms>][,predicate=<rule>]`.
+- **T-324: effects on engine-fired transitions (SPEC-01 §19 DEC-11).** A transition
+  fired by a deadline or by a guard now spawns and cancels siblings like an invoked
+  one. A deadline's spawn is journaled after its `ACTION`; a guard's spawn is derived
+  state that replay recreates with the same node id.
+- The compiler refuses `select_branch` where no invoker can supply the branch: on an
+  engine-only transition, and on an `on_deadline` target.
+- `link --kind guard` refuses a τ whose spawn the target's type can never host
+  (`CONTAINMENT`, at the link); a deadline whose spawn its node cannot host refuses
+  the `advance-time` unit instead of poisoning the database.
 - **T-323 scheduled**: the access-control research (grants on a graph, a subtree,
   a node), between T-317 and T-318.
 - **Versioning**: `docs/VERSIONING.md`, this changelog, README badges;

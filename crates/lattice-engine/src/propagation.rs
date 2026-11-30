@@ -18,7 +18,7 @@
 //! `propagation_confluence.rs` proves permutation convergence over event
 //! orderings.
 
-use crate::dispatch::{DispatchError, Machine};
+use crate::dispatch::{DispatchError, EngineFact, Machine};
 use crate::fsm::EngineError;
 use lattice_core::ids::{AttrId, NodeId};
 use lattice_schema::compile::Compiled;
@@ -73,6 +73,11 @@ pub enum Derivation {
         source: NodeId,
         target: NodeId,
         transition: Key,
+        /// The firing's spawns (DEC-11): derived state, created here, never
+        /// journaled — replay's propagation creates the same ones.
+        spawned: Vec<NodeId>,
+        /// The siblings the firing cancelled, with the reasons.
+        cancelled: Vec<(NodeId, String)>,
     },
     /// MIRROR copied the source's state key to the target.
     Mirrored {
@@ -355,11 +360,20 @@ impl Propagator {
             .machine
             .fire_derived(target, tau, ActorClass::Guard, String::from("guard"))
         {
-            Ok(_) => {
+            Ok(outcome) => {
                 self.derivations.push(Derivation::GuardFired {
                     source,
                     target,
                     transition: tau.clone(),
+                    spawned: outcome
+                        .engine_facts
+                        .iter()
+                        .filter_map(|f| match f {
+                            EngineFact::AddVertex { node, .. } => Some(*node),
+                            _ => None,
+                        })
+                        .collect(),
+                    cancelled: outcome.cancelled.clone(),
                 });
                 self.queue.push(Dirty::State(target));
                 Ok(())

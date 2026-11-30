@@ -116,7 +116,14 @@ entry + the owning spec + `docs/MODEL.md`.
    source, `BLOCKERS` with the rule and the edge lag, the CLI grammar. Interim ED-15
    rule: after a checkpoint-reopen a restored edge's lag counts from the open. Tests:
    `lattice-tx` guard_params 9, records_golden 8, guard_arming 6; `lattice-engine`
-   timer_sgt9 7; CLI acceptance 14. 15 mutations killed. Also lands there: the
+   timer_sgt9 7; CLI acceptance 14. 15 mutations killed.
+- **T-324 effects on engine-fired transitions — `review`** (2026-11-30, ran before
+   T-318): `fire_engine` = the invocation's check minus the actor gate + the same
+  apply; timer spawns journaled, guard spawns derived (same ids at replay);
+  `select_branch` needs an invoker (compiler rule); ED-17 at the link for a guard's τ
+  and as a refused time unit for a deadline. Tests: kernel_semantics 34. Ten mutations
+  killed. Order note: T-324 and T-325 ran before T-318 — both were decided and neither
+  waits on it. Also lands there: the
    override NAME validated at schema commit (today: refused when a part is written —
    ED-09).
    Then **T-323 access-control research** (owner request 2026-11-30; BACKLOG SQ-57 has

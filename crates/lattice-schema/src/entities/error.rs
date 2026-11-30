@@ -76,6 +76,13 @@ pub enum SchemaError {
         rule: Key,
         attr: Key,
     },
+    /// `select_branch` reads the chosen branch from a payload, so it needs an
+    /// invoker: an engine-only transition, or an `on_deadline` target, cannot
+    /// declare it (SPEC-01 §19 DEC-11).
+    SelectBranchNeedsInvoker {
+        transition: Key,
+        on_deadline_of: Option<Key>,
+    },
     /// AttributeSet references an unknown attribute (compile-time).
     UnresolvedSetMember {
         set: Key,
@@ -178,6 +185,19 @@ impl fmt::Display for SchemaError {
                 f,
                 "rule `{rule}` reads attribute `{attr}` without declared monotonicity — latest/attr comparisons require increasing|decreasing (SGT-13.2)"
             ),
+            SchemaError::SelectBranchNeedsInvoker {
+                transition,
+                on_deadline_of,
+            } => match on_deadline_of {
+                Some(x) => write!(
+                    f,
+                    "transition `{transition}` declares `select_branch`, which needs a payload from an invoker, but `{x}` fires it as its `on_deadline` (SPEC-01 §19 DEC-11)"
+                ),
+                None => write!(
+                    f,
+                    "engine-only transition `{transition}` declares `select_branch`, which needs a payload from an invoker (SPEC-01 §19 DEC-11)"
+                ),
+            },
             SchemaError::UnresolvedSetMember { set, attr } => {
                 write!(
                     f,

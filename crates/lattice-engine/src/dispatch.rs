@@ -715,6 +715,29 @@ impl Machine {
                 actor,
             });
         }
+        self.check_ungated(node, transition_key, actor, payload)
+    }
+
+    /// Every check of an action but the actor law: state match, terminal,
+    /// requirements, the lag gate, the FSM motion and the effects, resolved
+    /// before anything is mutated. Invocations reach it through
+    /// [`Self::check_action`]; the engine's own firings — a deadline, a guard
+    /// — go straight to it (SPEC-01 §19 DEC-11: effects apply to every
+    /// firing, whoever fires it). An engine firing carries no payload.
+    fn check_ungated(
+        &self,
+        node: NodeId,
+        transition_key: &Key,
+        actor: ActorClass,
+        payload: Option<&Value>,
+    ) -> Result<ActionCheck, DispatchError> {
+        let t = self
+            .transitions
+            .get(transition_key)
+            .ok_or_else(|| DispatchError::UnknownTransition {
+                key: transition_key.clone(),
+            })?
+            .clone();
 
         // Node type/model resolution.
         let type_code = self.arrays.type_of(node);
@@ -1349,7 +1372,13 @@ impl Machine {
         self.fire_engine(node, transition_key, author, subject)
     }
 
-    /// Fire a transition by the engine's own authority — no actor gate.
+    /// Fire a transition by the engine's own authority — no actor gate, no
+    /// payload — with its effects (SPEC-01 §19 DEC-11): state match, terminal,
+    /// requirements, the lag gate and the FSM motion through the same check an
+    /// invocation goes through, then the same apply: spawns, sibling
+    /// cancellations, the motion. The caller decides what the spawns are —
+    /// journaled records after a timer's `ACTION`, or derived state for a
+    /// guard.
     fn fire_engine(
         &mut self,
         node: NodeId,
@@ -1357,93 +1386,8 @@ impl Machine {
         author: ActorClass,
         subject: impl Into<String>,
     ) -> Result<ActionOutcome, DispatchError> {
-        let t = self
-            .transitions
-            .get(transition_key)
-            .ok_or_else(|| DispatchError::UnknownTransition {
-                key: transition_key.clone(),
-            })?
-            .clone();
-        // State match + terminal + requirements + FSM (same as apply_action
-        // minus the actor gate).
-        let type_code = self.arrays.type_of(node);
-        let ntk = self
-            .node_type_key(type_code)
-            .ok_or_else(|| DispatchError::UnknownNodeType {
-                key: key_of_code(type_code),
-            })?
-            .clone();
-        let model_key = self.node_type_model[&ntk].clone();
-        if model_key != t.model {
-            return Err(DispatchError::UnknownTransition {
-                key: transition_key.clone(),
-            });
-        }
-        let state_code = self.arrays.state_of(node);
-        let model =
-            self.compiled
-                .models
-                .get(&model_key)
-                .ok_or_else(|| EngineError::UnknownModel {
-                    model: model_key.clone(),
-                })?;
-        let Some((actual, success_terminal, failure_terminal)) =
-            model.states.get(state_code as usize)
-        else {
-            return Err(corrupt_state_code(model_key.clone(), state_code));
-        };
-        if &t.from != actual {
-            return Err(DispatchError::StateMismatch {
-                expected_from: t.from.clone(),
-                actual: actual.clone(),
-            });
-        }
-        if *success_terminal || *failure_terminal {
-            return Err(DispatchError::Terminal {
-                state: actual.clone(),
-            });
-        }
-        let failing: Vec<Key> = t
-            .requirements
-            .iter()
-            .filter(|r| !self.eval_rule(r, node))
-            .cloned()
-            .collect();
-        if !failing.is_empty() {
-            return Err(DispatchError::RequirementsUnmet { failing });
-        }
-        // Lag gate for derived motions too (timer fires respect lags).
-        if let Some(lag) = t.timing.lag_ms
-            && !self.wheel.lag_ok(node, transition_key, self.logical_us)
-        {
-            return Err(DispatchError::LagNotElapsed {
-                transition: transition_key.clone(),
-                lag_ms: lag,
-            });
-        }
-        let allowed = self.fsm.check_motion(&model_key, &t.from, &t.to)?;
-        self.arrays
-            .set_state(node, allowed.to.code)
-            .map_err(|e| DispatchError::Engine(EngineError::Arrays(e)))?;
-        self.rearm_timers(node, &allowed.to.key)?;
-        let record = ActionRecord {
-            lsn: None,
-            node,
-            transition: transition_key.clone(),
-            actor_class: author,
-            subject: subject.into(),
-            payload: None,
-            from: allowed.from.key.clone(),
-            to: allowed.to.key.clone(),
-        };
-        Ok(ActionOutcome {
-            from: allowed.from.key,
-            to: allowed.to.key,
-            record,
-            engine_facts: Vec::new(),
-            spawned: None,
-            cancelled: Vec::new(),
-        })
+        let check = self.check_ungated(node, transition_key, author, None)?;
+        self.apply_checked(node, check, subject.into(), None)
     }
 
     /// After a state motion to `new_state_key`: cancel timers from the old

@@ -249,6 +249,31 @@ pub fn compile_with_lineage(
             }
         }
     }
+    // SPEC-01 §19 DEC-11 — effects apply to every firing, and `select_branch`
+    // reads the chosen branch from a payload: it needs an INVOKER. An
+    // engine-only transition has none, and an `on_deadline` target is fired by
+    // the engine (whatever actors it declares) — so neither may declare it.
+    for (tkey, t) in &catalog.transitions {
+        if !t.effects.contains(&Effect::SelectBranch) {
+            continue;
+        }
+        if t.actors.is_empty() {
+            return Err(SchemaError::SelectBranchNeedsInvoker {
+                transition: tkey.clone(),
+                on_deadline_of: None,
+            });
+        }
+        if let Some((x, _)) = catalog
+            .transitions
+            .iter()
+            .find(|(_, xt)| xt.timing.on_deadline.as_ref() == Some(tkey))
+        {
+            return Err(SchemaError::SelectBranchNeedsInvoker {
+                transition: tkey.clone(),
+                on_deadline_of: Some(x.clone()),
+            });
+        }
+    }
     for idx in catalog.indices.values() {
         match &idx.kind {
             IndexKind::ByState { type_key } => {

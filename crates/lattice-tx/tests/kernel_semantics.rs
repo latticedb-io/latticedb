@@ -2505,35 +2505,74 @@ fn a_deleted_node_s_timers_die_with_it() {
     reopened.close().expect("close");
 }
 
-/// What the code does until T-324 lands, pinned so it cannot drift silently:
-/// the engine's derived path fires a transition as STATE MOTION ONLY — the
-/// declared effects of an engine-fired transition are not executed yet
-/// (DEC-11, SPEC-01 §19, says they apply to every firing; the same holds for
-/// guard-fired transitions today). T-324 changes this test with it, and a
-/// timer-fired spawn must then meet ED-17 containment like any other.
+// -- SPEC-01 §19 DEC-11: effects on engine-fired transitions (T-324) --------
+
+fn link_guard(kernel: &mut Kernel, src: NodeId, dst: NodeId, sigma: &str, tau: &str) -> Refusal {
+    kernel.execute(
+        0,
+        &subject(),
+        &Command::Link {
+            src,
+            dst,
+            kind: lattice_engine::dispatch::kinds::GUARD,
+            aux: 0,
+            guard: Some(lattice_engine::algebra::GuardParams::new(
+                key(sigma),
+                key(tau),
+            )),
+        },
+    )
+}
+
+fn engine_spawns(tau: &str, from: &str, to: &str, effects: Vec<Effect>) -> Vec<SchemaOp> {
+    vec![timed_op(
+        tau,
+        "task_flow",
+        from,
+        to,
+        vec![],
+        vec![],
+        TransitionTiming::default(),
+        effects,
+    )]
+}
+
+/// DEC-11, the timer path: a deadline fires `escalate` WITH its spawn. On a
+/// `task` the child lands — journaled as an engine-authored vertex after the
+/// timer's `ACTION`. On a `project`, which hosts the same model but is no
+/// parent of `subtask`, the time unit is refused `CONTAINMENT`: the schema
+/// could not see it (ED-17), and it is never a poison.
 #[test]
-fn a_deadline_fires_every_due_node_in_one_unit_as_state_motion_only() {
-    let (mut kernel, dir) = open_timed("jt-spawn");
+fn dec_11_a_deadline_fires_the_transition_s_spawn_as_engine_authored_vertices() {
+    let (mut kernel, dir) = open_timed("dec-11-deadline");
     let project = create(&mut kernel, "project", None, vec![]);
     let task = create(&mut kernel, "task", Some(project), vec![]);
-    // Both sit in `open` with the 100 ms deadline; both are due at once.
+    // A deadline whose spawn the project cannot host: refused, time stands still.
+    refused(
+        advance(&mut kernel, 150_000),
+        codes::CONTAINMENT,
+        &[
+            "type `subtask` requires parent type `task`",
+            "node has `project`",
+        ],
+    );
+    assert_eq!(kernel.logical_us(), 0, "a refused advance moves nothing");
+    assert_eq!(state_key(&kernel, project), "open", "nothing fired");
+    assert!(
+        kernel
+            .execute(0, &subject(), &Command::AdvanceTime { to_us: 1 })
+            .is_ok(),
+        "the kernel is not poisoned"
+    );
+
+    // The project leaves `open` by a user action; its deadline dies with the state.
+    set(&mut kernel, project, "title", string("P")).expect("title");
+    action(&mut kernel, project, "start").expect("the project moves on");
     match advance(&mut kernel, 150_000).expect("advance") {
-        Reply::Advanced { to_us, fired } => {
-            assert_eq!(to_us, 150_000);
-            assert_eq!(
-                fired,
-                vec![(project, key("escalate")), (task, key("escalate"))],
-                "in arming order"
-            );
-        }
+        Reply::Advanced { fired, .. } => assert_eq!(fired, vec![(task, key("escalate"))]),
         other => panic!("expected an Advanced reply, got {other:?}"),
     }
-    assert_eq!(state_key(&kernel, project), "running");
     assert_eq!(state_key(&kernel, task), "running");
-    assert!(
-        kernel.state().arrays().children_of(task).is_empty(),
-        "`escalate` declares a spawn; the engine-fired motion executes no effects (SQ-60)"
-    );
     let units = journal_units(&dir);
     let unit = units.last().expect("the unit");
     assert_eq!(
@@ -2541,33 +2580,263 @@ fn a_deadline_fires_every_due_node_in_one_unit_as_state_motion_only() {
         [
             RecordKind::AdvanceTime,
             RecordKind::Action,
-            RecordKind::Action
+            RecordKind::AddVertex
         ],
-        "one unit: the time record, then each firing"
+        "the time record, the firing, its spawn"
     );
-    for (rec, node) in unit[1..].iter().zip([&project, &task]) {
-        assert_eq!(
-            rec,
-            &RecordData::Action {
-                node: node.0,
-                transition: key("escalate"),
-                actor: ActorClass::Timer,
-                subject: String::from("timer"),
-                payload: None,
-                from: key("open"),
-                to: key("running"),
-            }
-        );
-    }
+    let RecordData::AddVertex {
+        node,
+        parent,
+        node_type,
+        authored,
+        ..
+    } = &unit[2]
+    else {
+        panic!("the third record is the spawn: {unit:?}");
+    };
+    assert_eq!(*parent, Some(task.0));
+    assert_eq!(node_type, &key("subtask"));
+    assert!(matches!(authored, lattice_tx::records::Author::Engine));
+    let child = NodeId(*node);
+    let arrays = kernel.state().arrays();
+    assert!(arrays.is_alive(child) && arrays.parent_of(child) == Some(task));
+
     kernel.close().expect("close");
     let reopened = Kernel::open(&dir, options()).expect("reopen").0;
-    assert_eq!(state_key(&reopened, project), "running");
-    assert_eq!(state_key(&reopened, task), "running");
+    let arrays = reopened.state().arrays();
     assert!(
-        reopened.state().arrays().children_of(task).is_empty(),
-        "replay agrees"
+        arrays.is_alive(child) && arrays.parent_of(child) == Some(task),
+        "replay lands the same child under the same parent"
+    );
+    assert_eq!(arrays.children_of(task), &[child], "exactly one");
+    reopened.close().expect("close");
+}
+
+/// DEC-11, the guard path: the firing's spawn is derived state — created by
+/// the propagation, never journaled, recreated by replay with the same id.
+/// And ED-17 at the link: a target that can never host the spawn is refused
+/// there, since a guard fires τ with its effects.
+#[test]
+fn dec_11_a_guard_fired_transition_spawns_as_derived_state() {
+    let (mut kernel, dir) = open_fixture("dec-11-guard");
+    let spawn_review = engine_spawns(
+        "spawn_review",
+        "open",
+        "running",
+        vec![Effect::Spawn {
+            instance_of: key("subtask"),
+        }],
+    );
+    schema(&mut kernel, spawn_review.clone()).expect("an engine-armed twin of `spawn_sub`");
+    let project = create(&mut kernel, "project", None, vec![]);
+    let task = create(&mut kernel, "task", Some(project), vec![]);
+    let other = create(&mut kernel, "project", None, vec![]);
+    // A project is no parent of `subtask`: the link is the place to say so.
+    refused(
+        link_guard(&mut kernel, other, project, "failed", "spawn_review"),
+        codes::CONTAINMENT,
+        &["type `subtask` requires parent type `task`"],
+    );
+    set(&mut kernel, project, "title", string("P")).expect("title");
+    action(&mut kernel, project, "start").expect("running");
+    action(&mut kernel, project, "fail").expect("failed — σ");
+    let units_before = journal_units(&dir).len();
+    let lsn_before = kernel.last_lsn();
+    assert!(matches!(
+        link_guard(&mut kernel, project, task, "failed", "spawn_review").expect("the link"),
+        Reply::Edge(_)
+    ));
+    // The link fired the guard: the task moved and spawned — no record says so.
+    assert_eq!(state_key(&kernel, task), "running");
+    let child = {
+        let arrays = kernel.state().arrays();
+        assert_eq!(arrays.children_of(task).len(), 1, "the derived child");
+        arrays.children_of(task)[0]
+    };
+    // A watch sees it like any other structure change.
+    let events = kernel.watch_events_since(lsn_before, 10_000);
+    let shape: Vec<(lattice_tx::EventKind, NodeId)> = events
+        .iter()
+        .map(|w| (w.event.kind, w.event.node))
+        .collect();
+    assert!(
+        shape.contains(&(lattice_tx::EventKind::Action, task)),
+        "{shape:?}"
+    );
+    // …created like any node: a structure event AND its entering the state.
+    assert!(
+        shape.contains(&(lattice_tx::EventKind::Struct, child))
+            && shape.contains(&(lattice_tx::EventKind::State, child)),
+        "the derived child is a structure change that entered a state: {shape:?}"
+    );
+    let units = journal_units(&dir);
+    assert_eq!(units.len(), units_before + 1, "the link is the only unit");
+    assert_eq!(
+        kinds(units.last().expect("the unit")),
+        [RecordKind::AddEdge]
+    );
+    let live = digest(kernel.state());
+
+    kernel.close().expect("close");
+    let reopened = Kernel::open(&dir, options()).expect("reopen").0;
+    assert_eq!(
+        digest(reopened.state()),
+        live,
+        "replay's propagation recreates it"
+    );
+    let arrays = reopened.state().arrays();
+    assert_eq!(
+        arrays.children_of(task),
+        &[child],
+        "the same id, the same parent"
     );
     reopened.close().expect("close");
+
+    // The same work in a fresh database gives the same state (D2).
+    let (mut again, _dir) = open_fixture("dec-11-guard-again");
+    schema(&mut again, spawn_review).expect("the twin");
+    let project = create(&mut again, "project", None, vec![]);
+    let task = create(&mut again, "task", Some(project), vec![]);
+    create(&mut again, "project", None, vec![]);
+    set(&mut again, project, "title", string("P")).expect("title");
+    action(&mut again, project, "start").expect("running");
+    action(&mut again, project, "fail").expect("failed");
+    link_guard(&mut again, project, task, "failed", "spawn_review").expect("the link");
+    assert_eq!(digest(again.state()), live, "two runs, one state");
+    again.close().expect("close");
+}
+
+/// DEC-11 with `cancel_siblings`: a guard fires the engine-armed `auto_win`
+/// on one XOR branch; the other branch is cancelled through its declared
+/// motion to the failure terminal — derived, and replayed.
+#[test]
+fn dec_11_a_guard_fired_transition_cancels_siblings_as_derived_state() {
+    let (mut kernel, dir) = open_fixture("dec-11-cancel");
+    schema(
+        &mut kernel,
+        engine_spawns("auto_win", "running", "done", vec![Effect::CancelSiblings]),
+    )
+    .expect("an engine-armed winner");
+    let project = create(&mut kernel, "project", None, vec![]);
+    let first = create(
+        &mut kernel,
+        "task",
+        Some(project),
+        vec![("title", string("a"))],
+    );
+    let second = create(
+        &mut kernel,
+        "task",
+        Some(project),
+        vec![("title", string("b"))],
+    );
+    action(&mut kernel, first, "start").expect("running");
+    action(&mut kernel, second, "start").expect("running");
+    // The project is the decision node: both tasks are its XOR branches.
+    for branch in [first, second] {
+        kernel
+            .execute(
+                0,
+                &subject(),
+                &Command::Link {
+                    src: project,
+                    dst: branch,
+                    kind: lattice_engine::dispatch::kinds::XOR,
+                    aux: 0,
+                    guard: None,
+                },
+            )
+            .expect("an XOR edge");
+    }
+    set(&mut kernel, project, "title", string("P")).expect("title");
+    action(&mut kernel, project, "start").expect("running");
+    action(&mut kernel, project, "fail").expect("failed — σ");
+    let lsn_before = kernel.last_lsn();
+    link_guard(&mut kernel, project, first, "failed", "auto_win").expect("the link");
+    assert_eq!(
+        state_key(&kernel, first),
+        "done",
+        "the branch the guard fired on"
+    );
+    assert_eq!(
+        state_key(&kernel, second),
+        "failed",
+        "its XOR sibling is cancelled"
+    );
+    let events = kernel.watch_events_since(lsn_before, 10_000);
+    let cancelled: Vec<&lattice_tx::WatchEvent> = events
+        .iter()
+        .filter(|w| w.event.node == second && w.event.kind == lattice_tx::EventKind::Action)
+        .collect();
+    assert_eq!(cancelled.len(), 1, "the cancellation is one action event");
+    assert!(
+        events
+            .iter()
+            .any(|w| w.event.node == second && w.event.kind == lattice_tx::EventKind::State),
+        "…and the sibling's motion is a state event"
+    );
+    assert_eq!(
+        cancelled[0].event.transition,
+        Some(key("auto_win")),
+        "naming the transition that cancelled it"
+    );
+    let live = digest(kernel.state());
+    kernel.close().expect("close");
+    let reopened = Kernel::open(&dir, options()).expect("reopen").0;
+    assert_eq!(
+        digest(reopened.state()),
+        live,
+        "replay derives the same cancellation"
+    );
+    reopened.close().expect("close");
+}
+
+/// `select_branch` reads the chosen branch from a payload, so it needs an
+/// invoker: an engine-only transition cannot declare it, nor can an
+/// `on_deadline` target — which the engine fires whatever actors it has.
+#[test]
+fn select_branch_needs_an_invoker() {
+    let (mut kernel, _dir) = open_fixture("dec-11-select");
+    refused(
+        schema(
+            &mut kernel,
+            engine_spawns("auto_pick", "open", "running", vec![Effect::SelectBranch]),
+        ),
+        codes::SCHEMA,
+        &["needs a payload from an invoker"],
+    );
+    schema(
+        &mut kernel,
+        vec![timed_op(
+            "pick",
+            "task_flow",
+            "open",
+            "running",
+            vec![],
+            vec![ActorClass::Human],
+            TransitionTiming::default(),
+            vec![Effect::SelectBranch],
+        )],
+    )
+    .expect("an invoked one is fine");
+    refused(
+        schema(
+            &mut kernel,
+            vec![timed_op(
+                "stall",
+                "task_flow",
+                "open",
+                "running",
+                vec![],
+                vec![ActorClass::Human],
+                within(100, "pick"),
+                vec![],
+            )],
+        ),
+        codes::SCHEMA,
+        &["`stall` fires it as its `on_deadline`"],
+    );
+    kernel.close().expect("close");
 }
 
 #[test]

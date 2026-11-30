@@ -115,7 +115,7 @@ plus a `.checkpoint` — from memory).
 | 53 | SQ-59 | T-317 review | SGT-13.1 names a code the §7 registry does not have (`NON_MONOTONE_PREDICATE`) | DECIDED 2026-11-30 — SPEC-01 §19 DEC-14; the row is corrected in place |
 | 47 | ED-36 | T-501 | the whole host config is parsed and read by nothing; three `storage` keys can have no effect in v1 | RECORDED 2026-11-29 — T-316 wires the kernel limits; the rest lands with its task |
 | 48 | ED-37 | T-322 | a database directory has no single-writer lock — two opens corrupt the journal | RECORDED 2026-11-29 — FIXED in T-322 (kernel-held `LOCK`, ARCH §4) |
-| 54 | SQ-60 | T-318, T-324 | engine-fired transitions execute no effects — state motion only | DECIDED 2026-11-30 — SPEC-01 §19 DEC-11: effects apply to every firing; implement T-324 (after T-318) |
+| 54 | SQ-60 | T-324 | engine-fired transitions execute no effects — state motion only | DECIDED 2026-11-30 — SPEC-01 §19 DEC-11; IMPLEMENTED in T-324 the same day |
 | 55 | SQ-61 | T-318 | a GUARD edge's `lag_ms` / `deadline_ms` / `predicate` have no kernel surface | DECIDED 2026-11-30 — SPEC-01 §19 DEC-13; IMPLEMENTED in T-325 the same day |
 | 56 | ED-38 | T-317 review | three defects on the engine's timer path, hidden while journal time never moved | FIXED in T-317 |
 | 57 | ED-39 | T-317 review | a guard on a τ with a lag poisoned the kernel; a lag elapsing was no evaluation point | FIXED in T-317 (SPEC-01 §19 DEC-12) |
@@ -1282,7 +1282,17 @@ drain to be finished. `docs/MODEL.md` §6 says the same.
 
 **SQ-60 · Engine-fired transitions execute no effects · found on the T-317 journal-time
 pass 2026-11-30 · DECIDED 2026-11-30 (owner: agreed with the recommendation) — SPEC-01
-§19 DEC-11; implementation T-324.** The finding, as recorded before the decision: The engine's derived
+§19 DEC-11; IMPLEMENTED in T-324 the same day.** T-324: `Machine::fire_engine` is the
+invocation's check minus the actor gate plus the same apply (`check_ungated` +
+`apply_checked`), so a timer-fired or guard-fired transition spawns and cancels
+siblings like an invoked one; the timer path journals the spawns as engine-authored
+`ADD_VERTEX` records after the `ACTION`, the guard path leaves them to the propagation
+(derived; `Derivation::GuardFired` carries them for events; replay recreates the same
+ids). Written down with it (`docs/MODEL.md` §6, §7): `select_branch` needs an invoker
+(compiler rule); a guard's τ whose spawn the target cannot host is refused at the link;
+a deadline's unhostable spawn refuses the time unit. Tests: `kernel_semantics`
+`dec_11_*` (3) and `select_branch_needs_an_invoker`; ten mutations killed. The
+finding, as recorded before the decision: The engine's derived
 path — `on_deadline` (T-205) and guard-fired τ (T-204) — moves the state and returns
 `engine_facts: []`: a transition that declares `spawn` / `select_branch` /
 `cancel_siblings` executes them when a user invokes it and not when the engine fires
