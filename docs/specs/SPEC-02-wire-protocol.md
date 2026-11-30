@@ -464,7 +464,12 @@ are never exposed here.
     opens, drains every page in `(node_id, k)` order and closes, `cursor
     open|fetch|close` by id exist in scripts; `watch` (§9 — in library mode a drain of
     the retained event buffer from an LSN; the long-running subscription is the wire's);
-    `user …` (§12.15). *Output:* aligned text by default and ONE machine form,
+    `user …` (§12.15). *Ops*, as built with the registry (ARCHITECTURE §4, T-322):
+    `database create|list|drop|status` — a database is addressed by key under a Host
+    directory — plus `checkpoint`, `reindex`, `status` and `verify` (replay identity:
+    two fresh copies must digest the same, SPEC-03 D2). *Schema files:* one op per
+    SPEC-01 §16 line, no control flow, types resolved against the catalog as the file
+    builds it. *Output:* aligned text by default and ONE machine form,
     `--format json` = JSON Lines, one object per record, carrying the fields of §12.13
     (c) plus the LSN; data on stdout, diagnostics on stderr. *Exit status:* 0 ok · 1
     refused (stderr: `CODE: hint — detail`, a §7 registry name) · 2 usage · 3 I/O or

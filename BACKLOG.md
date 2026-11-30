@@ -108,6 +108,7 @@ plus a `.checkpoint` — from memory).
 | 44 | SQ-53 | T-315 review | SGT-12.2 corrupts "index bytes" — SPEC-03 has no index artifact | DECIDED — DEC-09: SGT-12.2 reworded to the derived-view fact; no index image in v1 (revisit trigger: BL-03) |
 | 45 | SQ-54 | T-321 | the kernels `aggregate`, `latest-per-node`, `top-k` have no task and no request surface | DECIDED — SPEC-02 §12.14: optional `kernel` parameter; new task T-321 between T-318 and T-319 |
 | 46 | SQ-55 | T-316 | the CLI's textual grammar (value literals, rows, schema-op lines) has no definition | DECIDED 2026-11-29, with SQ-31 — type-directed literals resolved against the catalog; one code-owned parser, golden-tested (SPEC-02 §12.16) |
+| 49 | SQ-56 | T-316 review | `schema plan` numbers planned steps, a set is two — not file lines | RECORDED 2026-11-30 — recommendation (a): keep, documented in `docs/CLI.md` |
 | 47 | ED-36 | T-501 | the whole host config is parsed and read by nothing; three `storage` keys can have no effect in v1 | RECORDED 2026-11-29 — T-316 wires the kernel limits; the rest lands with its task |
 | 48 | ED-37 | T-322 | a database directory has no single-writer lock — two opens corrupt the journal | RECORDED 2026-11-29 — FIXED in T-322 (kernel-held `LOCK`, ARCH §4) |
 
@@ -998,26 +999,24 @@ cursor over vectors sharing a node key. T-319 re-points the wire cursor kinds on
 kernel read API; until then the wire codec's `shared_key` is wrong by construction.
 
 **ED-31 · Logging: post-v1 items and a config gap · T-313/314 (logging work), 2026-11-28 ·
-T-316 / post-v1.** Delivered: `tracing` + one Host subscriber (`latticedb::logging`), JSON
-lines, RFC 3339 UTC, live level (`observability.log_level`), `security` floor, stderr or
-file with hourly/daily rotation. Not yet: (a) destination and format are not host-config
-parameters — `LoggingConfig` is built by the caller; register `observability.log_dest`
-and `observability.log_format` with the config registry at T-316 (the 40-parameter
-completeness test must grow with them); (b) retention of rotated files and size-based
-rotation; (c) OpenTelemetry export; (d) instrument the remaining channels (`session`,
-`slow`, `admin`) as their tasks land. Testing note: `tracing` caches callsite interest
-process-wide — a test that captures events with `with_default` must call
+the config gap CLOSED in T-316 (2026-11-30).** `observability.log_dest`, `log_format` and
+`log_rotation` are registered (53 parameters), `HostConfig::logging_config` maps them
+(WPT-10 `logging_config_comes_from_the_config`), and the CLI installs the subscriber a
+config fixes before its first kernel or audit event. Still post-v1: retention of rotated
+files, size-based rotation, OpenTelemetry export; the `session`, `slow` and `admin`
+channels are instrumented as their tasks land. Testing note: `tracing` caches callsite
+interest process-wide — a test that captures events with `with_default` must call
 `tracing::callsite::rebuild_interest_cache()` after installing its subscriber, or a
 callsite first hit on another thread stays disabled (the capture helpers do).
-**The parameters, proposed (2026-11-29, T-316 re-read; ARCHITECTURE §12.1 is the
-contract):** `observability.log_dest` — `"stderr"` (the twelve-factor default) or a file
-path; `observability.log_format` — `"json"` (the §12.1 default) or `"text"`;
-`observability.log_rotation` — `"hourly"` or `"daily"`, read only for a file destination
-(`LoggingConfig::Rotation::Never` stays a library-caller option). All three
-restart-required; only `log_level` is hot. Together with them, as the same registry
-completion: DEC-13's cursor window — `network.cursor_window_rows` (0 = no row bound) and
-`network.cursor_window_bytes` (§6's default window is 8 MiB; WPT-8.3 fetches 8 MiB
-windows) — and the kernel limits of SQ-26. The inventory goes from 40 to 53 parameters.
+
+**SQ-56 · `schema plan` reports planned STEPS, not file ops · found on the T-316
+acceptance pass 2026-11-30 · owner decision required (cosmetic).** The dry run numbers
+its steps and a `CreateAttributeSet` is two of them (the set, then its members — T-104),
+so a four-line file plans as five steps and the commit names `op[4]` for a rejection on
+line 3. Plan and commit agree — SGT-16.3 holds — but a reader counting lines is
+surprised. Options: (a) keep, and say it in `docs/CLI.md` (done); (b) report the
+plan's steps grouped under the op that produced them (a `plan` API change in
+`lattice-schema`). Recommendation: (a) for v1.
 
 **ED-32 · IndexDef views are not persisted; open rebuilds them · T-315 · SQ-53.** SPEC-01
 §12: IndexDefs are "declared, rebuildable derived views (never journaled)". The kernel

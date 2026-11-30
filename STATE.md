@@ -24,12 +24,17 @@ M0–M2 tagged. M3 in progress under the re-cut order (MANIFEST §10 "Sequence r
   Host lock), `latticedb-cli` skeleton + `database create|list|drop|status`
   (`docs/CLI.md`). Tests: `single_writer` (4), `host_registry` (9), `database_cli` (4),
   `grammar_golden` (9).
-- **T-316 full CLI — in progress.** Landed: the config completion (40 → 53 parameters;
-  `HostConfig → KernelOptions`; WPT-10.3 in kernel form). Remaining, in order:
-  (1) journal-bytes checkpoint trigger in the kernel; (2) the codec default chain with
-  zstd on (owner: inside T-316); (3) the secrets file + `user` verbs; (4) the command
-  registry (writes, reads, cursors, txn, watch, schema plan/apply/bundle/dump, script
-  mode) + Host binary `config validate|autodetect`; (5) acceptance e2e.
+- **T-316 full CLI — `review`** (`docs/CLI.md`, SPEC-02 §12.16): the command
+  registry (writes, reads, cursors, watch, schema plan/apply/bundle/dump, ops, script
+  mode + txn), the config completion it is the first consumer of (53 parameters), the
+  automatic checkpoint (SPEC-03 §9.13), the codec default chain with zstd on
+  (SPEC-03 §9.14; ED-09 closed), the secrets file + `user` verbs (SPEC-02 §12.15),
+  Host binary `config validate|autodetect`. Tests: `acceptance` (11 — SGT-17.1–17.3,
+  SGT-16.3, WPT-7.1/7.3/7.4, WPT-8.2, replay identity), `checkpoint_trigger` (5),
+  `codec_chain` (5), `part_zstd_frame` (7), `secrets_file` (9), `value_golden` (10),
+  `grammar_golden` (10), `user_cli` (6), `database_cli` (4), `kernel_options` (3).
+- Workspace at the T-316 commit: **390 tests green, `cargo fmt --check` clean,
+  `cargo clippy --workspace --all-targets -- -D warnings` clean.**
 - Workspace at the T-322 commit: **333 tests green, `cargo fmt --check` clean,
   `cargo clippy --workspace --all-targets -- -D warnings` clean.**
 
@@ -77,29 +82,22 @@ entry + the owning spec + `docs/MODEL.md`.
 
 ## Next (in order = TASKS.md M3 ID order, two exceptions)
 
-1. **Finish T-316**, in this order (each its own commit, push after each):
-   (1) `KernelLimits.checkpoint_journal_bytes` + the trigger in `commit_unit`
-   (SPEC-03 §9.13) + a determinism test; (2) the codec default chain per SPEC-03 §5
-   as §9.14 reads it — frame stage decided after the value stage, Timestamp/Duration →
-   delta-of-delta, `zstd` feature on by default, `zstd_level`/`zstd_min_part_bytes`
-   threaded from config; SFT-5.2/5.3; (3) `lattice-wire` secrets file (parser +
-   writer + golden; SPEC-02 §12.15) + `user create|passwd|drop|list` + the three
-   `security.*` events; (4) the command registry in the CLI (`lattice_tx::{Command,
-   Read}` — every cursor kind is `(node_id, k)`-ordered; script mode with no control
-   flow) + Host binary `latticedb config validate|autodetect`; (5) acceptance on the
-   real binary: SGT-17.1–17.3, SGT-16.3, WPT-7.1/7.3/7.4, WPT-8.2, restart/replay
-   identity.
-2. T-317 / T-318 kernel semantics completion (DEC-06, DEC-07/08, journal time SPEC-03
-   §9.12; T-317's lag path must honour DEC-10's arming rule) → **T-321 cursor kernels**
-   (SPEC-02 §12.14) → T-319 listeners (wire re-pointed onto the kernel: `Selection`,
-   `AlignedBatch`, `window` / `budget` per §12.13; `database` in HELLO resolves through
-   the T-322 registry) → T-320 WPT pass.
+1. **T-317 / T-318 kernel semantics completion** — DEC-06 (`required`, `default`,
+   `write_scope`, `payload_type`; the CLI's `attr create` gets their flags with it),
+   DEC-07/08 (the three new ops — the CLI's schema grammar gets `attr deprecate|remove`
+   and `node-type alter`), journal time SPEC-03 §9.12 (`ADVANCE_TIME`); T-317's lag path
+   must honour DEC-10's arming rule. Also lands here: the override NAME validated at
+   schema commit (today: refused when a part is written — ED-09).
+2. **T-321 cursor kernels** (SPEC-02 §12.14) → **T-319 listeners** (wire re-pointed
+   onto the kernel: `Selection`, `AlignedBatch`, `window` / `budget` per §12.13;
+   `database` in HELLO resolves through the T-322 registry) → **T-320 WPT pass**.
 3. Later: T-406 Arrow payloads per §12.13; T-501 the per-op IndexDef rebuild with
    evidence and the background assembler (gives `merge_*` / `part_target_bytes` their
    readers — ED-36); BL-03 (a persisted index image) only if its trigger fires.
 
 Open for the owner's eye (recorded, not blocking): the §9.14 reading of "temporal" =
-a Timestamp / Duration attribute, and bool → bit-pack with no frame stage (MODEL §4).
+a Timestamp / Duration attribute, and bool → bit-pack with no frame stage (MODEL §4);
+SQ-56 (`schema plan` numbers steps, not lines).
 
 ## T-313 notes (for whoever reviews or continues)
 

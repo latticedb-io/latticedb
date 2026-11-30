@@ -299,7 +299,7 @@ fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
         return Ok(());
     }
     let mut stream = Out::new(format);
-    match verb.as_str() {
+    let result = match verb.as_str() {
         "database" => database(&global, rest, &mut stream),
         "user" => crate::user::run(&global, rest, &mut stream),
         "script" => crate::script::run(&global, rest, &mut stream),
@@ -311,9 +311,11 @@ fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
         _ => crate::session::Session::once(&global, |session| {
             crate::command::dispatch(session, crate::command::Mode::OneShot, command, &mut stream)
         }),
-    }?;
+    };
+    // What ran is printed whatever happens to the rest: a script that stops
+    // at line n shows the output of lines 1..n.
     out.push_str(&stream.finish());
-    Ok(())
+    result
 }
 
 /// The global flags that take a value.

@@ -183,7 +183,7 @@ fn parse_record(literal: &str, record_key: &Key, catalog: &Catalog) -> Result<Va
 }
 
 /// A quoted word as the tokenizer would read it; anything else as written.
-fn unquote(text: &str) -> Result<String, ValueError> {
+pub fn unquote(text: &str) -> Result<String, ValueError> {
     if text.starts_with(['"', '\'']) {
         let words = crate::syntax::split_line(1, text)
             .map_err(|e| ValueError(format!("`{text}` is not a quoted string: {e}")))?;

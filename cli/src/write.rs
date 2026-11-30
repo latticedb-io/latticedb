@@ -146,7 +146,17 @@ fn attr_value(session: &Session<'_>, word: &str) -> Result<(Key, Value), CliErro
         )));
     };
     let (key, ty) = session.attr_type(attr)?;
-    let value = value::parse(literal, &ty, session.catalog()).map_err(|e| usage(e.to_string()))?;
+    // A cell of a row is not tokenized on its own: a quoted string is
+    // unquoted here, by the tokenizer's own rules.
+    let literal = match &ty {
+        AttrType::Scalar(lattice_schema::entities::ScalarType::String)
+        | AttrType::Vector {
+            elem:
+                lattice_schema::entities::ElemType::Scalar(lattice_schema::entities::ScalarType::String),
+        } => value::unquote(literal).map_err(|e| usage(e.to_string()))?,
+        _ => literal.to_string(),
+    };
+    let value = value::parse(&literal, &ty, session.catalog()).map_err(|e| usage(e.to_string()))?;
     Ok((key, value))
 }
 

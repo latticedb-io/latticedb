@@ -88,7 +88,7 @@ corrected 2026-11-28 from the crate manifests and test imports — Supervisor ve
 | T-314 | **Kernel read path**: snapshot (epoch-consistent, at_epoch), node read, cursors over arrays/parts, blockers, history | ARCH §5.2; SPEC-02 §8; SPEC-01 §6 | WPT-8.1–8.4 (kernel forms); SGT-6.2; SFT-4.3 (kernel form) | T-313, T-206 | review (Supervisor, deferred to V1 gate) — tests: `lattice-tx` kernel_read_path |
 | T-315 | **Secondary indices + key-aligned cursor**: IndexDef views (by_state, attr_presence, set_presence) — rebuildable from the journal; index-backed cursor selectors replace T-314's scans; the `shared_key` key-aligned cursor (vectors sharing a node key fetched as records — `docs/MODEL.md` §5; parameters SQ-13) | SPEC-01 §6, §12; ARCH §5.2; SPEC-02 §8, §12.12 | SGT-12.1, SGT-12.2, SGT-6.1 (aligned form) | T-314, SQ-13 (decided: SPEC-02 §12.12) | review (Supervisor, deferred to V1 gate) — tests: `lattice-tx` kernel_indices, shared_key_cursor, cursor_readers, guard_arming |
 | T-322 | **Host database registry** (runs before T-316): a Host directory — `<host>/<key>/` per database + `databases.toml`; `database_id` assignment, never reissued; registry replaced by write → fsync → atomic rename under a Host lock; ONE writer per database (the kernel holds `<db_dir>/LOCK`); the CLI's database addressing (`--host <dir> --db <key>`) and `database create|list|drop|status` | P6; ARCH §4 (Host directory and registry); SPEC-03 §1–§2, §8; SPEC-01 §2 (key grammar) | registry: ids never reissued across create → drop → create; a crash between create and register leaves no registered ghost (reversed bytes of the registry never parse); concurrent Hosts under the lock lose no update; lock: a second open of one database is refused while the first keeps writing, a crashed writer's lock is gone; CLI-driven e2e on the real binary: two databases by key with distinct ids, writes land in the right one, drop, id not reissued | T-313 | review (Supervisor, deferred to V1 gate) — tests: `lattice-tx` single_writer (4), `latticedb` host_registry (9), `latticedb-cli` database_cli (4) + grammar_golden (9) |
-| T-316 | **Full CLI** (`latticedb-cli`, library mode): admin ops + the SPEC-02 §7–§10 command registry + schema plan/apply + bundles; script mode; text + JSON Lines output (SPEC-02 §12.16). Carries the config completion it is the first consumer of: `observability.log_dest|log_format|log_rotation` (ED-31), the cursor window (DEC §12.13), the kernel limits as config + the journal-bytes checkpoint trigger (SPEC-03 §9.13), and the codec default chain with zstd on (SPEC-03 §9.14 — owner: inside T-316) | ARCH §2, §13; SPEC-02 §7–§10, §12.15–16; SPEC-01 §16–§17; SPEC-03 §5, §7, §9.13–14 | CLI-driven end-to-end on the real binary: SGT-17.1–17.3; SGT-16.3; WPT-7.1, WPT-7.3, WPT-7.4; WPT-8.2; restart/replay identity. Plus: SFT-5.2, SFT-5.3 (the default chain, zstd on); WPT-10.3 at config level for the new parameters; the checkpoint trigger fires at the configured journal size and never changes replay output (determinism oracle) | T-313, T-314, T-315, T-322 | in_progress — config completion landed (commit `1166145`: 53 parameters, `HostConfig → KernelOptions`, WPT-10.3 kernel form); next: checkpoint trigger, codec chain, secrets file, the command registry |
+| T-316 | **Full CLI** (`latticedb-cli`, library mode): admin ops + the SPEC-02 §7–§10 command registry + schema plan/apply + bundles; script mode; text + JSON Lines output (SPEC-02 §12.16). Carries the config completion it is the first consumer of: `observability.log_dest|log_format|log_rotation` (ED-31), the cursor window (DEC §12.13), the kernel limits as config + the journal-bytes checkpoint trigger (SPEC-03 §9.13), and the codec default chain with zstd on (SPEC-03 §9.14 — owner: inside T-316) | ARCH §2, §13; SPEC-02 §7–§10, §12.15–16; SPEC-01 §16–§17; SPEC-03 §5, §7, §9.13–14 | CLI-driven end-to-end on the real binary: SGT-17.1–17.3; SGT-16.3; WPT-7.1, WPT-7.3, WPT-7.4; WPT-8.2; restart/replay identity. Plus: SFT-5.2, SFT-5.3 (the default chain, zstd on); WPT-10.3 at config level for the new parameters; the checkpoint trigger fires at the configured journal size and never changes replay output (determinism oracle) | T-313, T-314, T-315, T-322 | review (Supervisor, deferred to V1 gate) — tests: `latticedb-cli` acceptance (11: SGT-17.1–17.3, SGT-16.3, WPT-7.1/7.3/7.4, WPT-8.2, replay identity), database_cli (4), user_cli (6), grammar_golden (10), value_golden (10); `lattice-tx` checkpoint_trigger (5), codec_chain (5); `lattice-storage` part_zstd_frame (7); `lattice-wire` secrets_file (9); `latticedb` kernel_options (3), config_wpt10 (8) |
 | T-317 | **Kernel semantics completion I — attributes & key axis**: enum/record lifecycle, sparse axis, monotone guard, predicate whitelist, tightening, replay across epochs | SPEC-01 §1, §3–§7, §13, §16 | SGT-4.1–4.3, 5.2, 5.4, 6.1, 6.3, 6.4, 7.1, 7.3, 13.1, 16.4, 16.5 | T-313, T-314 | pending |
 | T-318 | **Kernel semantics completion II — authorization, aggregation, graph edges**: R11 scope checks + grants, children_state aggregation, cross-graph dependency edges | SPEC-01 §13–§15; SPEC-02 §7 | SGT-13.4, 14.1–14.3, 15.1, 15.2; WPT-7.5 | T-317 | pending |
 | T-321 | **Cursor kernels**: `latest_per_node`, `top_k`, `aggregate` over the cursor batches the kernel already produces; `cells_head` maps onto `latest_per_node` | MANIFEST P14; ARCH §5.2; D-10.4; SPEC-02 §8, §12.14; SPEC-04 §4 | MCT-4.3 (kernel form); parity: `latest_per_node` = the last cell of a column cursor per node, `top_k`/`aggregate` = a fold over the drained cursor, on parts ⊕ staging and across a checkpoint | T-315 | pending — runs between T-318 and T-319 (ID-order exception, owner 2026-11-29) |
@@ -328,6 +328,51 @@ and the log destination (`observability.log_dest|log_format|log_rotation`).
 `latticedb::kernel_options` is the one `HostConfig → KernelOptions` mapping. The
 trigger and the codec parameters are registered and validated; their readers land with
 the next T-316 commits.
+
+## T-316 delivery notes (2026-11-30)
+
+**The CLI is the first consumer of the host config** (ED-36): 40 → 53 parameters, every
+kernel tunable in the six SPEC-02 §10 groups (SPEC-03 §9.13), `latticedb::kernel_options`
+the one `HostConfig → KernelOptions`, `HostConfig::logging_config` the subscriber.
+
+**Automatic checkpoint** (SPEC-03 §9.13): after each committed unit, journal bytes since
+the last checkpoint above `storage.checkpoint_journal_bytes` → a synchronous checkpoint
+on the sequencer; a failing one is logged (`kernel.checkpoint_failed`), counted and
+retried — never the command's error. The measure is a function of the journal alone:
+identical workloads checkpoint at identical LSNs, and the placement changes the storage
+layout, never the state (`checkpoint_trigger.rs`).
+
+**The codec default chain** (SPEC-03 §5 as §9.14 reads it): zstd over the data section's
+64 KiB blocks, decided after the value stage from `storage.zstd_min_part_bytes` /
+`zstd_level`; the value codec follows the attribute's KIND (Timestamp / Duration →
+delta-of-delta); an `AttributeDef` override pins the whole chain. ED-09 closed — the
+feature-on path had never compiled or run (ED-09 entry). The whole kernel suite runs
+through framed parts.
+
+**Subjects** (SPEC-02 §12.15): `lattice-wire::secrets` — TOML, mode 0600, atomic
+replace, the PostgreSQL / libpq verifier string, a golden cross-checked against an
+independent PBKDF2; `user create|passwd|drop|list`, passwords from the tty or stdin
+only, three `security.*` audit events, `drop` refused `HAS_DEPENDENTS` while a grant
+exists.
+
+**The command registry** (SPEC-02 §12.16, `docs/CLI.md`): every §7 write, every §8 read
+and the §9 watch, `schema plan|apply|bundle|dump`, the ops, and a script mode with
+`txn`. One grammar module shared by command lines and script lines (SQ-55,
+golden-tested); values are parsed against the attribute's declared type and render back
+as literals. Two findings the acceptance pass fixed: string cells inside `--rows` kept
+their quotes (a cell of a row is not tokenized on its own — unquoted like a record
+field), and a script that failed midway lost the output of the lines that ran.
+
+**`verify`** is replay identity on two fresh copies (SPEC-03 D2) — it first wrongly
+reused `latticedb::smoke::verify`, which is the M1 exit smoke hard-wired to its own
+workload. **`schema plan` numbers steps, not lines** (a set is two — SQ-56); plan and
+commit agree (SGT-16.3). The Host binary takes `latticedb config validate|autodetect`.
+
+**Open, recorded, not absorbed:** an unknown `--codec` name is accepted at schema
+commit and refused when a part is written (T-317 validates names at commit); DEC-06's
+`required` / `write_scope` have no flags on `attr create` until T-317 gives them
+semantics; `schema dump` prints rules with `{:?}` until a predicate renderer is worth
+its bytes.
 
 ## Model errata (2026-11-28, after the owner's review)
 

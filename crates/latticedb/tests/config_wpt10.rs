@@ -472,3 +472,62 @@ fn logging_config_comes_from_the_config() {
         err.message
     );
 }
+
+/// SPEC-02 §10 names `latticedb config autodetect`: the Host binary takes the
+/// verb form. `config validate` is the strict parse — a typo'd key fails the
+/// process naming the key (WPT-10.5, on the real binary).
+#[test]
+fn the_host_binary_takes_the_config_verbs() {
+    let out = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_latticedb"))
+            .args(args)
+            .output()
+            .expect("binary spawns");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (code, stdout, _) = out(&["config", "autodetect"]);
+    assert_eq!(code, 0);
+    let detected = parse_config(&stdout).expect("autodetect output is a valid config");
+    assert_eq!(
+        detected.resources.worker_threads,
+        std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(1)
+            .clamp(1, 1024),
+        "workers derive from this host's CPUs"
+    );
+
+    let dir = std::env::temp_dir().join(format!("latticedb-config-verb-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let good = dir.join("good.toml");
+    std::fs::write(&good, DEV_TOML).expect("write");
+    let (code, stdout, stderr) = out(&["config", "validate", good.to_str().expect("utf8")]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("config OK"), "{stdout}");
+
+    let bad = dir.join("bad.toml");
+    std::fs::write(&bad, DEV_TOML.replace("keepalive_interval_ms", "keepaliev")).expect("write");
+    let (code, stdout, stderr) = out(&["config", "validate", bad.to_str().expect("utf8")]);
+    assert_eq!(code, 1, "a typo'd key fails startup: {stdout}");
+    assert!(
+        stderr.contains("keepaliev") && stderr.contains("network"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("config INVALID"), "{stderr}");
+    assert!(
+        stdout.is_empty(),
+        "a failure writes nothing to stdout: {stdout}"
+    );
+
+    let (code, stdout, _) = out(&["--config", "x.toml"]);
+    assert_eq!(code, 0);
+    assert!(
+        stdout.contains("usage") && stdout.contains("config validate"),
+        "one form: the verb: {stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

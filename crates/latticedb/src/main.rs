@@ -2,8 +2,9 @@
 //! owns all listeners; kernel crates run on dedicated OS thread pools (ARCH §8
 //! execution model).
 //!
-//! v0 surface: `--config <path>` validates a host config file;
-//! `--autodetect` prints a tuned config set for this machine (SPEC-02 §10).
+//! Surface: `config validate <file>` and `config autodetect` (SPEC-02 §10
+//! names the verb form), `--smoke <dir>` / `--verify <dir>` — T-111's M1 exit
+//! smoke. The listeners (`serve`) come with T-319.
 
 use std::fs;
 use std::path::Path;
@@ -17,7 +18,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
-        ["--config", path] => match fs::read_to_string(path)
+        ["config", "validate", path] => match fs::read_to_string(path)
             .map_err(|e| e.to_string())
             .and_then(|t| parse_config(&t).map_err(|e| e.message))
         {
@@ -30,7 +31,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        ["--autodetect"] => {
+        ["config", "autodetect"] => {
             let specs = probe_host();
             match autodetect(&specs) {
                 Ok(text) => {
@@ -70,8 +71,7 @@ fn main() -> ExitCode {
         },
         _ => {
             println!(
-                "latticedb {} — usage:\n  latticedb --config <path.toml>   validate a host config\n  latticedb --autodetect            print a tuned config for this host\n  latticedb --smoke <dir>           run the M1 exit-criteria workload twice and verify
-  latticedb --verify <dir>          re-open an existing database and verify consistency",
+                "latticedb {} — usage:\n  latticedb config validate <path.toml>   validate a host config (strict)\n  latticedb config autodetect              print a tuned config for this host\n  latticedb --smoke <dir>                   run the M1 exit-criteria workload twice and verify\n  latticedb --verify <dir>                  re-open a smoke database and verify consistency",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS

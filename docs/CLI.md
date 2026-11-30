@@ -3,7 +3,8 @@
 > The CLI drives one LatticeDB database in library mode (ARCHITECTURE §2;
 > SPEC-02 §12.16). This page is the user-facing reference; the textual
 > grammar itself is code-owned by one module (`cli/src/syntax.rs`,
-> `cli/src/args.rs`) and pinned by `cli/tests/grammar_golden.rs`.
+> `cli/src/args.rs`, `cli/src/value.rs`, `cli/src/schema.rs`) and pinned by
+> the golden tests (`cli/tests/grammar_golden.rs`, `value_golden.rs`).
 
 ## Addressing
 
@@ -21,12 +22,14 @@ A **Host directory** holds one database directory per key and its registry
 
 A database key is a key (SPEC-01 §2: `^[a-z][a-z0-9_]{0,63}$`). `database_id`
 values come from a counter that never reissues: a dropped database's id stays
-retired.
+retired. A Host with content and no registry is not a Host — keep scripts and
+schema files beside it, never inside it.
 
 ## Invocation
 
 ```
-latticedb-cli [GLOBAL] <command> [args]
+latticedb-cli [GLOBAL] <command> [flags] [args]        one command, one process
+latticedb-cli [GLOBAL] script <file> | script -        many commands, one session
 ```
 
 Global flags come **before** the command.
@@ -50,7 +53,7 @@ JSON lines per the config), data to stdout.
 
 ## Commands
 
-### Databases
+### Databases (ARCHITECTURE §4)
 
 | Command | Does |
 |---|---|
@@ -59,23 +62,119 @@ JSON lines per the config), data to stdout.
 | `database status <key>` | the registry entry and the database's MANIFEST, without opening it |
 | `database drop <key>` | unregisters, then removes the directory |
 
-`database create` needs a host config (the new database is created with its
-kernel limits); `list`, `status` and `drop` do not.
+Refused by name: an unknown key (the message lists what is registered), a
+key outside the grammar (exit 2), an unregistered directory in the way,
+`drop` of a database open in another writer, a directory with content and no
+`databases.toml`.
 
-What is refused, and why:
+### Ops
 
-- an unknown key — the message lists what IS registered;
-- a key outside the grammar (exit 2);
-- a directory with that name that is not registered — a `create` that did not
-  finish, or something put there by hand; remove it, then create again;
-- `drop` of a database that is open in another writer — one writer per
-  database (the kernel's `LOCK`); close it first;
-- a directory with content and no `databases.toml` — not a Host; never adopted.
+| Command | Does |
+|---|---|
+| `checkpoint` | the explicit checkpoint (SPEC-03 §7): generation, snapshot, parts, cells |
+| `reindex` | rebuilds the IndexDef views on request (SGT-12.2) |
+| `status` | the open database's live facts: epochs, last LSN, journal bytes since the checkpoint, automatic checkpoints, index hits |
+| `verify` | replay identity (SPEC-03 D2): two fresh copies are opened and must digest the same |
 
-### Subjects
+`verify` opens copies under the system temp dir, never the live directory as
+a writer. Its `state` tag is the same for any two databases that hold the same
+state — the restart / replay identity check.
 
-Who may connect over the wire (SPEC-02 §12.15). Out of band by design —
-never over the data plane, never on the admin plane.
+### Writes (SPEC-02 §7)
+
+| Command | Shape |
+|---|---|
+| `create-node` | `--graph <g> --type <t> [--parent <id>] [attr=value …]` |
+| `delete-node` | `<id> [--cascade]` |
+| `link` | `<src> <dst> --kind and\|or\|kofn\|guard\|inhibit\|xor\|mirror\|weighted [--aux <n>] [--guard <sigma>,<tau>]` |
+| `unlink` | `<edge id>` |
+| `set-attr` | `<id> <attr> <value>` |
+| `append-rows` | `<id> --set <table_set> --rows "<cells>[;<cells>…]"` — cells `,`-separated `attr=value`; a row may open with `skip=<n>` |
+| `append-cells` | `<id> <attr> [k=]value …` — a bare value takes the next `k` |
+| `action` | `<id> <transition> [--actor human\|agent] [--payload <record>]` |
+| `grant` / `revoke` | `--role <r> --subject <s> --target graph:<key>\|node:<id>` |
+
+A reply is a record: the created node id, the edge id, the first `k` and the
+count of a row append, an action's `from`/`to`/spawned/cancelled.
+
+### Reads (SPEC-02 §8) and watches (§9)
+
+| Command | Shape |
+|---|---|
+| `snapshot` | `[--graph <g>] [--subtree <id>] [--at-epoch <lsn>]` — nodes, edges, scalars as of one epoch |
+| `read-node` | `<id>` — the node, its scalars, a head/tail preview of every vector |
+| `cursor` | `--attr <a>` (one column) or `--key-type <kt>` (key-aligned) — one-shot: opens, drains, closes |
+| `blockers` | `<id>` — kind, transition, detail |
+| `history` | `<id> [--from <lsn>] [--to <lsn>]` — lsn, kind, detail, author |
+| `watch` | `[--since <lsn>] [--kinds state,attr,struct,action,enabled] [--subtree <id>]` |
+
+A one-shot `cursor` takes `--max-rows <n>`, one selector (`--all` by default,
+`--subtree`, `--graph`, `--type`, `--state <type>,<state>`,
+`--attr-presence`, `--set`), a key range (`--k-min`, `--k-max`) and a value
+range (`--v-min` and `--v-max` together, on a column cursor). The
+key-aligned cursor takes `--attrs a,b`, `--scope all|node:<id>|subtree:<id>`
+and any number of `--where <attr>=<min>..<max>`. Every cursor is ONE
+ascending `(node_id, k)` sequence over every graph (SPEC-02 §12.13).
+
+In a script, `cursor open <flags>` prints a cursor id, `cursor fetch <id>
+[--rows n] [--bytes n]` pages it, `cursor close <id>` closes it.
+
+`watch` in library mode drains the retained event buffer from an LSN; the
+long-running subscription is the wire's (T-319).
+
+### Schema (SPEC-01 §16–§17)
+
+| Command | Does |
+|---|---|
+| `schema plan <file>` | the dry run: one verdict per planned step; exit 1 when any is rejected |
+| `schema apply <file>` | ONE schema txn — atomic: a rejected op applies nothing |
+| `schema bundle install <name>` | a shipped bundle, idempotent |
+| `schema bundle list` | the shipped bundles and which are installed |
+| `schema dump` | the catalog, section by section |
+
+A schema file is **one op per line** — one line per §16 registry op — with no
+control flow (MANIFEST §4 "no migration DSL" binds the file too). Types in a
+file resolve against the catalog **as the file builds it**: a predicate may
+name an attribute the line above declared. A file is read from `-` (stdin) or
+a path.
+
+```text
+graph create pm "Project management"
+key-type create ordinal dense ordinal
+enum create prio low high
+record create evidence amount:i64 note:string
+attr create title string --required
+attr create amount i64 --monotonicity increasing
+attr create budget decimal(10,2) --default 0
+attr create log vector<i64>
+set create task_meta scalar title amount budget
+set create task_table table log
+model create task_flow finalizing --initial open open running done@success failed@failure
+state add task_flow paused "Paused"            # `@success` / `@failure` mark a terminal class
+transition add start --model task_flow --from open --to running --require has_title --actor human
+transition add remind --model task_flow --from open --to open --lag 86400000 --on-deadline fail
+node-type create task "Task" --model task_flow --key-type ordinal --parent project --set task_meta --set task_table
+node-type create sealed "Sealed" --model task_flow --key-type ordinal --lock running=task_table
+index create tasks_open by-state --type task
+rule create has_title attr_present(title)
+rule create amount_gte_10 attr_cmp(amount,gte,10)
+role create writer invoke-action write-attribute
+grant --role writer --subject alice --target graph:pm
+```
+
+Types: `bool i64 f64 string bytes timestamp duration node_ref decimal(<p>,<s>)
+enum:<key>`, and `vector<…>` for an attribute. Predicates (the SPEC-01 §13
+whitelist, in call form): `attr_present(attr)`, `attr_cmp(attr,op,value)` with
+`op` one of `eq ne gt gte lt lte`, `cell_count_gte(attr,k)`,
+`cell_field_count_gte(attr,field,value,min)`, `latest_cmp(attr,op,value)`,
+`epoch_gte(attr,age_us)`, `children_state(success|failure,all|any)`,
+`set_member(attr,v…)`, `str_eq(attr,text)`, `str_prefix(attr,text)`.
+Effects: `spawn:<type>`, `select_branch`, `cancel_siblings`.
+
+The plan numbers ITS steps — a `set create` is two (the set, then its
+members) — and the commit names the same indices.
+
+### Subjects (SPEC-02 §12.15)
 
 | Command | Does |
 |---|---|
@@ -84,9 +183,9 @@ never over the data plane, never on the admin plane.
 | `user drop <name> --db <key>` | removes the subject; refused while the named database holds a grant for it |
 | `user list` | the subjects |
 
-The password is read from the tty, or from stdin with `--password-stdin`
-(scripts, tests). It is never an argument. `user drop` needs `--db <key>`:
-the database whose grants are checked — REVOKE first (the drain discipline).
+The password is read from the tty (echo off), or from stdin with
+`--password-stdin` (scripts, tests). It is never an argument. `user drop`
+needs `--db <key>`: the database whose grants are checked — REVOKE first.
 
 The secrets file is TOML, mode 0600, replaced atomically:
 
@@ -95,11 +194,42 @@ The secrets file is TOML, mode 0600, replaced atomically:
 scram_sha_256 = "SCRAM-SHA-256$4096:<salt>$<StoredKey>:<ServerKey>"
 ```
 
-— the verifier string PostgreSQL and libpq exchange. A file readable by
-group or other is refused. Every change is one audit event
+— the verifier string PostgreSQL and libpq exchange. A file readable by group
+or other is refused. Every change is one audit event
 (`security.subject_created`, `security.subject_password_changed`,
 `security.subject_dropped`) naming the subject and the file — never a
 verifier.
+
+### Scripts
+
+`script <file>` opens the database ONCE and runs one command per line — the
+library-mode analogue of a session. `#` starts a comment. No control flow: no
+variables, loops or conditionals. A line that fails stops the script, names
+the file and the line, and the exit status is the command's; what ran before
+it is committed and its output printed.
+
+Script-only commands: `txn begin | txn commit | txn rollback` (SPEC-02 §5 —
+one process is one session; a failing command inside the txn aborts it,
+nothing applied) and `cursor open | fetch | close`.
+
+## Values
+
+A value is parsed against the attribute's **declared type**, so `42` is an
+i64, a decimal or a timestamp only once the attribute is known:
+
+| Type | Literal |
+|---|---|
+| bool | `true` · `false` |
+| i64 | decimal |
+| f64 | float syntax |
+| decimal(p, s) | `12.34` — at most `s` fractional digits |
+| string | the word as written; `"…"` when it has spaces (the five escapes `\"` `\\` `\n` `\t` `\r`) |
+| bytes | `0x` + hex |
+| timestamp | RFC 3339 (`2026-12-24T00:00:00Z`, `…+01:00`) → microseconds |
+| duration | `1h30m` · `300ms` · `5s`; a bare integer is µs |
+| node_ref | `node:<id>` |
+| enum | the VALUE key, through the attribute's `EnumType` |
+| record | `{ f0 = 1, f1 = "x" }` — a TOML inline table; omitted fields are absent; quote the whole word when it has spaces |
 
 ## Output
 
@@ -117,16 +247,18 @@ $ latticedb-cli --host /data/latticedb --format json database list
 {"database_id":1,"key":"pm","path":"pm","present":true}
 ```
 
-Strings print bare; numbers, booleans and absence print in JSON's spelling
-(`1`, `true`, `null`).
+A snapshot is three sections (`nodes:`, `edges:`, `scalars:`) with a `kind`
+per line in JSON. A key-aligned row carries each present cell as
+`value@lsn` (text) or `{"lsn","value"}` (JSON); an absent cell is empty
+(text) or `null` (JSON). A cell's text is the literal that parses back to it.
 
 ## Exit status
 
 | Code | Meaning |
 |---|---|
 | 0 | ok |
-| 1 | refused — `CODE: hint — detail` on stderr, a SPEC-02 §7 registry name |
-| 2 | usage — the command line, a key, or the host config does not parse |
+| 1 | refused — `CODE: hint — detail` on stderr, a SPEC-02 §7 registry name; a plan with rejections; a failed `verify` |
+| 2 | usage — the command line, a key, a value, or the host config does not parse |
 | 3 | I/O or internal |
 
 ## The textual grammar
@@ -137,7 +269,9 @@ whitespace; `"…"` with the escapes `\"` `\\` `\n` `\t` `\r`; `'…'` literal;
 
 Flags: `--name value`, `--name=value`, a switch `--name`. A flag the command
 does not define is an error that names it and lists what the command takes;
-nothing is silently ignored. A flag's value never starts with `--`.
+nothing is silently ignored. A flag's value never starts with `--`. A
+repeatable flag (`--require`, `--actor`, `--effect`, `--set`, `--lock`,
+`--where`) may be given many times.
 
 ## One process, one writer
 
