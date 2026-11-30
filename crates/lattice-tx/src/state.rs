@@ -149,7 +149,14 @@ pub struct EngineState {
     pending: Vec<Event>,
     /// Enabled-action sets of the nodes a unit touches, taken before it
     /// applied; the post-quiesce diff yields `action_enabled` / `disabled`.
-    enabled_before: BTreeMap<NodeId, BTreeSet<Key>>,
+    /// The built-in enabled-action index (SPEC-01 §9): every live node's
+    /// enabled transitions, kept between units — so a flip is announced
+    /// against what the node really had before, whoever caused it: the node
+    /// itself, a cell it reads, a lag that elapsed, or a child that moved
+    /// (`children_state`).
+    enabled_index: BTreeMap<NodeId, BTreeSet<Key>>,
+    /// The nodes whose enabled set is re-derived at the end of the unit.
+    regate: BTreeSet<NodeId>,
     /// Vertices the last applied ACTION creates, in order — the
     /// engine-authored `ADD_VERTEX` records that follow it must match exactly.
     engine_spawns: VecDeque<(Option<u32>, Key)>,
@@ -187,7 +194,8 @@ impl EngineState {
             write_seq: 0,
             staging: Staging::new(),
             pending: Vec::new(),
-            enabled_before: BTreeMap::new(),
+            enabled_index: BTreeMap::new(),
+            regate: BTreeSet::new(),
             engine_spawns: VecDeque::new(),
             indices: IndexStore::default(),
             touched: BTreeSet::new(),
@@ -555,6 +563,25 @@ impl EngineState {
             ));
         }
         if let Some(p) = parent {
+            // Composition stays inside a graph (SPEC-01 §15): a child belongs
+            // to its parent's graph, whatever graph the command names.
+            let parent_graph = self.arrays().graph_of(p).0;
+            if parent_graph != graph_id {
+                let parent_graph_key = self
+                    .schema
+                    .graph_ids()
+                    .iter()
+                    .find(|(_, id)| **id == parent_graph)
+                    .map(|(k, _)| k.as_str().to_string())
+                    .unwrap_or_default();
+                return Err(KernelError::new(
+                    codes::CONTAINMENT,
+                    format!("a child belongs to its parent's graph `{parent_graph_key}`"),
+                    format!(
+                        "`{node_type}` created under a node of graph `{parent_graph_key}` with graph `{graph}` named"
+                    ),
+                ));
+            }
             let parent_type = self.type_key_of(p)?;
             Self::containment(node_type, nt.parent_type.as_ref(), &parent_type)?;
         } else if let Some(required) = nt.parent_type.as_ref() {
@@ -1484,9 +1511,31 @@ impl EngineState {
 
     /// Before a unit applies: remember the enabled actions of every live node
     /// it touches (the post-quiesce diff yields `action_enabled/disabled`).
-    pub fn begin_unit(&mut self, records: &[Record]) -> Result<(), TxError> {
-        self.enabled_before.clear();
+    pub fn begin_unit(&mut self, records: &[Record]) {
+        self.regate.clear();
         for node in self.unit_nodes(records) {
+            self.regate.insert(node);
+            if let Some(parent) = self.parent_of_alive(node) {
+                self.regate.insert(parent);
+            }
+        }
+    }
+
+    /// The parent of a live node — `None` for a dead one, or an id no node
+    /// has yet (a creation's).
+    fn parent_of_alive(&self, node: NodeId) -> Option<NodeId> {
+        self.arrays()
+            .is_alive(node)
+            .then(|| self.arrays().parent_of(node))
+            .flatten()
+    }
+
+    /// Recovery: fill the enabled-action index for every live node, so the
+    /// first unit after a reopen announces only real flips.
+    pub fn warm_enabled_index(&mut self) -> Result<(), TxError> {
+        let mut index = std::mem::take(&mut self.enabled_index);
+        for id in 0..self.arrays().len() as u32 {
+            let node = NodeId(id);
             if !self.arrays().is_alive(node) {
                 continue;
             }
@@ -1495,10 +1544,16 @@ impl EngineState {
                 .machine
                 .enabled_actions(node)
                 .map_err(|e| invariant(format!("enabled-action index failed: {e}")))?;
-            self.enabled_before
-                .insert(node, enabled.into_iter().collect());
+            index.insert(node, enabled.into_iter().collect());
         }
+        self.enabled_index = index;
         Ok(())
+    }
+
+    /// The enabled transitions of a node as the index last saw them (none
+    /// for a node it never saw).
+    pub fn enabled_of(&self, node: NodeId) -> BTreeSet<Key> {
+        self.enabled_index.get(&node).cloned().unwrap_or_default()
     }
 
     /// After quiesce: emit `Enabled` events for every transition whose
@@ -1509,7 +1564,7 @@ impl EngineState {
         for node in &touched {
             self.indices.refresh(*node, &self.prop.machine);
         }
-        let mut nodes: BTreeSet<NodeId> = self.enabled_before.keys().copied().collect();
+        let mut nodes: BTreeSet<NodeId> = std::mem::take(&mut self.regate);
         nodes.extend(
             self.pending
                 .iter()
@@ -1518,6 +1573,7 @@ impl EngineState {
         );
         for node in nodes {
             if !self.arrays().is_alive(node) {
+                self.enabled_index.remove(&node);
                 continue;
             }
             let now: BTreeSet<Key> = self
@@ -1528,25 +1584,22 @@ impl EngineState {
                 .into_iter()
                 .collect();
             let empty = BTreeSet::new();
-            let before = self.enabled_before.get(&node).unwrap_or(&empty);
-            for transition in now.difference(before) {
+            let before = self.enabled_index.get(&node).unwrap_or(&empty);
+            let flips: Vec<(Key, bool)> = now
+                .difference(before)
+                .map(|t| (t.clone(), true))
+                .chain(before.difference(&now).map(|t| (t.clone(), false)))
+                .collect();
+            for (transition, enabled) in flips {
                 self.pending.push(Event {
                     kind: EventKind::Enabled,
                     node,
-                    transition: Some(transition.clone()),
-                    enabled: Some(true),
+                    transition: Some(transition),
+                    enabled: Some(enabled),
                 });
             }
-            for transition in before.difference(&now) {
-                self.pending.push(Event {
-                    kind: EventKind::Enabled,
-                    node,
-                    transition: Some(transition.clone()),
-                    enabled: Some(false),
-                });
-            }
+            self.enabled_index.insert(node, now);
         }
-        self.enabled_before.clear();
         Ok(())
     }
 
@@ -1577,18 +1630,30 @@ impl EngineState {
                 // The firing's effects are derived state (DEC-11): created by
                 // the propagation, recreated by replay's — events like any
                 // other structure change.
-                for child in spawned {
-                    self.mark_state(child);
-                    self.pending.push(Event::simple(EventKind::Struct, child));
+                for child in &spawned {
+                    self.mark_state(*child);
+                    self.pending.push(Event::simple(EventKind::Struct, *child));
                 }
-                for (sibling, _) in cancelled {
-                    self.mark_state(sibling);
+                for (sibling, _) in &cancelled {
+                    self.mark_state(*sibling);
                     self.pending.push(Event {
                         kind: EventKind::Action,
-                        node: sibling,
+                        node: *sibling,
                         transition: Some(transition.clone()),
                         enabled: None,
                     });
+                }
+                // Every node a derived motion moved or created re-derives its
+                // enabled set — and so does each one's parent, which reads an
+                // aggregation over its children. No record names them.
+                let moved = std::iter::once(target)
+                    .chain(spawned.iter().copied())
+                    .chain(cancelled.iter().map(|(sibling, _)| *sibling));
+                for node in moved {
+                    self.regate.insert(node);
+                    if let Some(parent) = self.parent_of_alive(node) {
+                        self.regate.insert(parent);
+                    }
                 }
             } else if let Derivation::Mirrored { target, .. } = d {
                 self.touch(target);
@@ -1647,6 +1712,9 @@ impl EngineState {
             }
             RecordData::DelVertex { node } => {
                 let node = NodeId(*node);
+                // The parent's aggregation loses a child: its guards and its
+                // enabled set are read again.
+                let parent = self.arrays().parent_of(node);
                 self.prop
                     .machine
                     .arrays
@@ -1657,6 +1725,10 @@ impl EngineState {
                 // entering a state; a dead node is in no state).
                 self.prop.machine.cancel_timers(node);
                 self.prop.machine.drop_cells(node);
+                if let Some(parent) = parent {
+                    self.regate.insert(parent);
+                    self.prop.mark_aggregation(parent);
+                }
                 self.staging.retain(|(n, _), _| *n != node.0);
                 self.touch(node);
                 self.pending.push(Event::simple(EventKind::Struct, node));
@@ -1836,6 +1908,8 @@ impl EngineState {
         self.prop.mark_state(node);
         self.touch(node);
         self.pending.push(Event::simple(EventKind::State, node));
+        // The node's enabled set is re-derived at the end of the unit.
+        self.regate.insert(node);
     }
 
     /// A live cell write: the cell, the node's epoch, its attribute count,

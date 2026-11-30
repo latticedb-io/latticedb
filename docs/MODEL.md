@@ -236,6 +236,19 @@ checkpoint makes a stream seek again.
   same level-triggered rule — never one pending and the other silent.
 - Validation happens at the sequencing point and is node-local; propagation is confluent
   (ARCH §5.1, P15).
+- **[S] `children_state {success, expect_all}` reads a node's children** (SPEC-01 §13):
+  `all` — every child is in the named terminal class, `false` with no child; `any` — at
+  least one. **[D] It is re-read whenever its inputs change** (DEC-10's rule applied to
+  the form): a child's motion, a child's creation, a child's deletion put the parent on
+  the worklist — a guard on the parent blocked by the aggregation fires the moment the
+  block clears — and the parent's enabled set is re-derived.
+- **[S] The enabled-action index is kept between units** (SPEC-01 §9): every live node's
+  enabled transitions, so an `Enabled` event is a real flip against what the node had —
+  whoever caused it: the node, a cell it reads, a child that moved, a guard firing. It
+  is derived state: rebuilt for every live node at open, dropped for a dead node.
+- **[S] Composition stays inside a graph** (SPEC-01 §15): a child belongs to its
+  parent's graph; `CREATE_NODE` naming another graph under that parent is `CONTAINMENT`.
+  Dependency edges may cross graphs; acyclicity is database-wide.
 - **[D] A derived spawn's node id** (DEC-11) is the next id at the moment the
   propagation creates it. The propagation runs at the same points live and at replay —
   after every unit — over the same records in the same order, so it creates the same

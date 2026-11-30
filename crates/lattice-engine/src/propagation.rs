@@ -40,6 +40,10 @@ pub enum Dirty {
     /// A GUARD edge's lag elapsed (SPEC-01 §19 DEC-13): every guard the node
     /// is the SOURCE of is evaluated again.
     GuardLag(NodeId),
+    /// A node's children changed — one moved, was created or was deleted:
+    /// an aggregation over them (`children_state`, SPEC-01 §13) is an input of
+    /// the node's guards, so those are evaluated again.
+    Aggregation(NodeId),
 }
 
 #[derive(Debug)]
@@ -174,6 +178,13 @@ impl Propagator {
         self.queue.push(Dirty::GuardLag(source));
     }
 
+    /// Mark a node's children changed: its guards are evaluated again — a
+    /// `children_state` requirement of one of them may have turned true
+    /// (DEC-10: the moment the block clears).
+    pub fn mark_aggregation(&mut self, parent: NodeId) {
+        self.queue.push(Dirty::Aggregation(parent));
+    }
+
     /// Move onto a new schema epoch: recompile the machine in place and
     /// rebuild the inverted read-set index (read-sets are per-epoch).
     pub fn recompile(
@@ -208,6 +219,7 @@ impl Propagator {
                 Dirty::State(node) => self.on_state(node)?,
                 Dirty::Lag(node) => self.fire_incoming_guards(node)?,
                 Dirty::GuardLag(node) => self.fire_outgoing_guards(node)?,
+                Dirty::Aggregation(node) => self.fire_incoming_guards(node)?,
             }
         }
         Ok(steps)
@@ -255,7 +267,12 @@ impl Propagator {
         // longer) a σ, and it may have moved into — or out of — the from-state
         // of a τ an armed guard would fire on it.
         self.fire_outgoing_guards(node)?;
-        self.fire_incoming_guards(node)
+        self.fire_incoming_guards(node)?;
+        // And its PARENT's guards read an aggregation over its children.
+        if let Some(parent) = self.machine.arrays.parent_of(node) {
+            self.queue.push(Dirty::Aggregation(parent));
+        }
+        Ok(())
     }
 
     /// GUARD, source side: the node's state is σ (or a σ-predicate reading a

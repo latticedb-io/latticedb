@@ -55,6 +55,13 @@ and, where a contract decision is involved, its DEC.
 - `link --kind guard` refuses a τ whose spawn the target's type can never host
   (`CONTAINMENT`, at the link); a deadline whose spawn its node cannot host refuses
   the `advance-time` unit instead of poisoning the database.
+- **T-318 (part): `children_state` is live** (SPEC-01 §13). A rule over a node's
+  children is re-read when a child moves, is created or is deleted: a guard blocked by
+  it fires when the last child succeeds, and a watch sees the parent's `enabled`
+  flips exactly when they happen — after a reopen too.
+- **Composition stays inside a graph** (SPEC-01 §15, SGT-15.2): creating a child under
+  a parent of another graph is refused `CONTAINMENT`. Before, it was accepted and
+  journaled in one graph while held in another.
 - **T-323 scheduled**: the access-control research (grants on a graph, a subtree,
   a node), between T-317 and T-318.
 - **Versioning**: `docs/VERSIONING.md`, this changelog, README badges;

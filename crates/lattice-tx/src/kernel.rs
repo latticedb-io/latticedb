@@ -390,6 +390,9 @@ fn load(dir: &Path, upto_lsn: Option<u64>) -> Result<Loaded, TxError> {
     // A restored GUARD edge with a lag counts it from now (ED-15's interim
     // rule — never early).
     state.settle_restored_guards()?;
+    // The enabled-action index is derived state too: filled for every live
+    // node at open, so the first unit announces only real flips.
+    state.warm_enabled_index()?;
     Ok(Loaded {
         state,
         manifest,
@@ -931,9 +934,7 @@ impl Kernel {
             .iter()
             .map(|(kind, payload)| (*kind, payload.as_slice()))
             .collect();
-        if let Err(e) = self.state.begin_unit(&records) {
-            return Err(self.poison(e));
-        }
+        self.state.begin_unit(&records);
         // The txn id is the LSN of its BEGIN frame: unique, monotone,
         // deterministic — no separate id space to persist.
         let txn_id = self.journal.next_lsn();

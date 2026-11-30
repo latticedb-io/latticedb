@@ -123,7 +123,13 @@ entry + the owning spec + `docs/MODEL.md`.
   `select_branch` needs an invoker (compiler rule); ED-17 at the link for a guard's τ
   and as a refused time unit for a deadline. Tests: kernel_semantics 34. Ten mutations
   killed. Order note: T-324 and T-325 ran before T-318 — both were decided and neither
-  waits on it. Also lands there: the
+  waits on it.
+- **T-318 kernel semantics II — in progress** (2026-11-30): the half that waits on
+  nothing landed — `children_state` re-read on a child's motion / creation / deletion
+  (ED-42), the enabled-action index kept between units and warmed at open, composition
+  never crossing a graph (SGT-15.2), SGT-13.4 / 15.1 / 15.3 tested. Tests:
+  `lattice-tx` kernel_aggregation 6; six mutations killed. The authorization half
+  (R11 + grants, SGT-14.x, WPT-7.5) waits on `docs/ACCESS-CONTROL.md` §9 (D1–D9). Also lands there: the
    override NAME validated at schema commit (today: refused when a part is written —
    ED-09).
    Then **T-323 access-control research** (owner request 2026-11-30; BACKLOG SQ-57 has

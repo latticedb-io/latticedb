@@ -318,11 +318,28 @@ fn a_column_cursor_spans_graphs_in_node_k_order() {
     kernel
         .execute(0, &subject(), &Command::SchemaTxn { ops })
         .expect("install schema");
-    let project = create(&mut kernel, "project", None);
     let mut tasks = Vec::new();
-    // Interleave the graphs: (graph, node) order is not node order.
+    // Interleave the graphs: (graph, node) order is not node order. A child
+    // belongs to its parent's graph (SPEC-01 §15), so each graph gets its own
+    // project, created in turn.
     for i in 0..6u32 {
         let graph = if i % 2 == 0 { "pm" } else { "pm2" };
+        let project = match kernel
+            .execute(
+                0,
+                &subject(),
+                &Command::CreateNode {
+                    graph: key(graph),
+                    node_type: key("project"),
+                    parent: None,
+                    attrs: vec![],
+                },
+            )
+            .expect("create the graph's project")
+        {
+            Reply::Created(id) => id,
+            other => panic!("{other:?}"),
+        };
         let task = match kernel
             .execute(
                 0,
