@@ -109,10 +109,14 @@ entry + the owning spec + `docs/MODEL.md`.
    (R11 scope checks + grants — its authorization half waits on T-323's DEC;
    `children_state` aggregation; cross-graph dependency edges), then **T-324**
    (DEC-11: effects on engine-fired transitions — proposed row, placement to confirm).
-   SQ-61 is DECIDED (SPEC-01 §19 DEC-13: `{sigma, tau, lag_ms?, predicate?}`, the lag
-   from arming, `deadline_ms` removed) — implement T-325 in two stages (the predicate,
-   then the edge lag), proposed before T-324; placement for the owner to confirm. ED-40
-   (parallel GUARD edges on one pair: only the first fires) is fixed with T-325. Also lands there: the
+   **T-325 GUARD edge params — `review`** (2026-11-30, ran before T-318: DEC-13 was
+   decided and nothing in it waits on T-318): `GuardParams` on `Command::Link`, record
+   layout 3 (flags byte; old records decode), the engine's `GuardState` +
+   `evaluate_guard` per edge (ED-40 fixed), a `GuardLag` wheel marker keyed on the
+   source, `BLOCKERS` with the rule and the edge lag, the CLI grammar. Interim ED-15
+   rule: after a checkpoint-reopen a restored edge's lag counts from the open. Tests:
+   `lattice-tx` guard_params 9, records_golden 8, guard_arming 6; `lattice-engine`
+   timer_sgt9 7; CLI acceptance 14. 15 mutations killed. Also lands there: the
    override NAME validated at schema commit (today: refused when a part is written —
    ED-09).
    Then **T-323 access-control research** (owner request 2026-11-30; BACKLOG SQ-57 has

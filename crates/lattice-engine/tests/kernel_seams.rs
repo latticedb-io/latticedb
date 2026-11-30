@@ -13,6 +13,7 @@
 use lattice_core::arrays::GraphArrays;
 use lattice_core::ids::{NodeId, NodeIdSpace};
 use lattice_core::value::Value;
+use lattice_engine::algebra::GuardParams;
 use lattice_engine::dispatch::{DispatchError, Machine};
 use lattice_schema::catalog::Catalog;
 use lattice_schema::compile::compile;
@@ -367,7 +368,7 @@ fn remove_edge_forgets_guard_params_and_aux_ids_are_never_reused() {
     machine.initialize_node(b).unwrap();
 
     let aux = machine
-        .add_guard_edge(a, b, &key("open"), &key("start"))
+        .add_guard_edge(a, b, &GuardParams::new(key("open"), key("start")))
         .unwrap();
     assert_eq!(aux, 0);
     assert_eq!(
@@ -386,10 +387,10 @@ fn remove_edge_forgets_guard_params_and_aux_ids_are_never_reused() {
     // The next guard edge gets a fresh aux; restoring an old one never
     // lowers the allocator.
     let aux2 = machine
-        .add_guard_edge(a, b, &key("open"), &key("start"))
+        .add_guard_edge(a, b, &GuardParams::new(key("open"), key("start")))
         .unwrap();
     assert_eq!(aux2, 1);
-    machine.restore_guard_param(0, key("open"), key("start"));
+    machine.restore_guard_param(0, a, GuardParams::new(key("open"), key("start")));
     assert_eq!(machine.peek_next_guard_aux(), 2);
 }
 

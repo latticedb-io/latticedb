@@ -358,7 +358,9 @@ impl From<&Blocker> for BlockerEntry {
                 ("dependency_deficit", Some(transition))
             }
             Blocker::LagPending { transition, .. } => ("lag_pending", Some(transition)),
-            Blocker::PendingGuard { transition, .. } => ("pending_guard", Some(transition)),
+            Blocker::PendingGuard { transition, .. }
+            | Blocker::PendingGuardRule { transition, .. } => ("pending_guard", Some(transition)),
+            Blocker::GuardLagPending { transition, .. } => ("lag_pending", Some(transition)),
             Blocker::Inhibited { transition, .. } => ("inhibited", Some(transition)),
         };
         Self {

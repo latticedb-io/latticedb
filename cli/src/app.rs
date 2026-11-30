@@ -34,7 +34,7 @@ WRITES (SPEC-02 §7)                 READS (SPEC-02 §8)
              [--parent id] [attr=v …]               [--at-epoch lsn]
     delete-node <id> [--cascade]           read-node <id>
     link <src> <dst> --kind k               cursor --attr a [selector] [filter]
-         [--aux n] [--guard s,t]                   [--max-rows n]
+         [--aux n] [--guard s,t[,lag=ms][,predicate=r]]  [--max-rows n]
     unlink <edge>                            cursor --key-type kt [--attrs a,b]
     set-attr <id> <attr> <value>                   [--scope all|node:id|subtree:id]
     append-rows <id> --set s                       [--where a=min..max] …

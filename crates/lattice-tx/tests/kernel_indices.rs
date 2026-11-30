@@ -24,6 +24,7 @@ mod common;
 use common::*;
 use lattice_core::ids::NodeId;
 use lattice_core::value::Value;
+use lattice_engine::algebra::GuardParams;
 use lattice_schema::entities::{ActorClass, IndexDef, IndexKind};
 use lattice_schema::txn::SchemaOp;
 use lattice_tx::{
@@ -859,7 +860,7 @@ fn index_views_follow_every_mutation_path() {
                 dst: first,
                 kind: lattice_engine::dispatch::kinds::GUARD,
                 aux: 0,
-                guard: Some((key("failed"), key("auto_done"))),
+                guard: Some(GuardParams::new(key("failed"), key("auto_done"))),
             },
         )
         .expect("guard edge");

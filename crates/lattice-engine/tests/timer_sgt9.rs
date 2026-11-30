@@ -352,3 +352,46 @@ fn p8_wheel_is_the_only_clock() {
         "no wall clock — time frozen without advance_time"
     );
 }
+
+/// DEC-13: a GUARD edge's lag marker is its own timer class — keyed on the
+/// SOURCE and on the edge's `aux`, beside the transition's own timers.
+#[test]
+fn a_guard_lag_marker_is_its_own_timer() {
+    let mut w = TimerWheel::new();
+    let source = NodeId(7);
+    let tau = key("kickoff");
+    // Two guards from one source onto the same τ: two markers, by aux.
+    w.arm_guard_lag(source, &tau, 0, 1_000, 0);
+    w.arm_guard_lag(source, &tau, 1, 3_000, 0);
+    assert_eq!(w.len(), 2);
+    // Arming an entry that exists is a no-op (every evaluation while the
+    // guard waits re-arms it).
+    w.arm_guard_lag(source, &tau, 0, 1_000, 0);
+    assert_eq!(w.len(), 2);
+    // The source's own transition timers are another matter: a state exit
+    // cancels those, never the markers of guards it is the source of.
+    w.arm_lag(source, &tau, 500, 0)
+        .expect("the source's own lag");
+    assert_eq!(w.len(), 3);
+    w.cancel(source, &tau).expect("state exit");
+    assert_eq!(w.len(), 2, "both markers stay");
+    // One edge goes: its marker goes, the other's stays.
+    assert!(w.cancel_guard_lag(source, &tau, 0));
+    assert!(!w.cancel_guard_lag(source, &tau, 0), "already gone");
+    assert_eq!(w.len(), 1);
+    // The marker pops as its own kind, carrying the edge (3 000 ms = 3 s).
+    assert!(w.advance(2_999_999).is_empty(), "not early");
+    let due = w.advance(3_000_000);
+    assert_eq!(due.len(), 1);
+    assert_eq!(
+        due[0].kind,
+        lattice_engine::timer::TimerKind::GuardLag { aux: 1 }
+    );
+    assert_eq!(due[0].node, source, "keyed on the source");
+    assert!(w.is_empty());
+    // A deleted node loses everything, markers included.
+    w.arm_guard_lag(source, &tau, 2, 1_000, 0);
+    w.arm_lag(source, &tau, 500, 0).expect("armed again");
+    assert_eq!(w.cancel_node(source), 2);
+    assert!(w.is_empty());
+}

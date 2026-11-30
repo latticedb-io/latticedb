@@ -91,24 +91,12 @@ pub enum Activation {
 pub enum KindParams {
     And,
     Or,
-    Kofn {
-        k: u32,
-    },
-    Guard {
-        sigma: Key,
-        tau: Key,
-        lag_ms: Option<u64>,
-        deadline_ms: Option<u64>,
-        predicate: Option<Key>,
-    },
-    Inhibit {
-        activation: Activation,
-    },
+    Kofn { k: u32 },
+    Guard(GuardParams),
+    Inhibit { activation: Activation },
     Xor,
     Mirror,
-    Weighted {
-        weight: Decimal,
-    },
+    Weighted { weight: Decimal },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,9 +192,35 @@ pub fn validate_weights_normalized(
     Ok(())
 }
 
+/// A GUARD edge's params (SPEC-01 §10, as read by SPEC-01 §19 DEC-13): the
+/// source state σ, the target transition τ, an optional lag counted from
+/// arming, and an optional NamedRule evaluated on the SOURCE. `deadline_ms`
+/// is not a GUARD param — a deadline belongs to a transition and names what
+/// to fire (DEC-13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardParams {
+    pub sigma: Key,
+    pub tau: Key,
+    pub lag_ms: Option<u64>,
+    pub predicate: Option<Key>,
+}
+
+impl GuardParams {
+    /// σ and τ only — no lag, no predicate.
+    pub fn new(sigma: Key, tau: Key) -> Self {
+        Self {
+            sigma,
+            tau,
+            lag_ms: None,
+            predicate: None,
+        }
+    }
+}
+
 /// SGT-10.3: GUARD param resolution — `sigma` must exist in the source's
 /// model, `tau` in the target's transition set, predicate (if set) in the
-/// rule set. Callers pass the resolved membership sets.
+/// rule set. Callers pass the resolved membership sets. The lag is a
+/// non-negative duration and is not checked here.
 pub fn validate_guard_params(
     sigma: &Key,
     tau: &Key,
@@ -235,13 +249,12 @@ pub fn validate_guard_params(
             reference: format!("predicate={p}"),
         });
     }
-    Ok(KindParams::Guard {
+    Ok(KindParams::Guard(GuardParams {
         sigma: sigma.clone(),
         tau: tau.clone(),
         lag_ms: None,
-        deadline_ms: None,
         predicate: predicate.clone(),
-    })
+    }))
 }
 
 /// One incoming dependency edge: kind + whether its source is satisfied +

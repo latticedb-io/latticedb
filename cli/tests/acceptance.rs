@@ -976,3 +976,148 @@ fn t_317_journal_time_moves_forward_only_and_is_restored_by_the_next_process() {
     assert_eq!(status["logical_us"], 200_000);
     lab.runs(0, &["verify", "--format", "json"]);
 }
+
+/// T-325 — a GUARD edge's params through the binary (SPEC-01 §19 DEC-13):
+/// `--guard <sigma>,<tau>,lag=<ms>,predicate=<rule>`. The two worked examples
+/// of BACKLOG SQ-61 in one script: a source whose predicate holds arms the
+/// guard and its lag counts from that moment; a source whose predicate does
+/// not hold leaves its target waiting, and `blockers` says why.
+#[test]
+fn t_325_a_guard_takes_a_lag_and_a_predicate_through_the_binary() {
+    let lab = Lab::tracker("guard-params", "guards");
+    let file = lab.write(
+        "guard.txt",
+        "rule create amount_small attr_cmp(amount,lte,1000)\n\
+         transition add auto_settle --model task_flow --from running --to done\n",
+    );
+    assert_eq!(lab.db(&["schema", "apply", &file]).0, 0);
+    lab.ok(&[
+        "create-node",
+        "--graph",
+        "pm",
+        "--type",
+        "project",
+        "title=P",
+    ]);
+    for (i, amount) in ["500", "5000"].into_iter().enumerate() {
+        lab.ok(&[
+            "create-node",
+            "--graph",
+            "pm",
+            "--type",
+            "task",
+            "--parent",
+            "0",
+            &format!("title=S{i}"),
+        ]);
+        lab.ok(&["action", &(2 * i + 1).to_string(), "start"]);
+        lab.ok(&["set-attr", &(2 * i + 1).to_string(), "amount", amount]);
+        lab.ok(&[
+            "create-node",
+            "--graph",
+            "pm",
+            "--type",
+            "task",
+            "--parent",
+            "0",
+            &format!("title=T{i}"),
+        ]);
+        lab.ok(&["action", &(2 * i + 2).to_string(), "start"]);
+    }
+
+    // The grammar: σ, τ, then the named params in any order.
+    for (source, target) in [(1, 2), (3, 4)] {
+        lab.ok(&[
+            "link",
+            &source.to_string(),
+            &target.to_string(),
+            "--kind",
+            "guard",
+            "--guard",
+            "failed,auto_settle,predicate=amount_small,lag=5000",
+        ]);
+    }
+    // A malformed spec is a usage error that names the rule.
+    let stderr = lab.fails(
+        2,
+        &["link", "1", "2", "--kind", "guard", "--guard", "failed"],
+    );
+    assert!(stderr.contains("<sigma>,<tau>"), "{stderr}");
+    let stderr = lab.fails(
+        2,
+        &[
+            "link",
+            "1",
+            "2",
+            "--kind",
+            "guard",
+            "--guard",
+            "failed,auto_settle,lag=soon",
+        ],
+    );
+    assert!(stderr.contains("lag=<ms>"), "{stderr}");
+    let stderr = lab.fails(
+        2,
+        &[
+            "link",
+            "1",
+            "2",
+            "--kind",
+            "guard",
+            "--guard",
+            "failed,auto_settle,extra=1",
+        ],
+    );
+    assert!(stderr.contains("predicate=<rule>"), "{stderr}");
+    // An unknown rule is the kernel's word.
+    let stderr = lab.fails(
+        1,
+        &[
+            "link",
+            "1",
+            "2",
+            "--kind",
+            "guard",
+            "--guard",
+            "failed,auto_settle,predicate=nope",
+        ],
+    );
+    assert!(
+        stderr.contains("SCHEMA") && stderr.contains("predicate=nope"),
+        "{stderr}"
+    );
+
+    // Both sources reach σ; the small one's predicate holds.
+    lab.ok(&["action", "1", "fail"]);
+    lab.ok(&["action", "3", "fail"]);
+    let waiting = record(&lab.ok(&["read-node", "4", "--format", "json"]));
+    assert_eq!(
+        waiting["state"], "running",
+        "the over-limit source does not arm it"
+    );
+    let blockers = json_lines(&lab.ok(&["blockers", "4", "--format", "json"]));
+    let pending: Vec<&Json> = blockers
+        .iter()
+        .filter(|line| line["kind"] == "pending_guard")
+        .collect();
+    assert_eq!(pending.len(), 1, "{blockers:?}");
+    assert!(
+        pending[0]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("rule `amount_small` does not hold on source 3")),
+        "{blockers:?}"
+    );
+    // Five seconds of journal time later the small one's target is done.
+    lab.ok(&["advance-time", "4999999"]);
+    let early = record(&lab.ok(&["read-node", "2", "--format", "json"]));
+    assert_eq!(early["state"], "running", "not before the lag elapsed");
+    lab.ok(&["advance-time", "5000000"]);
+    let done = record(&lab.ok(&["read-node", "2", "--format", "json"]));
+    assert_eq!(
+        done["state"], "done",
+        "armed at the `fail`, fired five seconds later"
+    );
+    // The next process restores the edge from the journal.
+    let again = record(&lab.ok(&["read-node", "2", "--format", "json"]));
+    assert_eq!(again["state"], "done");
+}

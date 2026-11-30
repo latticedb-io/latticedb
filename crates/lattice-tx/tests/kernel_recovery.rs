@@ -17,6 +17,7 @@ mod common;
 use common::*;
 use lattice_core::ids::{EdgeId, NodeId};
 use lattice_core::value::{Decimal, RecordValue, Value};
+use lattice_engine::algebra::GuardParams;
 use lattice_engine::dispatch::kinds;
 use lattice_schema::entities::{
     ActorClass, AttrType, AttributeDef, Monotonicity, NodeType, ScalarType,
@@ -730,7 +731,7 @@ fn guard_edge(src: NodeId, dst: NodeId) -> Command {
         aux: 0,
         // Sigma `running`: the guard arms once the SOURCE reaches it, then
         // fires `auto_done` (from-state `running`) on the target.
-        guard: Some((key("running"), key("auto_done"))),
+        guard: Some(GuardParams::new(key("running"), key("auto_done"))),
     }
 }
 

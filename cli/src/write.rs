@@ -10,6 +10,7 @@
 use crate::app::CliError;
 use crate::session::{Session, parse_key, parse_node, parse_u64, unknown};
 use lattice_core::value::Value;
+use lattice_engine::algebra::GuardParams;
 use lattice_engine::dispatch::kinds;
 use lattice_schema::entities::{ActorClass, AttrType, Grant, GrantTarget};
 use lattice_schema::key::Key;
@@ -169,6 +170,47 @@ fn attr_value(session: &Session<'_>, word: &str) -> Result<(Key, Value), CliErro
     Ok((key, value))
 }
 
+/// `--guard <sigma>,<tau>[,lag=<ms>][,predicate=<rule>]` — a GUARD edge's
+/// params (SPEC-01 §19 DEC-13): σ first, τ second, then the named ones in
+/// any order.
+fn guard_params(spec: &str) -> Result<GuardParams, CliError> {
+    let mut sigma = None;
+    let mut tau = None;
+    let mut lag_ms = None;
+    let mut predicate = None;
+    for part in spec.split(',') {
+        let part = part.trim();
+        if let Some(value) = part.strip_prefix("lag=") {
+            if !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()) {
+                lag_ms = Some(parse_u64(value, "a lag in ms")?);
+            } else {
+                return Err(usage(format!("`{part}` is not a lag: `lag=<ms>`")));
+            }
+        } else if let Some(value) = part.strip_prefix("predicate=") {
+            predicate = Some(parse_key(value)?);
+        } else if sigma.is_none() {
+            sigma = Some(parse_key(part)?);
+        } else if tau.is_none() {
+            tau = Some(parse_key(part)?);
+        } else {
+            return Err(usage(format!(
+                "`{part}` is neither `lag=<ms>` nor `predicate=<rule>` — --guard takes `<sigma>,<tau>[,lag=<ms>][,predicate=<rule>]`"
+            )));
+        }
+    }
+    match (sigma, tau) {
+        (Some(sigma), Some(tau)) => Ok(GuardParams {
+            sigma,
+            tau,
+            lag_ms,
+            predicate,
+        }),
+        _ => Err(usage(
+            "--guard takes `<sigma>,<tau>` — a state key and a transition key",
+        )),
+    }
+}
+
 fn link(session: &mut Session<'_>, words: &[String]) -> Result<Reply, CliError> {
     let args = Args::parse(words, &["kind", "aux", "guard"], &[]).map_err(arg)?;
     let [src, dst] = positionals::<2>(&args, ["source node id", "target node id"])?;
@@ -194,12 +236,7 @@ fn link(session: &mut Session<'_>, words: &[String]) -> Result<Reply, CliError> 
         None => 0,
     };
     let guard = match args.flag("guard") {
-        Some(pair) => {
-            let (sigma, tau) = pair.split_once(',').ok_or_else(|| {
-                usage("--guard takes `<sigma>,<tau>` — a state key and a transition key")
-            })?;
-            Some((parse_key(sigma)?, parse_key(tau)?))
-        }
+        Some(spec) => Some(guard_params(spec)?),
         None => None,
     };
     session.execute(Command::Link {

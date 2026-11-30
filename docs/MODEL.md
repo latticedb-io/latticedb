@@ -278,9 +278,16 @@ checkpoint makes a stream seek again.
   DEC-13): the predicate is evaluated on the SOURCE; the edge's lag counts from arming
   and the guard disarms if its condition stops holding; `deadline_ms` is gone from the
   edge (a deadline belongs to a transition and names what to fire); τ's own lag also
-  gates a guard (DEC-12); every matching edge on a pair is evaluated.
-  **Not yet implemented (T-325):** today the edge carries (σ, τ) only, and two guards
-  with one σ on a pair fire the first only (ED-40, a defect — not a reading).
+  gates a guard (DEC-12); every matching edge on a pair is evaluated (ED-40 fixed).
+  **[D] The arming moment** is the journal time of the first evaluation that finds the
+  condition holding — the source reaching σ, the link while it already holds, or the
+  predicate turning true on a cell write. **[D] The lag's elapsing is an evaluation
+  point**: the edge keeps a marker on the wheel, keyed on the SOURCE and on the edge
+  (`TimerKind::GuardLag`), which dies with the edge and with the source. **[D] After a
+  checkpoint and a reopen** the moment is gone (ED-15: it is machine-local state the
+  snapshot does not carry), and the lag counts from the open — never earlier than the
+  truth; a restart may lengthen a cooling-off, never shorten it. Without a checkpoint
+  the whole journal replays and the moment is exact.
 - **[D] The Host clock**: journal time follows the Host's monotonic clock, one
   `ADVANCE_TIME` per timer-wheel tick (`engine.timer_wheel_tick_ms` is the configured
   interval; no new parameter). `to_us` = journal time at the clock's origin + monotonic

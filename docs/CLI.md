@@ -87,7 +87,7 @@ state — the restart / replay identity check.
 |---|---|
 | `create-node` | `--graph <g> --type <t> [--parent <id>] [attr=value …]` |
 | `delete-node` | `<id> [--cascade]` |
-| `link` | `<src> <dst> --kind and\|or\|kofn\|guard\|inhibit\|xor\|mirror\|weighted [--aux <n>] [--guard <sigma>,<tau>]` |
+| `link` | `<src> <dst> --kind and\|or\|kofn\|guard\|inhibit\|xor\|mirror\|weighted [--aux <n>] [--guard <sigma>,<tau>[,lag=<ms>][,predicate=<rule>]]` — a GUARD's σ first, τ second; `lag` counts from the moment its condition holds (the source reaching σ, or the link when it already holds) and starts over if the condition stops holding; `predicate` is a NamedRule evaluated on the SOURCE (SPEC-01 §19 DEC-13) |
 | `unlink` | `<edge id>` |
 | `set-attr` | `<id> <attr> <value>` |
 | `append-rows` | `<id> --set <table_set> --rows "<cells>[;<cells>…]"` — cells `,`-separated `attr=value`; a row may open with `skip=<n>` |

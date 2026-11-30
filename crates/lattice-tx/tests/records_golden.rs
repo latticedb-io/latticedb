@@ -6,6 +6,7 @@
 //! is not exactly one well-formed record.
 
 use lattice_core::value::{Decimal, RecordValue, Value};
+use lattice_engine::algebra::GuardParams;
 use lattice_schema::entities::{ActorClass, Grant, GrantTarget};
 use lattice_schema::key::Key;
 use lattice_schema::opslog;
@@ -20,6 +21,23 @@ fn key(s: &str) -> Key {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A `u64` as the layouts write it: little-endian.
+fn le64(v: u64) -> String {
+    hex(&v.to_le_bytes())
+}
+
+/// The bytes of a hex string.
+fn unhex(text: &str) -> Vec<u8> {
+    text.as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            let high = (pair[0] as char).to_digit(16).expect("hex digit");
+            let low = (pair[1] as char).to_digit(16).expect("hex digit");
+            (high * 16 + low) as u8
+        })
+        .collect()
 }
 
 fn golden(rec: Record, kind: RecordKind, want: &str) {
@@ -84,17 +102,82 @@ fn edge_layout() {
             dst: 2,
             kind: 4,
             aux: 0,
-            guard: Some((key("open"), key("auto_done"))),
+            guard: Some(GuardParams::new(key("open"), key("auto_done"))),
         }),
         RecordKind::AddEdge,
-        // … | guard | "open" | "auto_done"
-        "0900000000000000010000000200000004000000000104006f70656e09006175746f5f646f6e65",
+        // … | guard | "open" | "auto_done" | flags (no lag, no predicate)
+        "0900000000000000010000000200000004000000000104006f70656e09006175746f5f646f6e6500",
     );
+    // DEC-13: the flags byte names what follows — bit 0 a lag (u64 ms), bit 1
+    // a predicate key.
+    let prefix = "0900000000000000010000000200000004000000000104006f70656e09006175746f5f646f6e65";
+    let mut lagged = GuardParams::new(key("open"), key("auto_done"));
+    lagged.lag_ms = Some(259_200_000);
     golden(
-        Record::new(RecordData::DelEdge { edge: 0x0102 }),
-        RecordKind::DelEdge,
-        "0201000000000000",
+        Record::new(RecordData::AddEdge {
+            edge: 9,
+            src: 1,
+            dst: 2,
+            kind: 4,
+            aux: 0,
+            guard: Some(lagged),
+        }),
+        RecordKind::AddEdge,
+        // … | flags 01 | lag 259 200 000 ms = three days
+        &format!("{prefix}01{}", le64(259_200_000)),
     );
+    let mut full = GuardParams::new(key("open"), key("auto_done"));
+    full.lag_ms = Some(1_000);
+    full.predicate = Some(key("has_title"));
+    let with_rule = Record::new(RecordData::AddEdge {
+        edge: 9,
+        src: 1,
+        dst: 2,
+        kind: 4,
+        aux: 0,
+        guard: Some(full),
+    });
+    // … | flags 11 | lag 1000 | "has_title"
+    let full_hex = format!("{prefix}03{}09006861735f7469746c65", le64(1_000));
+    assert_eq!(hex(&with_rule.encode()), full_hex);
+    assert_eq!(
+        Record::decode(RecordKind::AddEdge, &with_rule.encode()).expect("round trip"),
+        with_rule
+    );
+    // A record written before the flags byte existed ends after `tau`: it
+    // decodes as no lag, no predicate.
+    let decoded =
+        Record::decode(RecordKind::AddEdge, &unhex(prefix)).expect("the T-313 layout decodes");
+    assert_eq!(
+        decoded.data,
+        RecordData::AddEdge {
+            edge: 9,
+            src: 1,
+            dst: 2,
+            kind: 4,
+            aux: 0,
+            guard: Some(GuardParams::new(key("open"), key("auto_done"))),
+        }
+    );
+    // An unknown flag bit is refused, never ignored.
+    let mut bad_flag = with_rule.encode();
+    let at = bad_flag.len() - 20;
+    bad_flag[at] = 0b111;
+    assert_eq!(
+        Record::decode(RecordKind::AddEdge, &bad_flag),
+        Err(RecordError::BadTag {
+            field: "guard flags",
+            tag: 0b111
+        })
+    );
+    // A flags byte that names a field the payload does not carry is truncated.
+    let mut truncated = with_rule.encode();
+    truncated.truncate(truncated.len() - 20);
+    truncated.extend_from_slice(&[0b01]);
+    assert!(matches!(
+        Record::decode(RecordKind::AddEdge, &truncated),
+        Err(RecordError::Truncated { .. })
+    ));
 }
 
 #[test]

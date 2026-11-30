@@ -41,6 +41,11 @@ and, where a contract decision is involved, its DEC.
   `engine.timer_wheel_tick_ms`, continuing from the restored time (the loop
   itself is T-319's `serve`).
 - `latticedb-cli advance-time <to_us>` (ops verb).
+- **T-325: a GUARD edge carries `{sigma, tau, lag_ms?, predicate?}`** (SPEC-01 §19
+  DEC-13). `predicate` is a NamedRule evaluated on the SOURCE; `lag_ms` counts from the
+  moment the condition holds and starts over if it stops holding; τ's own lag gates too.
+  `blockers` names the rule that does not hold and the edge's lag with what remains.
+  `latticedb-cli link … --guard <sigma>,<tau>[,lag=<ms>][,predicate=<rule>]`.
 - **T-323 scheduled**: the access-control research (grants on a graph, a subtree,
   a node), between T-317 and T-318.
 - **Versioning**: `docs/VERSIONING.md`, this changelog, README badges;
@@ -52,6 +57,10 @@ and, where a contract decision is involved, its DEC.
 - `schema dump` prints `required` and `deprecated` as JSON booleans.
 - `status` reports `logical_us`; `verify`'s state digest carries journal time and
   every cell's place on it.
+- **BREAKING (record layout 3):** `ADD_EDGE` of a GUARD gains a flags byte after
+  `(sigma, tau)`, naming an optional lag and predicate. This build opens every earlier
+  database; a database it has written a GUARD into does not open in an earlier build
+  (T-325, DEC-13).
 
 ### Fixed
 
@@ -61,6 +70,8 @@ and, where a contract decision is involved, its DEC.
   `on_deadline` fires whatever actors it declares (SPEC-01 §9); a deleted node's
   timers die with it; a transition may carry both a lag and a deadline. A timer
   found on a dead node is now an invariant violation — never fired, never skipped.
+- **Two guards with the same σ on one source and target: only the first was ever
+  fired (ED-40).** Every edge on a pair is now its own guard.
 - **A guard on a transition that carries a lag poisoned the database (ED-39, DEC-12).**
   The link failed with "kernel invariant broken" and nothing could re-evaluate the
   guard when the lag elapsed. Now the guard is armed and waits, `BLOCKERS` reports

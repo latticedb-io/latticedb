@@ -6,6 +6,7 @@
 use lattice_core::arrays::GraphArrays;
 use lattice_core::ids::{NodeId, NodeIdSpace};
 use lattice_core::value::Value;
+use lattice_engine::algebra::GuardParams;
 use lattice_engine::dispatch::Machine;
 use lattice_engine::propagation::Derivation;
 use lattice_engine::propagation::Propagator;
@@ -182,7 +183,7 @@ fn scenario() -> (Propagator, NodeId, NodeId, NodeId) {
         .add_root(mc.into(), mc)
         .expect("mirror2");
     prop.machine
-        .add_guard_edge(t, mirror, &key("running"), &key("kick"))
+        .add_guard_edge(t, mirror, &GuardParams::new(key("running"), key("kick")))
         .expect("guard edge");
     prop.machine
         .add_mirror_edge(t, mirror2)
@@ -263,7 +264,7 @@ fn permutation_convergence() {
             .add_root(mc.into(), mc)
             .expect("mirror2");
         prop.machine
-            .add_guard_edge(t, mirror, &key("running"), &key("kick"))
+            .add_guard_edge(t, mirror, &GuardParams::new(key("running"), key("kick")))
             .expect("guard edge");
         prop.machine
             .add_mirror_edge(t, mirror2)

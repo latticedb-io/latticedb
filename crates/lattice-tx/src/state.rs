@@ -24,7 +24,7 @@ use crate::records::{Author, Record, RecordData};
 use lattice_core::arrays::GraphArrays;
 use lattice_core::ids::{AttrId, EdgeId, GraphId, KeyIndex, Lsn, NodeId, NodeIdSpace};
 use lattice_core::value::Value;
-use lattice_engine::algebra::validate_guard_params;
+use lattice_engine::algebra::{GuardParams, validate_guard_params};
 use lattice_engine::dispatch::{DispatchError, EngineFact, kinds};
 use lattice_engine::propagation::{Derivation, Propagator};
 use lattice_schema::catalog::Catalog;
@@ -667,7 +667,7 @@ impl EngineState {
         dst: NodeId,
         kind: u8,
         aux: u32,
-        guard: Option<&(Key, Key)>,
+        guard: Option<&GuardParams>,
     ) -> Result<Planned, KernelError> {
         let src_type = self.type_key_of(src)?;
         let dst_type = self.type_key_of(dst)?;
@@ -709,7 +709,7 @@ impl EngineState {
             ));
         }
         let (aux, guard) = match (kind, guard) {
-            (kinds::GUARD, Some((sigma, tau))) => {
+            (kinds::GUARD, Some(guard)) => {
                 let catalog = &self.schema.catalog;
                 let src_model = &self.schema.catalog.node_types[&src_type].state_model;
                 let dst_model = &self.schema.catalog.node_types[&dst_type].state_model;
@@ -727,8 +727,15 @@ impl EngineState {
                     .collect();
                 let rules: BTreeMap<Key, ()> =
                     catalog.rules.keys().map(|k| (k.clone(), ())).collect();
-                validate_guard_params(sigma, tau, &None, &sigma_states, &tau_transitions, &rules)
-                    .map_err(|e| {
+                validate_guard_params(
+                    &guard.sigma,
+                    &guard.tau,
+                    &guard.predicate,
+                    &sigma_states,
+                    &tau_transitions,
+                    &rules,
+                )
+                .map_err(|e| {
                         KernelError::new(
                             codes::SCHEMA,
                             format!(
@@ -739,10 +746,7 @@ impl EngineState {
                             e.to_string(),
                         )
                     })?;
-                (
-                    self.machine().peek_next_guard_aux(),
-                    Some((sigma.clone(), tau.clone())),
-                )
+                (self.machine().peek_next_guard_aux(), Some(guard.clone()))
             }
             (kinds::GUARD, None) => {
                 return Err(KernelError::new(
@@ -1628,14 +1632,17 @@ impl EngineState {
             } => {
                 let (src, dst) = (NodeId(*src), NodeId(*dst));
                 let made = match guard {
-                    Some((sigma, tau)) => {
-                        let made_aux = self
-                            .prop
-                            .machine
-                            .add_guard_edge(src, dst, sigma, tau)
-                            .map_err(|e| {
-                                invariant(format!("ADD_EDGE failed after sequencing: {e}"))
-                            })?;
+                    Some(guard) => {
+                        let made_aux =
+                            self.prop
+                                .machine
+                                .add_guard_edge(src, dst, guard)
+                                .map_err(|e| {
+                                    invariant(format!("ADD_EDGE failed after sequencing: {e}"))
+                                })?;
+                        // A predicate reads attributes: the propagation's
+                        // reader set must know (DEC-13).
+                        self.prop.note_guard_change();
                         if made_aux != *aux {
                             return Err(invariant(format!(
                                 "guard aux drift: journal says {aux}, allocation gave {made_aux}"
@@ -1751,13 +1758,17 @@ impl EngineState {
                 // records that follow in this txn do it (SPEC-03 §9.12), so
                 // replay applies exactly the records the planner wrote.
                 let due = self.prop.machine.advance_journal_time(*to_us);
-                // A lag that elapsed is an evaluation point for the guards
-                // pointing at the node (SPEC-01 §19 DEC-10: an armed guard
-                // blocked by its τ's lag fires the moment the block clears).
-                // The unit's quiesce evaluates them — live and replay alike.
+                // A lag that elapsed is an evaluation point — live and replay
+                // alike: τ's own lag re-evaluates the guards pointing at the
+                // node (DEC-12); a GUARD edge's lag re-evaluates the guards
+                // the node is the source of (DEC-13).
                 for d in due {
-                    if matches!(d.kind, lattice_engine::timer::TimerKind::Lag) {
-                        self.prop.mark_lag(d.node);
+                    match d.kind {
+                        lattice_engine::timer::TimerKind::Lag => self.prop.mark_lag(d.node),
+                        lattice_engine::timer::TimerKind::GuardLag { .. } => {
+                            self.prop.mark_guard_lag(d.node)
+                        }
+                        lattice_engine::timer::TimerKind::Deadline { .. } => {}
                     }
                 }
             }
@@ -1900,9 +1911,39 @@ impl EngineState {
     }
 
     /// Recovery: restore a GUARD edge's params (they are outside the
-    /// snapshot format — BACKLOG ED-15).
-    pub fn restore_guard_param(&mut self, aux: u32, sigma: Key, tau: Key) {
-        self.prop.machine.restore_guard_param(aux, sigma, tau);
+    /// snapshot format — BACKLOG ED-15). The edge is `edge`; its source is
+    /// read from the arrays. Not armed by this.
+    pub fn restore_guard_param(&mut self, edge: EdgeId, aux: u32, params: GuardParams) {
+        let source = self.arrays().edge(edge).map(|r| r.src);
+        if let Some(source) = source {
+            self.prop.machine.restore_guard_param(aux, source, params);
+        }
+    }
+
+    /// Recovery, after the last guard was restored: the propagation's reader
+    /// set sees the restored predicates, and an edge with a lag whose
+    /// condition holds counts its lag from NOW. Its true arming moment is
+    /// machine-local state the snapshot does not carry (ED-15); counting from
+    /// the open is the side that never fires early — a restart may lengthen a
+    /// cooling-off, never shorten it.
+    pub fn settle_restored_guards(&mut self) -> Result<(), TxError> {
+        self.prop.note_guard_change();
+        let now = self.machine().logical_us();
+        let auxes: Vec<u64> = self.machine().guard_params.keys().copied().collect();
+        for aux in auxes {
+            let holds = self
+                .prop
+                .machine
+                .guard_condition_holds(aux)
+                .map_err(|e| invariant(format!("restored guard {aux}: {e}")))?;
+            if holds {
+                self.prop
+                    .machine
+                    .guard_waits_for_lag(aux, now)
+                    .map_err(|e| invariant(format!("restored guard {aux}: {e}")))?;
+            }
+        }
+        Ok(())
     }
 
     /// Recovery (SPEC-03 §9.12): journal time IS the last `ADVANCE_TIME`

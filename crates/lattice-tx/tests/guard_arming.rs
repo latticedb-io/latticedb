@@ -16,6 +16,7 @@ mod common;
 use common::*;
 use lattice_core::ids::NodeId;
 use lattice_core::value::Value;
+use lattice_engine::algebra::GuardParams;
 use lattice_engine::dispatch::kinds;
 use lattice_schema::entities::{ActorClass, Transition, TransitionTiming};
 use lattice_schema::txn::SchemaOp;
@@ -80,7 +81,7 @@ fn link(kernel: &mut Kernel, src: NodeId, dst: NodeId, kind: u8, guard: Option<(
                 dst,
                 kind,
                 aux: 0,
-                guard: guard.map(|(sigma, tau)| (key(sigma), key(tau))),
+                guard: guard.map(|(sigma, tau)| GuardParams::new(key(sigma), key(tau))),
             },
         )
         .expect("link");
@@ -417,7 +418,7 @@ fn a_guard_armed_at_the_link_survives_a_restart() {
                 dst: target,
                 kind: kinds::GUARD,
                 aux: 0,
-                guard: Some((key("nowhere"), key("auto_done"))),
+                guard: Some(GuardParams::new(key("nowhere"), key("auto_done"))),
             },
         )
         .expect_err("σ must be a state of the source's model");

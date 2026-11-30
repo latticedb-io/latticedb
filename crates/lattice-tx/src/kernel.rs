@@ -46,6 +46,7 @@ use crate::state::{EngineState, Event, Subject};
 use lattice_core::arrays::GraphArrays;
 use lattice_core::ids::{AttrId, EdgeId, GraphId, NodeId};
 use lattice_core::value::Value;
+use lattice_engine::algebra::GuardParams;
 use lattice_schema::catalog::Catalog;
 use lattice_schema::entities::{AttrType, ElemType, NodeType, ScalarType};
 use lattice_schema::key::Key;
@@ -370,9 +371,9 @@ fn load(dir: &Path, upto_lsn: Option<u64>) -> Result<Loaded, TxError> {
     let index_rebuilds = state.indices().rebuilds();
     // GUARD params are outside the snapshot format (BACKLOG ED-15): the
     // pre-checkpoint journal rebuilds them for every edge still alive.
-    for (edge, (sigma, tau)) in std::mem::take(&mut recovery.guards) {
-        if let Some(aux) = live_edge_aux(&state, edge) {
-            state.restore_guard_param(aux, sigma, tau);
+    for (edge, params) in std::mem::take(&mut recovery.guards) {
+        if let Some((eid, aux)) = live_edge_aux(&state, edge) {
+            state.restore_guard_param(eid, aux, params);
         }
     }
     // Journal time and every cell's place on it are journal facts
@@ -386,6 +387,9 @@ fn load(dir: &Path, upto_lsn: Option<u64>) -> Result<Loaded, TxError> {
         let at = times.partition_point(|(record_lsn, _)| *record_lsn < lsn);
         at.checked_sub(1).map_or(0, |i| times[i].1)
     });
+    // A restored GUARD edge with a lag counts it from now (ED-15's interim
+    // rule — never early).
+    state.settle_restored_guards()?;
     Ok(Loaded {
         state,
         manifest,
@@ -1712,7 +1716,7 @@ impl Kernel {
 struct Recovery {
     created_lsn: u64,
     /// GUARD params by edge id from `ADD_EDGE` records, minus `DEL_EDGE`ed ones.
-    guards: BTreeMap<u64, (Key, Key)>,
+    guards: BTreeMap<u64, GuardParams>,
     txns_replayed: usize,
     /// COMMIT LSN of the last txn applied.
     epoch: u64,
@@ -1746,10 +1750,10 @@ impl Recovery {
             match &rec.data {
                 RecordData::AddEdge {
                     edge,
-                    guard: Some((sigma, tau)),
+                    guard: Some(guard),
                     ..
                 } => {
-                    self.guards.insert(*edge, (sigma.clone(), tau.clone()));
+                    self.guards.insert(*edge, guard.clone());
                 }
                 RecordData::DelEdge { edge } => {
                     self.guards.remove(edge);
@@ -1792,14 +1796,14 @@ fn decode_txn(txn: &JournalTxn) -> Result<Vec<(Record, u64)>, TxError> {
     Ok(out)
 }
 
-/// `aux` (GUARD param id) of a live edge, if the edge exists and is alive.
-fn live_edge_aux(state: &EngineState, edge: u64) -> Option<u32> {
+/// A live edge by its journal id: the id and its `aux` (GUARD param id).
+fn live_edge_aux(state: &EngineState, edge: u64) -> Option<(EdgeId, u32)> {
     let index = u32::try_from(edge).ok()?;
     state
         .arrays()
         .edge(EdgeId(index))
         .filter(|r| r.alive)
-        .map(|r| r.aux)
+        .map(|r| (EdgeId(index), r.aux))
 }
 
 /// Catalog + deprecation registries from the snapshot blob (op-log replay).

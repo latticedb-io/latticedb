@@ -29,6 +29,11 @@ pub enum TimerKind {
     Lag,
     /// Deadline miss: fire the `on_deadline` transition instead.
     Deadline { on_deadline: Key },
+    /// A GUARD edge's lag elapsed (SPEC-01 §19 DEC-13): the guard is
+    /// evaluated again and fires if its condition still holds. Keyed on the
+    /// SOURCE — where the condition is watched — and on the edge's `aux`, so
+    /// two guards from one source never share an entry.
+    GuardLag { aux: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +89,7 @@ pub struct Due {
 enum TimerClass {
     Lag,
     Deadline,
+    GuardLag { aux: u32 },
 }
 
 impl TimerKind {
@@ -91,6 +97,7 @@ impl TimerKind {
         match self {
             TimerKind::Lag => TimerClass::Lag,
             TimerKind::Deadline { .. } => TimerClass::Deadline,
+            TimerKind::GuardLag { aux } => TimerClass::GuardLag { aux: *aux },
         }
     }
 }
@@ -146,6 +153,43 @@ impl TimerWheel {
         )
     }
 
+    /// Arm a GUARD edge's lag marker (DEC-13): at `armed_us + lag_ms` the
+    /// guard keyed by `aux` is evaluated again. Armed while the guard waits;
+    /// arming an entry that exists is a no-op.
+    pub fn arm_guard_lag(
+        &mut self,
+        source: NodeId,
+        tau: &Key,
+        aux: u32,
+        lag_ms: u64,
+        armed_us: u64,
+    ) {
+        let idx = (source.0, tau.clone(), TimerClass::GuardLag { aux });
+        if self.index.contains_key(&idx) {
+            return;
+        }
+        let fire_at = armed_us.saturating_add(lag_ms.saturating_mul(1_000));
+        self.heap.entry(fire_at).or_default().push(TimerEntry {
+            node: source,
+            transition: tau.clone(),
+            kind: TimerKind::GuardLag { aux },
+            armed_us,
+        });
+        self.index.insert(idx, fire_at);
+    }
+
+    /// Cancel one GUARD edge's lag marker (the guard fired, or its condition
+    /// stopped holding). `false` when none was armed.
+    pub fn cancel_guard_lag(&mut self, source: NodeId, tau: &Key, aux: u32) -> bool {
+        let class = TimerClass::GuardLag { aux };
+        let idx = (source.0, tau.clone(), class);
+        if let Some(fire_at) = self.index.remove(&idx) {
+            self.drop_entry(fire_at, source, tau, class);
+            return true;
+        }
+        false
+    }
+
     fn arm(
         &mut self,
         node: NodeId,
@@ -171,19 +215,13 @@ impl TimerWheel {
         Ok(())
     }
 
-    /// Cancel both timers for (node, transition) — on state exit.
+    /// Cancel both timers for (node, transition) — on state exit. A GUARD
+    /// lag marker keyed on the node is not the transition's timer and stays.
     pub fn cancel(&mut self, node: NodeId, transition: &Key) -> Result<(), TimerError> {
         let mut any = false;
         for class in [TimerClass::Lag, TimerClass::Deadline] {
-            let idx = (node.0, transition.clone(), class);
-            if let Some(fire_at) = self.index.remove(&idx) {
+            if self.cancel_class(node, transition, class) {
                 any = true;
-                if let Some(list) = self.heap.get_mut(&fire_at) {
-                    list.retain(|e| !(e.node == node && &e.transition == transition));
-                    if list.is_empty() {
-                        self.heap.remove(&fire_at);
-                    }
-                }
             }
         }
         if !any {
@@ -195,22 +233,46 @@ impl TimerWheel {
         Ok(())
     }
 
-    /// Cancel ALL timers for a node (state exit invalidates every timer
-    /// armed from the departed state).
+    /// Cancel EVERY timer of a node — its transitions' timers and the GUARD
+    /// lag markers keyed on it: a deleted node is in no state (ED-38) and
+    /// watches nothing.
     pub fn cancel_node(&mut self, node: NodeId) -> usize {
-        let keys: BTreeSet<(u32, Key)> = self
+        let keys: BTreeSet<(u32, Key, TimerClass)> = self
             .index
             .keys()
             .filter(|(n, _, _)| *n == node.0)
-            .map(|(n, t, _)| (*n, t.clone()))
+            .cloned()
             .collect();
         let mut cancelled = 0usize;
-        for (n, t) in keys {
-            if self.cancel(NodeId(n), &t).is_ok() {
+        for (n, t, class) in keys {
+            if self.cancel_class(NodeId(n), &t, class) {
                 cancelled += 1;
             }
         }
         cancelled
+    }
+
+    /// Remove exactly one class's entry of (node, transition) from the index
+    /// and the heap. `false` when none was armed.
+    fn cancel_class(&mut self, node: NodeId, transition: &Key, class: TimerClass) -> bool {
+        let idx = (node.0, transition.clone(), class);
+        if let Some(fire_at) = self.index.remove(&idx) {
+            self.drop_entry(fire_at, node, transition, class);
+            return true;
+        }
+        false
+    }
+
+    /// Take one entry out of the heap bucket at `fire_at`.
+    fn drop_entry(&mut self, fire_at: u64, node: NodeId, transition: &Key, class: TimerClass) {
+        if let Some(list) = self.heap.get_mut(&fire_at) {
+            list.retain(|e| {
+                !(e.node == node && &e.transition == transition && e.kind.class() == class)
+            });
+            if list.is_empty() {
+                self.heap.remove(&fire_at);
+            }
+        }
     }
 
     /// Has the lag elapsed for (node, transition) at `now_us`? True when no

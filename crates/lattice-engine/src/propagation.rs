@@ -24,7 +24,7 @@ use lattice_core::ids::{AttrId, NodeId};
 use lattice_schema::compile::Compiled;
 use lattice_schema::entities::ActorClass;
 use lattice_schema::key::Key;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// A dirty item pulled from the write path.
@@ -37,6 +37,9 @@ pub enum Dirty {
     /// A lag elapsed on the node (SPEC-03 §9.12): every guard pointing at
     /// it is evaluated again.
     Lag(NodeId),
+    /// A GUARD edge's lag elapsed (SPEC-01 §19 DEC-13): every guard the node
+    /// is the SOURCE of is evaluated again.
+    GuardLag(NodeId),
 }
 
 #[derive(Debug)]
@@ -98,6 +101,9 @@ pub fn invert_read_sets(compiled: &Compiled) -> BTreeMap<u16, Vec<Key>> {
 pub struct Propagator {
     pub machine: Machine,
     readers: BTreeMap<u16, Vec<Key>>,
+    /// Attributes some GUARD predicate reads (DEC-13): a write to one makes
+    /// the writing node's outgoing guards re-evaluate. Kept like `readers`.
+    guard_readers: BTreeSet<AttrId>,
     queue: Vec<Dirty>,
     /// Derivations from the last quiesce (observability feed).
     pub derivations: Vec<Derivation>,
@@ -112,10 +118,28 @@ impl Propagator {
         Self {
             machine,
             readers: invert_read_sets(compiled),
+            guard_readers: BTreeSet::new(),
             queue: Vec::new(),
             derivations: Vec::new(),
             rounds: 0,
         }
+    }
+
+    /// A GUARD edge was added, removed or restored, or the epoch moved:
+    /// recompute the attributes GUARD predicates read (rule → attrs is per
+    /// epoch).
+    pub fn note_guard_change(&mut self) {
+        let compiled = self.machine.compiled_ref();
+        let readers: BTreeSet<AttrId> = self
+            .machine
+            .guard_params
+            .values()
+            .filter_map(|g| g.params.predicate.as_ref())
+            .filter_map(|rule| compiled.rule_attrs.get(rule))
+            .flatten()
+            .copied()
+            .collect();
+        self.guard_readers = readers;
     }
 
     /// Mark a cell write dirty.
@@ -139,6 +163,12 @@ impl Propagator {
         self.queue.push(Dirty::Lag(node));
     }
 
+    /// Mark a GUARD edge's lag elapsed on `source` (DEC-13): the guards it
+    /// is the source of are evaluated again and fire if still armed.
+    pub fn mark_guard_lag(&mut self, source: NodeId) {
+        self.queue.push(Dirty::GuardLag(source));
+    }
+
     /// Move onto a new schema epoch: recompile the machine in place and
     /// rebuild the inverted read-set index (read-sets are per-epoch).
     pub fn recompile(
@@ -150,6 +180,7 @@ impl Propagator {
         self.readers = invert_read_sets(&compiled);
         self.machine
             .recompile_in_place(compiled, catalog, node_type_codes);
+        self.note_guard_change();
     }
 
     /// Permute the pending queue (confluence test hook — processing order
@@ -171,6 +202,7 @@ impl Propagator {
                 Dirty::Cell(node, attr) => self.on_cell(node, attr)?,
                 Dirty::State(node) => self.on_state(node)?,
                 Dirty::Lag(node) => self.fire_incoming_guards(node)?,
+                Dirty::GuardLag(node) => self.fire_outgoing_guards(node)?,
             }
         }
         Ok(steps)
@@ -181,7 +213,13 @@ impl Propagator {
         // covers this attr, there is nothing to re-gate — skip the guard
         // scan entirely (the readers index drives the short-circuit).
         let readers = self.readers.get(&(attr.0)).map(Vec::as_slice);
-        if readers.is_some_and(|keys| keys.is_empty()) || readers.is_none() {
+        let transition_reads = readers.is_some_and(|keys| !keys.is_empty());
+        if !transition_reads {
+            // A GUARD predicate reading this cell (DEC-13) re-gates the
+            // guards of the writing node — as a SOURCE — and nothing else.
+            if self.guard_readers.contains(&attr) {
+                return self.fire_outgoing_guards(node);
+            }
             return Ok(());
         }
         // The transitions reading this attr re-gate for this node (live
@@ -278,21 +316,50 @@ impl Propagator {
         target: NodeId,
     ) -> Result<(), PropagateError> {
         // Resolve the guard edge params: sigma = source's CURRENT state key.
-        let src_state_key = self.machine.state_key_of(source)?;
-        let Some(tau) = self.machine.guard_tau_for(source, target, &src_state_key) else {
-            return Ok(()); // not armed: sigma doesn't match
-        };
-        // Fire tau on the target, author = guard (derived motion — skips the
-        // actor law, keeps requirement checks).
+        // EVERY GUARD edge on the pair is its own guard (ED-40): σ, a
+        // predicate, a lag and a τ each — evaluated one by one, in edge order.
+        let edges: Vec<(u64, Key)> = self
+            .machine
+            .guard_edges(source, target)
+            .map(|(aux, g)| (aux, g.params.tau.clone()))
+            .collect();
+        for (aux, tau) in edges {
+            self.evaluate_guard(aux, source, target, &tau)?;
+        }
+        Ok(())
+    }
+
+    /// One GUARD edge, evaluated now (SPEC-01 §19 DEC-10 and DEC-13): the
+    /// condition — σ on the source, and the predicate on the source if it
+    /// has one; the arming — the first evaluation that finds it holding; the
+    /// disarm — the first that finds it gone, forgetting the elapsed lag; the
+    /// lag — counted from arming, its elapsing an evaluation point; then τ.
+    fn evaluate_guard(
+        &mut self,
+        aux: u64,
+        source: NodeId,
+        target: NodeId,
+        tau: &Key,
+    ) -> Result<(), PropagateError> {
+        let now = self.machine.logical_us();
+        if !self.machine.guard_condition_holds(aux)? {
+            self.machine.disarm_guard(aux);
+            return Ok(()); // not armed — and no longer waiting
+        }
+        if self.machine.guard_waits_for_lag(aux, now)? {
+            return Ok(()); // armed, blocked by the edge's own lag
+        }
+        // Fire τ on the target, author = guard (derived motion — skips the
+        // actor law, keeps requirement checks and τ's own lag).
         match self
             .machine
-            .fire_derived(target, &tau, ActorClass::Guard, String::from("guard"))
+            .fire_derived(target, tau, ActorClass::Guard, String::from("guard"))
         {
             Ok(_) => {
                 self.derivations.push(Derivation::GuardFired {
                     source,
                     target,
-                    transition: tau,
+                    transition: tau.clone(),
                 });
                 self.queue.push(Dirty::State(target));
                 Ok(())
@@ -301,8 +368,7 @@ impl Propagator {
             // stall detector (T-206) reports it; not a propagation error.
             Err(DispatchError::RequirementsUnmet { .. }) => Ok(()),
             // Nor is τ's own lag: the guard is armed and waits for it
-            // (DEC-10: the lag is measured from arming, §9 — entering the
-            // from-state); the lag elapsing re-evaluates it (`mark_lag`).
+            // (DEC-12); the lag elapsing re-evaluates it (`mark_lag`).
             Err(DispatchError::LagNotElapsed { .. }) => Ok(()),
             Err(DispatchError::StateMismatch { .. }) => Ok(()),
             Err(e) => Err(e.into()),

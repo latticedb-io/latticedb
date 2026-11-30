@@ -21,7 +21,7 @@
 //! journal-time domain (P8: no wall clock) — the timer wheel (T-205)
 //! advances it; cell staleness (`epoch_gte`) reads it.
 
-use crate::algebra::{Kind, evaluate_incoming};
+use crate::algebra::{GuardParams, Kind, evaluate_incoming};
 use crate::blockers::{Blocker, BlockerSet};
 use crate::fsm::{EngineError, FsmRegistry};
 use lattice_core::arrays::GraphArrays;
@@ -55,6 +55,16 @@ pub struct StoredCell {
     pub value: Value,
     pub lsn: Lsn,
     pub written_us: JournalUs,
+}
+
+/// A GUARD edge as the machine holds it: its params, its source, and —
+/// while its condition holds — the journal time it armed at (DEC-13). The
+/// arming moment is machine-local state (BACKLOG ED-15).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardState {
+    pub source: NodeId,
+    pub params: GuardParams,
+    pub armed_us: Option<u64>,
 }
 
 /// The action journal record content (the sequencer assigns `lsn`).
@@ -256,7 +266,9 @@ pub struct Machine {
     /// GUARD edge params: edge_id → (sigma, tau). The edge rides in the
     /// arrays (kind = GUARD, aux = this map's key); params are schema-level
     /// references resolved at edge creation (SGT-10.3).
-    pub guard_params: BTreeMap<u64, (Key, Key)>,
+    /// GUARD edges by `aux` (the id the edge record carries): the params and
+    /// the arming moment while the condition holds (SPEC-01 §19 DEC-13).
+    pub guard_params: BTreeMap<u64, GuardState>,
     next_guard_param_id: u64,
     /// The timer wheel (P8: the only clock). Armed on state entry for
     /// transitions with timing; fired by `advance_time`.
@@ -1128,19 +1140,126 @@ impl Machine {
             .ok_or(DispatchError::Engine(EngineError::Arrays(
                 lattice_core::arrays::ArrayError::EdgeNotFound(eid),
             )))?;
+        let source = self
+            .arrays
+            .edge(eid)
+            .map(|r| r.src)
+            .ok_or(DispatchError::Engine(EngineError::Arrays(
+                lattice_core::arrays::ArrayError::EdgeNotFound(eid),
+            )))?;
         self.arrays
             .remove_edge(eid)
             .map_err(|e| DispatchError::Engine(EngineError::Arrays(e)))?;
-        self.guard_params.remove(&(aux as u64));
+        if let Some(g) = self.guard_params.remove(&(aux as u64)) {
+            // The edge is gone: so is its lag marker (keyed on the source).
+            self.wheel.cancel_guard_lag(source, &g.params.tau, aux);
+        }
         Ok(())
     }
 
     /// Recovery: restore a GUARD edge's params from its journal record and
-    /// keep the `aux` allocator above every restored id (no reuse).
-    pub fn restore_guard_param(&mut self, aux: u32, sigma: Key, tau: Key) {
-        self.guard_params.insert(aux as u64, (sigma, tau));
+    /// keep the `aux` allocator above every restored id (no reuse). The edge
+    /// is not armed by this — it arms at its next evaluation.
+    pub fn restore_guard_param(&mut self, aux: u32, source: NodeId, params: GuardParams) {
+        self.guard_params.insert(
+            aux as u64,
+            GuardState {
+                source,
+                params,
+                armed_us: None,
+            },
+        );
         if u64::from(aux) >= self.next_guard_param_id {
             self.next_guard_param_id = u64::from(aux) + 1;
+        }
+    }
+
+    /// The machine's view of one GUARD edge.
+    pub fn guard_state(&self, aux: u64) -> Option<&GuardState> {
+        self.guard_params.get(&aux)
+    }
+
+    /// Every GUARD edge from `source` to `target`, in edge order (ED-40: a
+    /// pair may carry several, and each is evaluated).
+    pub fn guard_edges(
+        &self,
+        source: NodeId,
+        target: NodeId,
+    ) -> impl Iterator<Item = (u64, &GuardState)> {
+        let dst = target;
+        self.arrays
+            .dep_out_ids(source)
+            .iter()
+            .filter_map(|eid| self.arrays.edge(*eid))
+            .filter(move |rec| rec.kind == kinds::GUARD && rec.dst == dst)
+            .filter_map(|rec| {
+                self.guard_params
+                    .get(&(rec.aux as u64))
+                    .map(|g| (rec.aux as u64, g))
+            })
+    }
+
+    /// Does the edge's condition hold on its source right now — σ, and the
+    /// predicate if it has one (evaluated on the SOURCE, DEC-13)?
+    pub fn guard_condition_holds(&self, aux: u64) -> Result<bool, DispatchError> {
+        let Some(g) = self.guard_params.get(&aux) else {
+            return Ok(false);
+        };
+        let in_sigma = self.state_key_of(g.source)? == g.params.sigma;
+        let rule_holds = g
+            .params
+            .predicate
+            .as_ref()
+            .is_none_or(|rule| self.eval_rule(rule, g.source));
+        Ok(in_sigma && rule_holds)
+    }
+
+    /// The edge's arming moment, if its condition holds and it has armed.
+    pub fn guard_armed_us(&self, aux: u64) -> Option<u64> {
+        self.guard_params.get(&aux)?.armed_us
+    }
+
+    /// The edge's remaining lag in ms (`0` once elapsed) — for `BLOCKERS`.
+    pub fn guard_lag_remaining_ms(&self, aux: u64) -> Option<u64> {
+        let g = self.guard_params.get(&aux)?;
+        let armed = g.armed_us?;
+        let lag_ms = g.params.lag_ms?;
+        let fire_at = armed.saturating_add(lag_ms.saturating_mul(1_000));
+        Some((fire_at.saturating_sub(self.logical_us)) / 1_000)
+    }
+
+    /// Arm the edge at `now` if it is not armed, and — while its lag runs —
+    /// keep its marker on the wheel so the lag elapsing is an evaluation
+    /// point (DEC-13). Returns `true` while the guard waits for its lag.
+    pub fn guard_waits_for_lag(&mut self, aux: u64, now: u64) -> Result<bool, DispatchError> {
+        let Some(g) = self.guard_params.get_mut(&aux) else {
+            return Ok(false);
+        };
+        if g.armed_us.is_none() {
+            g.armed_us = Some(now);
+        }
+        let (source, tau, armed) = (g.source, g.params.tau.clone(), g.armed_us.unwrap_or(now));
+        match g.params.lag_ms {
+            Some(lag_ms) if now < armed.saturating_add(lag_ms.saturating_mul(1_000)) => {
+                self.wheel
+                    .arm_guard_lag(source, &tau, aux as u32, lag_ms, armed);
+                Ok(true)
+            }
+            Some(_) => {
+                self.wheel.cancel_guard_lag(source, &tau, aux as u32);
+                Ok(false)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// The condition stopped holding: the edge forgets its arming and its
+    /// lag marker — a later re-arming starts a fresh lag (DEC-13).
+    pub fn disarm_guard(&mut self, aux: u64) {
+        if let Some(g) = self.guard_params.get_mut(&aux) {
+            g.armed_us = None;
+            self.wheel
+                .cancel_guard_lag(g.source, &g.params.tau, aux as u32);
         }
     }
 
@@ -1199,20 +1318,9 @@ impl Machine {
     /// GUARD edge params resolved: does this guard edge (source → target)
     /// have sigma == source's current state? Returns tau if armed.
     pub fn guard_tau_for(&self, source: NodeId, target: NodeId, source_state: &Key) -> Option<Key> {
-        for eid in self.arrays.dep_out_ids(source) {
-            let Some(rec) = self.arrays.edge(*eid) else {
-                continue;
-            };
-            if rec.kind != crate::dispatch::kinds::GUARD || rec.dst != target {
-                continue;
-            }
-            if let Some((sigma, tau)) = self.guard_params.get(&(rec.aux as u64))
-                && sigma == source_state
-            {
-                return Some(tau.clone());
-            }
-        }
-        None
+        self.guard_edges(source, target)
+            .find(|(_, g)| &g.params.sigma == source_state)
+            .map(|(_, g)| g.params.tau.clone())
     }
 
     /// Derived motion (author = guard/timer): skips the actor law (engine
@@ -1372,18 +1480,23 @@ impl Machine {
     }
 
     /// Register a GUARD edge with resolved params: creates the dependency
-    /// edge (kind GUARD) and stores (sigma, tau). Returns the aux id.
+    /// edge (kind GUARD) and stores the params. Returns the aux id.
     pub fn add_guard_edge(
         &mut self,
         source: NodeId,
         target: NodeId,
-        sigma: &Key,
-        tau: &Key,
+        params: &GuardParams,
     ) -> Result<u32, DispatchError> {
         let aux = self.next_guard_param_id as u32;
         self.next_guard_param_id += 1;
-        self.guard_params
-            .insert(aux as u64, (sigma.clone(), tau.clone()));
+        self.guard_params.insert(
+            aux as u64,
+            GuardState {
+                source,
+                params: params.clone(),
+                armed_us: None,
+            },
+        );
         let eid = self
             .arrays
             .add_edge(source, target, crate::dispatch::kinds::GUARD, aux)
@@ -1533,7 +1646,9 @@ impl Machine {
                     });
                 }
             }
-            // 5. GUARD edges targeting this node: pending while sigma unreached.
+            // 5. GUARD edges targeting this node (DEC-13): pending while σ
+            //    is unreached or its predicate does not hold; waiting while
+            //    its lag runs.
             for eid in self.arrays.dep_in_ids(node) {
                 let Some(rec) = self.arrays.edge(*eid) else {
                     continue;
@@ -1541,17 +1656,43 @@ impl Machine {
                 if rec.kind != kinds::GUARD {
                     continue;
                 }
-                if let Some((sigma, tau)) = self.guard_params.get(&(rec.aux as u64))
-                    && tau == tk
+                let aux = rec.aux as u64;
+                let Some(g) = self.guard_params.get(&aux) else {
+                    continue;
+                };
+                if g.params.tau != *tk {
+                    continue;
+                }
+                let in_sigma = self
+                    .state_key_of(rec.src)
+                    .is_ok_and(|s| s == g.params.sigma);
+                if !in_sigma {
+                    blockers.push(Blocker::PendingGuard {
+                        transition: tk.clone(),
+                        source: rec.src,
+                        sigma: g.params.sigma.clone(),
+                    });
+                    continue;
+                }
+                if let Some(rule) = &g.params.predicate
+                    && !self.eval_rule(rule, rec.src)
                 {
-                    let src_state = self.state_key_of(rec.src).ok();
-                    if src_state.as_ref() != Some(sigma) {
-                        blockers.push(Blocker::PendingGuard {
-                            transition: tk.clone(),
-                            source: rec.src,
-                            sigma: sigma.clone(),
-                        });
-                    }
+                    blockers.push(Blocker::PendingGuardRule {
+                        transition: tk.clone(),
+                        source: rec.src,
+                        rule: rule.clone(),
+                    });
+                    continue;
+                }
+                if let Some(remaining_ms) = self.guard_lag_remaining_ms(aux)
+                    && remaining_ms > 0
+                {
+                    blockers.push(Blocker::GuardLagPending {
+                        transition: tk.clone(),
+                        source: rec.src,
+                        sigma: g.params.sigma.clone(),
+                        remaining_ms,
+                    });
                 }
             }
             // 6. INHIBIT edges targeting this node (active inhibition).

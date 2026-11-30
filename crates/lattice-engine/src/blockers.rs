@@ -34,6 +34,21 @@ pub enum Blocker {
         source: NodeId,
         sigma: Key,
     },
+    /// GUARD: the source is in σ but its predicate does not hold on it
+    /// (SPEC-01 §19 DEC-13): the transition fires when the rule does.
+    PendingGuardRule {
+        transition: Key,
+        source: NodeId,
+        rule: Key,
+    },
+    /// GUARD: its condition holds and its lag is running (DEC-13): the
+    /// transition fires when the edge's lag has elapsed.
+    GuardLagPending {
+        transition: Key,
+        source: NodeId,
+        sigma: Key,
+        remaining_ms: u64,
+    },
     /// INHIBIT edge active: the source blocks this transition.
     Inhibited {
         transition: Key,
@@ -79,6 +94,27 @@ impl fmt::Display for Blocker {
                 write!(
                     f,
                     "guard pending for `{transition}`: source {source} must reach `{sigma}`"
+                )
+            }
+            Blocker::PendingGuardRule {
+                transition,
+                source,
+                rule,
+            } => {
+                write!(
+                    f,
+                    "guard pending for `{transition}`: rule `{rule}` does not hold on source {source}"
+                )
+            }
+            Blocker::GuardLagPending {
+                transition,
+                source,
+                sigma,
+                remaining_ms,
+            } => {
+                write!(
+                    f,
+                    "guard lag for `{transition}`: source {source} is in `{sigma}`, {remaining_ms}ms remaining"
                 )
             }
             Blocker::Inhibited {

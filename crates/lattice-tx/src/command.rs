@@ -9,6 +9,7 @@
 use crate::records::{Cell, Row};
 use lattice_core::ids::NodeId;
 use lattice_core::value::Value;
+use lattice_engine::algebra::GuardParams;
 use lattice_schema::entities::{ActorClass, Grant, GrantTarget};
 use lattice_schema::key::Key;
 use lattice_schema::txn::SchemaOp;
@@ -26,14 +27,15 @@ pub enum Command {
     },
     /// `DELETE_NODE {node, cascade}`.
     DeleteNode { node: NodeId, cascade: bool },
-    /// `LINK {src, dst, kind, params}`. `guard` = GUARD `(sigma, tau)`; other
-    /// kinds carry their params in `aux` (v1 command surface).
+    /// `LINK {src, dst, kind, params}`. `guard` = a GUARD edge's params —
+    /// σ, τ, an optional lag from arming and an optional predicate on the
+    /// source (SPEC-01 §19 DEC-13); other kinds carry their params in `aux`.
     Link {
         src: NodeId,
         dst: NodeId,
         kind: u8,
         aux: u32,
-        guard: Option<(Key, Key)>,
+        guard: Option<GuardParams>,
     },
     /// `UNLINK {edge}`.
     Unlink { edge: u64 },

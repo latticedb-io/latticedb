@@ -116,10 +116,10 @@ plus a `.checkpoint` — from memory).
 | 47 | ED-36 | T-501 | the whole host config is parsed and read by nothing; three `storage` keys can have no effect in v1 | RECORDED 2026-11-29 — T-316 wires the kernel limits; the rest lands with its task |
 | 48 | ED-37 | T-322 | a database directory has no single-writer lock — two opens corrupt the journal | RECORDED 2026-11-29 — FIXED in T-322 (kernel-held `LOCK`, ARCH §4) |
 | 54 | SQ-60 | T-318, T-324 | engine-fired transitions execute no effects — state motion only | DECIDED 2026-11-30 — SPEC-01 §19 DEC-11: effects apply to every firing; implement T-324 (after T-318) |
-| 55 | SQ-61 | T-318 | a GUARD edge's `lag_ms` / `deadline_ms` / `predicate` have no kernel surface | DECIDED 2026-11-30 — SPEC-01 §19 DEC-13: `{sigma, tau, lag_ms?, predicate?}`, the lag from arming, `deadline_ms` removed; implement T-325 (staged: the predicate first) |
+| 55 | SQ-61 | T-318 | a GUARD edge's `lag_ms` / `deadline_ms` / `predicate` have no kernel surface | DECIDED 2026-11-30 — SPEC-01 §19 DEC-13; IMPLEMENTED in T-325 the same day |
 | 56 | ED-38 | T-317 review | three defects on the engine's timer path, hidden while journal time never moved | FIXED in T-317 |
 | 57 | ED-39 | T-317 review | a guard on a τ with a lag poisoned the kernel; a lag elapsing was no evaluation point | FIXED in T-317 (SPEC-01 §19 DEC-12) |
-| 58 | ED-40 | T-318 | two GUARD edges with the same σ between one source and target — only the first is ever fired | RECORDED 2026-11-30 (verified) — fix in T-325: every matching edge is evaluated |
+| 58 | ED-40 | T-318 | two GUARD edges with the same σ between one source and target — only the first is ever fired | FIXED in T-325 — every matching edge is evaluated, each with its own lag |
 | 59 | SQ-62 | M4 (the Kotlin SDK) | where the SDKs live — one repository or one each | DECIDED 2026-11-30 — (b): the Rust workspace stays, one repository per non-Rust SDK, the contract produced here (ARCHITECTURE §3) |
 
 
@@ -929,7 +929,13 @@ catalog only. T-313 rebuilds guard params at open by scanning the full journal f
 truncated. Timers/time: SQ-09. A durable home (snapshot field or DEC) is still needed.
 **2026-11-30 (T-317):** `logical_us` and every cell's `written_us` are now rebuilt at
 open from the journal's `ADVANCE_TIME` records, by the same full-journal scan; only the
-timer wheel is still outside every durable form.
+timer wheel is still outside every durable form. **T-325's interim rule
+(2026-11-30):** a GUARD edge's arming moment is machine-local state too. Without a
+checkpoint replay reproduces it exactly (the records re-evaluate in order); after a
+checkpoint and a reopen the restored edge counts its lag from the OPEN — the side that
+never fires early (`EngineState::settle_restored_guards`). A durable home for the wheel
+and the arming moments — a snapshot field or a journal record — is still the owner's
+decision.
 
 **ED-16 · Journal horizon cannot advance · found T-313 · M5.** `recover()` starts at LSN 1
 and fails with `LsnGap` if early segments are missing, so the kernel never retires
@@ -1360,6 +1366,15 @@ the one part of §10 that cannot be had any other way — the predicate. (a) is 
 shape the day someone needs "wait N after σ, not after the target's state entry", and
 that DEC should then also define the edge's deadline.
 
+**IMPLEMENTED 2026-11-30 (T-325).** `GuardParams {sigma, tau, lag_ms?, predicate?}`
+rides `Command::Link`, record layout 3 (a flags byte after `(sigma, tau)`; records
+written before it still decode), the CLI (`--guard s,t[,lag=ms][,predicate=rule]`) and
+the engine (`GuardState {source, params, armed_us}`; `evaluate_guard` per edge; a
+`GuardLag` marker on the wheel; `BLOCKERS`: `pending_guard` with the rule, `lag_pending`
+with the edge's lag). Both examples below are kernel tests now
+(`crates/lattice-tx/tests/guard_params.rs`, 9; `lattice-engine` timer_sgt9 +1; records
+golden; CLI acceptance +1).
+
 **Two worked examples, run on the kernel for today's behaviour (2026-11-30).** The
 owner asked what each option does in practice. "Today" below is verified by a scratch
 run (not committed — the behaviour it pins is what SQ-61 changes); (a) and (b) are by
@@ -1462,7 +1477,10 @@ kernel test, and recorded in `docs/MODEL.md` §11.
 
 **ED-39 · A guard on a transition with a lag poisoned the kernel, and a lag elapsing was no evaluation point · found T-317 · FIXED in T-317 (SPEC-01 §19 DEC-12).** STATE.md asked T-317's lag path to honour DEC-10's arming rule, and no test covered a guard onto a τ that carries `timing.lag_ms`. Probed: `LINK` of such a GUARD while the lag had not elapsed failed with "kernel invariant broken: propagation failed: … lag 100ms not elapsed" and poisoned the database — `fire_guard_if_armed` mapped every dispatch error but `RequirementsUnmet` and `StateMismatch` onto a propagation error, and the kernel treats one as a post-sequencing fault. Had the link succeeded, the guard would never have fired either: DEC-10's evaluation points are the edge, the source's motion and cell writes — not time — so nothing re-evaluated the guard when its lag elapsed. Both fixed: a lag-blocked guard is armed and waits (`BLOCKERS`: `lag_pending` with what remains), and the `ADVANCE_TIME` unit that pops a lag marker puts the node on the worklist as `Dirty::Lag`, which re-evaluates the guards pointing at it — live and replay alike. Test: `guard_arming::a_guard_fired_transition_respects_its_lag_and_fires_when_the_lag_elapses` (four mutations killed). Before T-317 nothing could hit it twice over: `logical_us` never moved, so a lag never elapsed.
 
-**ED-40 · Two GUARD edges with the same σ between one source and target — only the first is ever fired · found on the SQ-61 worked examples 2026-11-30 · for T-325 (DEC-13).** `Machine::guard_tau_for` walks the source's outgoing GUARD edges and returns the τ of the FIRST edge whose σ equals the source's current state; `fire_guard_if_armed` fires that one and never looks at the next. Verified: "catch, then wait" on a project — one guard into a `cooling` state, a second onto the same σ with a 3-day lag — left it in `cooling` thirty days later, while the same lagged τ behind ONE guard fires on time (`guard_arming`). No test covered a pair with two guards. A defect, not a reading: DEC-10 evaluates every edge. T-325 evaluates every matching edge, each with its own lag.
+**ED-40 · Two GUARD edges with the same σ between one source and target — only the first is ever fired · found on the SQ-61 worked examples 2026-11-30 · for T-325 (DEC-13).** `Machine::guard_tau_for` walks the source's outgoing GUARD edges and returns the τ of the FIRST edge whose σ equals the source's current state; `fire_guard_if_armed` fires that one and never looks at the next. Verified: "catch, then wait" on a project — one guard into a `cooling` state, a second onto the same σ with a 3-day lag — left it in `cooling` thirty days later, while the same lagged τ behind ONE guard fires on time (`guard_arming`). No test covered a pair with two guards. A defect, not a reading: DEC-10 evaluates every edge. T-325 evaluates every matching edge, each with its own lag. **FIXED in T-325
+(2026-11-30):** `Machine::guard_edges(source, target)` and `evaluate_guard` per edge;
+test `guard_params::ed_40_two_guards_on_one_pair_are_both_evaluated` (the catch-then-wait
+project now reaches `running` on time).
 
 **SQ-62 · Where the SDKs live — one repository, or one each · the owner's question 2026-11-30 · DECIDED the same day (owner: agreed with the recommendation): (b) — which ARCHITECTURE §3 already said; the shared contract is now named there.** The question and the reasoning: Facts: the product is one Rust workspace today (kernel, Host, CLI, wire, pooler, admin); the Kotlin SDK is M4 (SQ-40); the wire protocol is versioned apart from the product (SPEC-02 §3; `docs/VERSIONING.md` §3); an SDK is published to its language's channel (Maven Central, npm, PyPI) on its own cadence. Options: (a) everything in one repository; (b) the Rust workspace stays, each non-Rust SDK gets its own repository, and the CONTRACT is shared — the specs, a machine-readable frame schema and the conformance suite, produced here and consumed there; (c) one separate repository for all the SDKs. How it is usually done: databases keep the server — and sometimes one reference driver — in the main repository and the other drivers in their own, tied together by a shared driver-conformance suite; a company with a monorepo practice keeps SDKs as directories. Recommendation: (b). An SDK versions against the WIRE protocol, not the product; its toolchain, CI, release channel and issue tracker are its own; the core repository stays Rust-only; an SDK contributor never clones the database. A Rust client, if ever, is the exception — same toolchain, a workspace crate. The cost of (b) is coordination on a protocol change, and the wire version rule ("same major, client minor ≤ server minor") plus the conformance suite are what pay it. When decided: wording in ARCHITECTURE §2 and §13.
 

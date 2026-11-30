@@ -6,6 +6,7 @@
 use lattice_core::arrays::GraphArrays;
 use lattice_core::ids::{NodeId, NodeIdSpace};
 use lattice_core::value::Value;
+use lattice_engine::algebra::GuardParams;
 use lattice_engine::blockers::Blocker;
 use lattice_engine::dispatch::{Machine, kinds};
 use lattice_schema::catalog::Catalog;
@@ -194,7 +195,7 @@ fn blockers_name_all_blockers_precisely_then_empty() {
 
     // - guard source: must reach `failed` to arm close.
     let g = m.arrays.add_root(tc.into(), tc).expect("guard source");
-    m.add_guard_edge(g, t, &key("failed"), &key("close"))
+    m.add_guard_edge(g, t, &GuardParams::new(key("failed"), key("close")))
         .expect("guard edge");
     // - inhibit source: active while not in a success terminal.
     let i = m.arrays.add_root(tc.into(), tc).expect("inhibit source");

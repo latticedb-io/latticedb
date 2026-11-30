@@ -29,6 +29,7 @@
 //! never creates the vertex twice.
 
 use lattice_core::value::Value;
+use lattice_engine::algebra::GuardParams;
 use lattice_schema::entities::{ActorClass, Grant, GrantTarget};
 use lattice_schema::key::Key;
 use lattice_schema::txn::SchemaOp;
@@ -73,8 +74,12 @@ pub enum RecordData {
         dst: u32,
         kind: u8,
         aux: u32,
-        /// GUARD params `(sigma, tau)`.
-        guard: Option<(Key, Key)>,
+        /// GUARD params (SPEC-01 §10 as read by DEC-13). Layout: after the
+        /// `(sigma, tau)` keys, one flags byte — bit 0 a lag, bit 1 a
+        /// predicate — then the fields it names. A record that ends after
+        /// `tau` was written before the flags byte existed: no lag, no
+        /// predicate.
+        guard: Option<GuardParams>,
     },
     DelEdge {
         edge: u64,
@@ -187,10 +192,24 @@ impl Record {
                 out.extend_from_slice(&aux.to_le_bytes());
                 match guard {
                     None => out.push(0),
-                    Some((sigma, tau)) => {
+                    Some(g) => {
                         out.push(1);
-                        put_key(&mut out, sigma);
-                        put_key(&mut out, tau);
+                        put_key(&mut out, &g.sigma);
+                        put_key(&mut out, &g.tau);
+                        let mut flags = 0u8;
+                        if g.lag_ms.is_some() {
+                            flags |= 0b01;
+                        }
+                        if g.predicate.is_some() {
+                            flags |= 0b10;
+                        }
+                        out.push(flags);
+                        if let Some(lag) = g.lag_ms {
+                            out.extend_from_slice(&lag.to_le_bytes());
+                        }
+                        if let Some(rule) = &g.predicate {
+                            put_key(&mut out, rule);
+                        }
                     }
                 }
             }
@@ -297,7 +316,26 @@ impl Record {
                 let aux = r.u32()?;
                 let guard = match r.u8()? {
                     0 => None,
-                    1 => Some((r.key()?, r.key()?)),
+                    1 => {
+                        let sigma = r.key()?;
+                        let tau = r.key()?;
+                        // Before T-325 the payload ended after `tau`.
+                        let flags = if r.finished() { 0 } else { r.u8()? };
+                        if flags & !0b11 != 0 {
+                            return Err(RecordError::BadTag {
+                                field: "guard flags",
+                                tag: flags,
+                            });
+                        }
+                        let lag_ms = (flags & 0b01 != 0).then(|| r.u64()).transpose()?;
+                        let predicate = (flags & 0b10 != 0).then(|| r.key()).transpose()?;
+                        Some(GuardParams {
+                            sigma,
+                            tau,
+                            lag_ms,
+                            predicate,
+                        })
+                    }
                     other => {
                         return Err(RecordError::BadTag {
                             field: "guard",
@@ -605,6 +643,11 @@ impl Reader<'_> {
             });
         }
         Ok(value)
+    }
+
+    /// True when every byte is consumed.
+    fn finished(&self) -> bool {
+        self.pos == self.data.len()
     }
 
     fn done(&self) -> Result<(), RecordError> {
