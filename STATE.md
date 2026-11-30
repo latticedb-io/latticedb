@@ -101,7 +101,11 @@ entry + the owning spec + `docs/MODEL.md`.
 
 ## Next (in order = TASKS.md M3 ID order, two exceptions)
 
-1. **T-323 access-control research** is next (T-317 is in review); then **T-318**
+1. **T-323 access-control research** — paper written 2026-11-30
+   (`docs/ACCESS-CONTROL.md`, in review): subtree-covering grants over
+   Database / Graph / Node, roles union, ceiling ∩ grants, `AUTHZ` record (D6),
+   nine decisions D1–D9 for the owner. T-318's authorization half waits on them;
+   its other halves, T-325, T-324 and T-321 do not. Then **T-318**
    (R11 scope checks + grants — its authorization half waits on T-323's DEC;
    `children_state` aggregation; cross-graph dependency edges), then **T-324**
    (DEC-11: effects on engine-fired transitions — proposed row, placement to confirm).

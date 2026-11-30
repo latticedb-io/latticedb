@@ -110,7 +110,7 @@ plus a `.checkpoint` — from memory).
 | 46 | SQ-55 | T-316 | the CLI's textual grammar (value literals, rows, schema-op lines) has no definition | DECIDED 2026-11-29, with SQ-31 — type-directed literals resolved against the catalog; one code-owned parser, golden-tested (SPEC-02 §12.16) |
 | 49 | SQ-56 | T-316 review | `schema plan` numbers planned steps, a set is two — not file lines | RECORDED 2026-11-30 — recommendation (a): keep, documented in `docs/CLI.md` |
 | 50 | SQ-25 | T-316 review | the §9.14 readings — "temporal" = a Timestamp / Duration attribute; bool has no frame stage | CONFIRMED by the owner 2026-11-30 |
-| 51 | SQ-57 | T-318 | the grant model over the containment tree — graph, subtree, node — and its edge cases are not written down | RESEARCH T-323 (owner request 2026-11-30) — options paper + recommendation in `docs/ACCESS-CONTROL.md`, before T-318's authorization half |
+| 51 | SQ-57 | T-318 | the grant model over the containment tree — graph, subtree, node — and its edge cases are not written down | PAPER WRITTEN 2026-11-30 — `docs/ACCESS-CONTROL.md`: subtree-covering grants recommended; decisions D1–D9 (§9) await the owner, then T-318's authorization half |
 | 52 | SQ-58 | T-317 review | no op edits a set's members, and no command deletes a cell — so an attribute that ever joined a set can never be removed | DECIDED 2026-11-30 — SPEC-01 §19 DEC-15: a schema update never deletes data; (a) for v1; v2 lifecycle ED-41 |
 | 53 | SQ-59 | T-317 review | SGT-13.1 names a code the §7 registry does not have (`NON_MONOTONE_PREDICATE`) | DECIDED 2026-11-30 — SPEC-01 §19 DEC-14; the row is corrected in place |
 | 47 | ED-36 | T-501 | the whole host config is parsed and read by nothing; three `storage` keys can have no effect in v1 | RECORDED 2026-11-29 — T-316 wires the kernel limits; the rest lands with its task |
@@ -361,7 +361,11 @@ reject a non-conforming payload with `SCHEMA` at the check step.
 owner decision still required for the record.** P9 / SPEC-01 §14: "every allow/deny decision
 lands in the journal". SPEC-03 §6 has `GRANT` / `REVOKE` records but no record type for a
 decision. Recommendation: one DEC adding an `AUTHZ` journal record (subject, scope,
-target, decision, LSN). — The rest of this entry is DONE: the logging facility
+target, decision, LSN). **Proposed in detail 2026-11-30 (`docs/ACCESS-CONTROL.md`
+§5.6, decision D6):** allow = one `AUTHZ` record in the unit it authorized; deny = a
+unit of one `AUTHZ`; trusted subjects write none; replay skips it. Found while
+writing it: only `ACTION` records carry a subject today, so an allow cannot ride on
+existing records. — The rest of this entry is DONE: the logging facility
 (`tracing`, structured JSON events, channels, `security` audit channel with an `info`
 floor, no-secrets law) is designed in ARCHITECTURE §12.1 and implemented (`latticedb::logging`,
 events on `kernel` / `storage` / `security`); post-v1 items are ED-31.
@@ -1139,8 +1143,10 @@ view-irrelevant, so a new op kind (DEC-07/08) can never go stale by omission. Ne
 op-by-op whitelist of the relevant ones: stale-by-default is the safe direction.
 
 **SQ-57 · Access control: grants on a graph, a subtree, a node — the model and
-its edge cases · owner request 2026-11-30 · RESEARCH T-323, decision before
-T-318's authorization half.** The owner's ask: "something similar with grant on
+its edge cases · owner request 2026-11-30 · PAPER WRITTEN the same day
+(`docs/ACCESS-CONTROL.md`): three options, the subtree-covering model recommended,
+the case table and the prior art the task asked for; decisions D1–D9 proposed in its
+§9 and awaiting the owner before T-318's authorization half.** The owner's ask: "something similar with grant on
 graph/subgraph (like grant on table) … it should be simple but care about every
 case", because the database has a composition forest and other entities.
 
