@@ -76,6 +76,10 @@ pub struct KernelLimits {
     /// Largest journal record the kernel admits (`storage.max_record_bytes`);
     /// never above the format constant `MAX_RECORD_BYTES`.
     pub journal_max_record_bytes: u64,
+    /// Journal bytes appended since the last checkpoint that trigger the
+    /// next one (`storage.checkpoint_journal_bytes`); 0 = explicit only
+    /// (SPEC-03 §9.13).
+    pub checkpoint_journal_bytes: u64,
 }
 
 /// A microsecond clock the Host injects — for EPHEMERAL session state only
@@ -230,6 +234,12 @@ pub struct Kernel {
     /// The single-writer lock (ARCHITECTURE §4): an exclusive advisory lock
     /// on `<dir>/LOCK`, held as long as this kernel lives.
     writer_lock: File,
+    /// Journal bytes appended since the last checkpoint — the automatic
+    /// checkpoint's measure (SPEC-03 §9.13).
+    journal_since_checkpoint: u64,
+    /// Checkpoints the trigger ran since open, and the ones it failed to.
+    auto_checkpoints: u64,
+    checkpoint_failures: u64,
 }
 
 fn journal_dir(dir: &Path) -> PathBuf {
@@ -414,6 +424,9 @@ impl Kernel {
             reader_seeks: 0,
             reader_resumes: 0,
             writer_lock,
+            journal_since_checkpoint: 0,
+            auto_checkpoints: 0,
+            checkpoint_failures: 0,
         };
         kernel.manifest.snapshot_id = 1;
         kernel.write_snapshot(1)?;
@@ -470,8 +483,15 @@ impl Kernel {
             reader_seeks: 0,
             reader_resumes: 0,
             writer_lock,
+            journal_since_checkpoint: 0,
+            auto_checkpoints: 0,
+            checkpoint_failures: 0,
         };
         kernel.seed_columns(loaded.parts)?;
+        // The journal a previous checkpoint left behind is the trigger's
+        // starting measure: everything from its segment on.
+        kernel.journal_since_checkpoint =
+            journal::bytes_since(&journal_dir(dir), kernel.manifest.journal_segment)?;
         // SPEC-03 §6: a torn tail is "dropped with warning".
         if report.torn_tail_dropped > 0 {
             tracing::warn!(
@@ -506,8 +526,55 @@ impl Kernel {
 
     /// Checkpoint (SPEC-03 §7): merge-all → `snapshot.v<N+1>` → journal
     /// rotation → MANIFEST swap. One part per `(graph, attribute)` carries
-    /// every live cell; the snapshot carries structure + catalog.
+    /// every live cell; the snapshot carries structure + catalog. This is the
+    /// explicit one; the automatic one is [`Kernel::checkpoint_if_due`].
     pub fn checkpoint(&mut self) -> Result<CheckpointReport, TxError> {
+        let report = self.run_checkpoint("explicit")?;
+        self.journal_since_checkpoint = 0;
+        Ok(report)
+    }
+
+    /// Journal bytes appended since the last checkpoint (SPEC-03 §9.13).
+    pub fn journal_bytes_since_checkpoint(&self) -> u64 {
+        self.journal_since_checkpoint
+    }
+
+    /// Checkpoints the trigger ran, and failed to run, since open.
+    pub fn auto_checkpoints(&self) -> (u64, u64) {
+        (self.auto_checkpoints, self.checkpoint_failures)
+    }
+
+    /// The automatic checkpoint (SPEC-03 §9.13): after a committed unit, when
+    /// the journal has grown past `checkpoint_journal_bytes` since the last
+    /// one, synchronous, before the next unit is admitted. The unit that
+    /// triggered it stays committed whatever happens here — a failure is
+    /// logged and counted, never reported as the command's, and the next
+    /// unit retries (the measure still exceeds the trigger).
+    fn checkpoint_if_due(&mut self) {
+        let trigger = self.options.limits.checkpoint_journal_bytes;
+        if trigger == 0 || self.journal_since_checkpoint <= trigger {
+            return;
+        }
+        match self.run_checkpoint("journal_bytes") {
+            Ok(_) => {
+                self.journal_since_checkpoint = 0;
+                self.auto_checkpoints += 1;
+            }
+            Err(e) => {
+                self.checkpoint_failures += 1;
+                tracing::error!(
+                    target: "latticedb::kernel",
+                    event = "kernel.checkpoint_failed",
+                    database_id = self.database_id,
+                    reason = "journal_bytes",
+                    since_bytes = self.journal_since_checkpoint,
+                    error = %e
+                );
+            }
+        }
+    }
+
+    fn run_checkpoint(&mut self, reason: &'static str) -> Result<CheckpointReport, TxError> {
         if let Some(reason) = &self.poisoned {
             return Err(invariant(format!("kernel is poisoned ({reason})")));
         }
@@ -542,6 +609,7 @@ impl Kernel {
             target: "latticedb::kernel",
             event = "kernel.checkpoint",
             database_id = self.database_id,
+            reason,
             generation,
             snapshot_id,
             parts = self.manifest.parts.len(),
@@ -809,7 +877,9 @@ impl Kernel {
         // The txn id is the LSN of its BEGIN frame: unique, monotone,
         // deterministic — no separate id space to persist.
         let txn_id = self.journal.next_lsn();
+        let appended_before = self.journal.appended_bytes();
         let lsns = self.journal.write_txn(txn_id, &frames)?;
+        self.journal_since_checkpoint += self.journal.appended_bytes() - appended_before;
         let rebuilds = self.state.indices().rebuilds();
         let applied = apply_unit(&mut self.state, &records, &lsns.records);
         if let Err(e) = applied {
@@ -822,6 +892,7 @@ impl Kernel {
             return Err(self.poison(e));
         }
         self.state.write_seq += 1;
+        self.checkpoint_if_due();
         Ok(lsns)
     }
 

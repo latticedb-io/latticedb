@@ -311,7 +311,7 @@ development. Consumers filter on `event`, never on message text.
 
 | Channel (`latticedb::…`) | Carries | Examples |
 |---|---|---|
-| `kernel` | database lifecycle | `kernel.created`, `kernel.opened` (generation, last LSN, txns replayed, index rebuilds), `kernel.checkpoint`, `kernel.poisoned`, `kernel.index_rebuilt` (reason, views, entries — SGT-12.2) |
+| `kernel` | database lifecycle | `kernel.created`, `kernel.opened` (generation, last LSN, txns replayed, index rebuilds), `kernel.checkpoint` (reason: `explicit` \| `journal_bytes` — SPEC-03 §9.13), `kernel.checkpoint_failed` (reason, bytes, error — the command that triggered it stays committed), `kernel.poisoned`, `kernel.index_rebuilt` (reason, views, entries — SGT-12.2) |
 | `storage` | durability events | `storage.torn_tail_dropped`, later `storage.part_rebuilt`, `storage.manifest_swapped` |
 | `session` | session lifecycle (T-319) | `session.opened`, `session.closed`, `session.expired` |
 | `security` | **audit channel** | `security.auth_failed`, `security.auth_succeeded`, `security.cooldown_active`, `security.cancel_foreign_secret`, `security.subject_created`, `security.subject_password_changed`, `security.subject_dropped` (SPEC-02 §12.15) |

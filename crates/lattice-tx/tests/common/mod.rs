@@ -39,6 +39,7 @@ pub fn limits() -> KernelLimits {
         reader_grace_secs: 0,
         node_read_preview_cells: 4,
         journal_max_record_bytes: lattice_storage::journal::MAX_RECORD_BYTES,
+        checkpoint_journal_bytes: 0,
     }
 }
 

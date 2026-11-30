@@ -455,6 +455,22 @@ pub struct JournalWriter {
     max_record_bytes: u64,
     next_lsn: u64,
     open_txns: BTreeMap<u64, u64>, // txn_id -> first_lsn
+    /// Bytes this writer has appended since it was opened — the live half of
+    /// "journal bytes since the last checkpoint" (SPEC-03 §9.13).
+    appended_bytes: u64,
+}
+
+/// Bytes of every segment numbered `from_segment` or higher: the journal a
+/// checkpoint that started segment `from_segment` left behind
+/// (SPEC-03 §9.13 — the measure of the automatic checkpoint).
+pub fn bytes_since(dir: &Path, from_segment: u32) -> Result<u64, JournalError> {
+    let mut total = 0;
+    for segment in list_segments(dir)? {
+        if segment >= from_segment {
+            total += fs::metadata(segment_path(dir, segment))?.len();
+        }
+    }
+    Ok(total)
 }
 
 impl JournalWriter {
@@ -480,6 +496,7 @@ impl JournalWriter {
             max_record_bytes: MAX_RECORD_BYTES,
             next_lsn: 1,
             open_txns: BTreeMap::new(),
+            appended_bytes: 0,
         })
     }
 
@@ -514,6 +531,7 @@ impl JournalWriter {
             max_record_bytes: MAX_RECORD_BYTES,
             next_lsn: info.last_lsn + 1,
             open_txns: BTreeMap::new(),
+            appended_bytes: 0,
         };
         Ok((writer, info))
     }
@@ -538,6 +556,11 @@ impl JournalWriter {
 
     pub fn next_lsn(&self) -> u64 {
         self.next_lsn
+    }
+
+    /// Bytes appended since this writer was opened.
+    pub fn appended_bytes(&self) -> u64 {
+        self.appended_bytes
     }
 
     fn rotate_if_needed(&mut self, incoming: u64) -> Result<(), JournalError> {
@@ -569,6 +592,7 @@ impl JournalWriter {
         self.rotate_if_needed(f.len() as u64)?;
         self.file.write_all(&f)?;
         self.segment_bytes += f.len() as u64;
+        self.appended_bytes += f.len() as u64;
         self.next_lsn += 1;
         Ok(lsn)
     }

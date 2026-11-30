@@ -3,8 +3,7 @@
 //! explicitly; the Host derives them from its config").
 //!
 //! The one place a `HostConfig` becomes a [`KernelOptions`]. The cursor
-//! window, the checkpoint trigger and the codec parameters join as their
-//! readers land in the kernel (T-316).
+//! window and the codec parameters join as their readers land (T-316).
 
 use crate::config::HostConfig;
 use lattice_tx::{KernelLimits, KernelOptions};
@@ -23,6 +22,7 @@ pub fn kernel_options(config: &HostConfig, clock: lattice_tx::Clock) -> KernelOp
             reader_grace_secs: storage.reader_grace_s,
             node_read_preview_cells: engine.node_read_preview_cells as usize,
             journal_max_record_bytes: storage.journal_max_record_bytes,
+            checkpoint_journal_bytes: storage.checkpoint_journal_bytes,
         },
         cursor_idle_ttl_us: network.cursor_idle_ttl_s.saturating_mul(1_000_000),
         clock,
