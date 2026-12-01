@@ -122,8 +122,22 @@ and, where a contract decision is involved, its DEC.
   data-plane listener runs one thread per connection; the model becomes a host
   configuration when an async one exists — the trigger is a profile's session
   target or QUIC. Amends §12.8, ARCHITECTURE §3/§8 and the MANIFEST.
-  Tests: `latticedb` serve, 28 over real sockets; `lattice-wire` registry_golden,
-  5; 41 mutations killed.
+  Tests: `latticedb` serve over real sockets; `lattice-wire` registry_golden.
+- **The Host listener serves several databases** — one kernel thread each —
+  and HELLO's key picks one (`serve_many`, `ServeHandle::shutdown_all`,
+  `ServeHandle::advance_time` for the Host clock). **The kernel wakes an
+  idle connection** the moment it pushes events for it (a wakeup pipe);
+  delivery no longer waits for the client's next request or a keepalive
+  tick. **New host parameters:** `network.listen_uds`, `network.listen_tcp`
+  (empty = none), `network.session_target` (SPEC-02 §12.26), in every
+  profile; the configured `listen_backlog` is applied to both listeners.
+- **A frame that paused inside itself past the keepalive interval desynced
+  the stream** (ED-50): the read timed out mid-frame, the partial bytes were
+  dropped and the rest was read as a new frame. A begun frame now has the
+  keepalive budget — interval × misses — to complete and is never cut by a
+  tick; past the budget the connection ends.
+  Tests: `latticedb` serve, 32; `lattice-wire` registry_golden, 5; 45
+  mutations killed.
 
 ### Changed
 

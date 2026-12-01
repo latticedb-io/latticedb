@@ -1,8 +1,9 @@
-//! The Host listener (SPEC-02 §1–§6, §9; §12.19–§12.24): the UDS and TCP
-//! data planes, the handshake, authentication and the session loop, over the
-//! assembled kernel. One kernel thread owns the database while the listener
-//! runs — every request crosses a bounded queue to it and every reply comes
-//! back on the request's own channel; one thread per connection does framing,
+//! The Host listener (SPEC-02 §1–§6, §9; §12.19–§12.24; §12.26): the UDS
+//! and TCP data planes, the handshake, authentication and the session loop,
+//! over the assembled kernel. The Host serves one or more databases — one
+//! kernel thread each, its journal, its sequencer, its sessions — and every
+//! request crosses a bounded queue to its database's thread and comes back
+//! on the request's own channel; one thread per connection does framing,
 //! credit, keepalive and the handshake. No async runtime is in the
 //! workspace: ARCHITECTURE §8's async session tasks are threads until the
 //! SQ-65 trigger (SPEC-02 §12.24) — a profile's session target, or QUIC.
@@ -13,12 +14,15 @@
 //! the §7 write commands the provisional value codec covers (ED-18);
 //! WATCH_SUB / WATCH_UNSUB with EVENT pushes — each subscriber's queue is
 //! the listener's own, bounded by its credit (§12.21), filled by the kernel
-//! thread after every committed unit and at subscription, drained by its
-//! connection after every reply and at every keepalive tick; RESUME: a
-//! connection that ends without BYE leaves its session resumable by its
-//! token for the TTL, a reconnect that offers the token between PARAMS and
-//! AUTH gets it back once AUTH admits the connection — the same session id,
-//! a fresh token, its watches rewound to what the connection sent.
+//! thread after every committed unit and at subscription, and the kernel
+//! wakes the connection's pipe whenever it pushes: an idle connection gets
+//! its events at once, inside any keepalive interval. RESUME: a connection
+//! that ends without BYE leaves its session resumable by its token for the
+//! TTL, a reconnect that offers the token between PARAMS and AUTH gets it
+//! back once AUTH admits the connection — the same session id, a fresh
+//! token, its watches rewound to what the connection sent. The Host clock
+//! calls [`ServeHandle::advance_time`] — journal time moves on the
+//! database's own kernel thread (SPEC-03 §9.12).
 //! Authentication: `uds_peer` (the kernel's credentials → the host map) and
 //! the two-step `scram_sha_256`; `trust` is library mode only and refused on
 //! the wire. Refused by name until their own slices: reads over the wire
@@ -61,7 +65,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub enum ServeError {
@@ -96,8 +100,11 @@ pub fn os_session_secret() -> Result<[u8; 32], String> {
 pub struct ServeOptions {
     pub uds_path: PathBuf,
     pub tcp: Option<SocketAddr>,
-    /// The database this Host serves (the policy table matches on it).
+    /// The database [`serve`] serves — the key HELLO names (the policy table
+    /// matches on it). [`serve_many`] takes its keys from the databases.
     pub database: String,
+    /// The listeners' accept backlog (`network.listen_backlog`).
+    pub listen_backlog: u32,
     /// The host's frame clamp; a client asking for less gets less (WPT-10.1).
     pub max_frame_bytes: u64,
     pub credit_frames: u32,
@@ -114,24 +121,64 @@ pub struct ServeOptions {
     pub secret_fn: SessionSecretFn,
 }
 
-/// A running listener: where it listens and a handle to stop it.
+/// A running listener: where it listens and a handle to stop it. A Host
+/// serves one or more databases — one kernel thread each — and a connection
+/// picks one by the key HELLO names.
 pub struct ServeHandle {
     pub uds_path: PathBuf,
     pub tcp: Option<SocketAddr>,
-    requests: SyncSender<Request>,
-    kernel_rx: Receiver<Kernel>,
+    databases: BTreeMap<String, Arc<Db>>,
+    back: Receiver<(String, Kernel)>,
     stopping: Arc<AtomicBool>,
     /// In `serve`'s order: the UDS acceptor, then the TCP one if any.
     acceptors: Vec<JoinHandle<()>>,
-    kernel_thread: JoinHandle<()>,
+    kernel_threads: Vec<JoinHandle<()>>,
 }
 
 impl ServeHandle {
-    /// Stop the listener and give the kernel back: the sockets close, the
-    /// kernel thread rolls back every open txn and returns the database, and
-    /// open connections end — at once when their next request finds the
-    /// kernel gone, otherwise at their next keepalive tick.
-    pub fn shutdown(mut self) -> Result<Kernel, ServeError> {
+    /// The keys served, in registry order.
+    pub fn keys(&self) -> Vec<String> {
+        self.databases.keys().cloned().collect()
+    }
+
+    /// `Kernel::advance_time` on a served database, through its kernel
+    /// thread — the Host clock loop's call (SPEC-03 §9.12). The subject is
+    /// the Host's: time is a global fact, never a session's private view.
+    pub fn advance_time(&self, database: &str, to_us: u64) -> Result<Reply, ServeError> {
+        let db = self
+            .databases
+            .get(database)
+            .ok_or_else(|| ServeError::Kernel(format!("no database `{database}` is served")))?;
+        let (tx, rx) = sync_channel(1);
+        db.requests
+            .send(Request::AdvanceTime { to_us, reply: tx })
+            .map_err(|_| {
+                ServeError::Kernel(format!("the kernel thread of `{database}` is gone"))
+            })?;
+        rx.recv()
+            .map_err(|_| ServeError::Kernel("no reply".into()))?
+            .map_err(ServeError::Kernel)
+    }
+
+    /// Stop the listener and give the database back — the one served.
+    pub fn shutdown(self) -> Result<Kernel, ServeError> {
+        let mut back = self.shutdown_all()?;
+        if back.len() != 1 {
+            return Err(ServeError::Kernel(format!(
+                "{} databases are served; use shutdown_all",
+                back.len()
+            )));
+        }
+        back.pop()
+            .map(|(_, kernel)| kernel)
+            .ok_or_else(|| ServeError::Kernel("no database came back".into()))
+    }
+
+    /// Stop the listener and give every database back, by key: the sockets
+    /// close, each kernel thread rolls back its open txns and returns its
+    /// database, and open connections end — at once when their next request
+    /// finds the kernel gone, otherwise at their next keepalive tick.
+    pub fn shutdown_all(mut self) -> Result<Vec<(String, Kernel)>, ServeError> {
         self.stopping.store(true, Ordering::SeqCst);
         // Wake each acceptor with a connection to the listener's own socket:
         // it sees `stopping` and ends without serving the wake-up.
@@ -140,7 +187,10 @@ impl ServeHandle {
         if let Some(addr) = tcp_addr {
             woken.push(TcpStream::connect(addr).is_ok());
         }
-        let _ = self.requests.send(Request::Shutdown);
+        let count = self.databases.len();
+        for db in self.databases.values() {
+            let _ = db.requests.send(Request::Shutdown);
+        }
         for (thread, awake) in self.acceptors.drain(..).zip(woken) {
             if awake {
                 let _ = thread.join();
@@ -153,13 +203,26 @@ impl ServeHandle {
             }
         }
         let _ = std::fs::remove_file(&self.uds_path);
-        self.kernel_thread
-            .join()
-            .map_err(|_| ServeError::Kernel("the kernel thread panicked".into()))?;
-        self.kernel_rx
-            .recv()
-            .map_err(|_| ServeError::Kernel("the kernel thread did not return the kernel".into()))
+        for thread in self.kernel_threads.drain(..) {
+            thread
+                .join()
+                .map_err(|_| ServeError::Kernel("a kernel thread panicked".into()))?;
+        }
+        let mut back = Vec::with_capacity(count);
+        for _ in 0..count {
+            back.push(self.back.recv().map_err(|_| {
+                ServeError::Kernel("a kernel thread did not return its database".into())
+            })?);
+        }
+        back.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(back)
     }
+}
+
+/// One served database's line to its kernel thread.
+struct Db {
+    key: String,
+    requests: SyncSender<Request>,
 }
 
 enum Request {
@@ -228,16 +291,44 @@ enum Request {
     Drop {
         session: u64,
     },
+    /// The Host clock loop's tick (SPEC-03 §9.12): journal time advances to
+    /// `to_us` under the Host's own subject.
+    AdvanceTime {
+        to_us: u64,
+        reply: SyncSender<Result<Reply, String>>,
+    },
     Shutdown,
 }
 
-/// Start the listener: the kernel moves to its own thread and comes back
-/// with [`ServeHandle::shutdown`].
+/// A database the Host serves: the key HELLO names and its open kernel.
+pub struct Served {
+    pub key: String,
+    pub kernel: Kernel,
+}
+
+/// Start the listener over one database: the kernel moves to its own thread
+/// and comes back with [`ServeHandle::shutdown`].
 pub fn serve(
     kernel: Kernel,
     auth: AuthEngine,
     options: ServeOptions,
 ) -> Result<ServeHandle, ServeError> {
+    let key = options.database.clone();
+    serve_many(vec![Served { key, kernel }], auth, options)
+}
+
+/// Start the listener over several databases: each kernel moves to its own
+/// thread — its journal, its sequencer, its sessions — and every one comes
+/// back with [`ServeHandle::shutdown_all`]. A connection's HELLO names the
+/// database it wants; the policy table and the session cap are the Host's.
+pub fn serve_many(
+    databases: Vec<Served>,
+    auth: AuthEngine,
+    options: ServeOptions,
+) -> Result<ServeHandle, ServeError> {
+    if databases.is_empty() {
+        return Err(ServeError::Kernel("no database to serve".into()));
+    }
     if let Some(parent) = options.uds_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -249,16 +340,43 @@ pub fn serve(
         Some(addr) => Some(TcpListener::bind(addr).map_err(|e| ServeError::Io(e.to_string()))?),
         None => None,
     };
-    let (req_tx, req_rx) = sync_channel::<Request>(options.queue_bound.max(1));
-    let (kernel_tx, kernel_rx) = sync_channel::<Kernel>(1);
+    // The configured backlog, where the platform lets it be set.
+    let backlog = i32::try_from(options.listen_backlog).unwrap_or(i32::MAX);
+    unsafe {
+        libc::listen(uds.as_raw_fd(), backlog);
+        if let Some(listener) = &tcp {
+            libc::listen(listener.as_raw_fd(), backlog);
+        }
+    }
+    // One bounded queue per database, filled before any thread starts.
+    let mut map: BTreeMap<String, Arc<Db>> = BTreeMap::new();
+    let mut receivers = Vec::new();
+    for served in databases {
+        if map.contains_key(&served.key) {
+            return Err(ServeError::Kernel(format!(
+                "database `{}` is listed twice",
+                served.key
+            )));
+        }
+        let (req_tx, req_rx) = sync_channel::<Request>(options.queue_bound.max(1));
+        map.insert(
+            served.key.clone(),
+            Arc::new(Db {
+                key: served.key,
+                requests: req_tx,
+            }),
+        );
+        receivers.push((req_rx, served.kernel));
+    }
+    let (back_tx, back_rx) = sync_channel::<(String, Kernel)>(map.len());
     let stopping = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(Shared {
         auth: Mutex::new(auth),
-        requests: req_tx.clone(),
         options,
         next_session: Mutex::new(1),
         sessions_per_subject: Mutex::new(BTreeMap::new()),
         stopping: Arc::clone(&stopping),
+        databases: map,
     });
     let uds_path = shared.uds_path.clone();
     // Where the TCP acceptor actually listens (port 0 asks for any).
@@ -266,10 +384,16 @@ pub fn serve(
         .as_ref()
         .and_then(|l| l.local_addr().ok())
         .or(shared.tcp);
-    let kernel_thread = spawn("latticedb-kernel", {
-        let shared = Arc::clone(&shared);
-        move || kernel_thread(kernel, req_rx, kernel_tx, shared)
-    })?;
+    let mut kernel_threads = Vec::new();
+    for ((req_rx, kernel), (key, db)) in receivers.into_iter().zip(shared.databases.iter()) {
+        kernel_threads.push(spawn(&format!("latticedb-kernel-{key}"), {
+            let db = Arc::clone(db);
+            let shared = Arc::clone(&shared);
+            let back = back_tx.clone();
+            move || kernel_thread(db, kernel, req_rx, back, shared)
+        })?);
+    }
+    drop(back_tx);
     let mut acceptors = vec![spawn("latticedb-listen-uds", {
         let shared = Arc::clone(&shared);
         move || accept_loop(Acceptor::Uds(uds), shared)
@@ -283,21 +407,33 @@ pub fn serve(
     Ok(ServeHandle {
         uds_path,
         tcp: tcp_addr,
-        requests: req_tx,
-        kernel_rx,
+        databases: shared.databases.clone(),
+        back: back_rx,
         stopping,
         acceptors,
-        kernel_thread,
+        kernel_threads,
     })
 }
 
 struct Shared {
     auth: Mutex<AuthEngine>,
-    requests: SyncSender<Request>,
     options: ServeOptions,
     next_session: Mutex<u64>,
     sessions_per_subject: Mutex<BTreeMap<String, u32>>,
     stopping: Arc<AtomicBool>,
+    /// The served databases, by key.
+    databases: BTreeMap<String, Arc<Db>>,
+}
+
+impl Shared {
+    /// The handshake gets the keepalive budget: interval × misses.
+    fn handshake_timeout(&self) -> Duration {
+        Duration::from_millis(
+            self.keepalive_interval_ms
+                .max(1)
+                .saturating_mul(u64::from(self.keepalive_misses.max(1))),
+        )
+    }
 }
 
 impl std::ops::Deref for Shared {
@@ -342,10 +478,11 @@ impl Write for Stream {
 }
 
 impl Stream {
-    fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
+    /// The descriptor `poll(2)` waits on — the socket under the framing.
+    fn fd(&self) -> std::os::unix::io::RawFd {
         match self {
-            Stream::Uds(s) => s.set_read_timeout(d),
-            Stream::Tcp(s) => s.set_read_timeout(d),
+            Stream::Uds(s) => s.as_raw_fd(),
+            Stream::Tcp(s) => s.as_raw_fd(),
         }
     }
 
@@ -488,22 +625,197 @@ fn le_u32(t: &TlvMap, tag: u16) -> Option<u32> {
     Some(u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
 }
 
+/// How a read ended before it had everything.
+enum Wait {
+    Filled,
+    Eof,
+    Idle,
+    Woken,
+    /// A frame had begun and did not complete in its budget.
+    Stalled,
+}
+
+/// Read `buf` whole — the start of a frame. While nothing has arrived the
+/// read waits up to `idle` and then says [`Wait::Idle`] (a keepalive tick),
+/// or [`Wait::Woken`] when the session's pipe fires. From its first byte the
+/// frame has `budget` to complete: a keepalive tick never cuts it — a
+/// partial read is never thrown away, the stream never desyncs — and past
+/// the budget it is [`Wait::Stalled`].
+fn read_exact_wake(
+    stream: &mut Stream,
+    wake: Option<&UnixStream>,
+    buf: &mut [u8],
+    idle: Duration,
+    budget: Duration,
+) -> Result<Wait, std::io::Error> {
+    let started = Instant::now();
+    let mut began: Option<Instant> = None;
+    let mut filled = 0;
+    while filled < buf.len() {
+        let deadline = began.map_or(started + idle, |b| b + budget);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(if filled == 0 {
+                Wait::Idle
+            } else {
+                Wait::Stalled
+            });
+        }
+        let mut fds = [
+            libc::pollfd {
+                fd: stream.fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake.map_or(-1, UnixStream::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `fds` is an array of two initialized pollfd records and
+        // the count matches; `poll` only reads and updates them.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, millis(remaining)) };
+        if ready < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if ready == 0 {
+            continue;
+        }
+        if let (0, Some(mut pipe), true) = (filled, wake, fds[1].revents & libc::POLLIN != 0) {
+            // The kernel pushed events: drain the pipe and say so, at this
+            // frame boundary only.
+            let mut sink = [0u8; 256];
+            while let Ok(n) = pipe.read(&mut sink) {
+                if n < sink.len() {
+                    break;
+                }
+            }
+            return Ok(Wait::Woken);
+        }
+        if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            match stream.read(&mut buf[filled..]) {
+                Ok(0) => return Ok(Wait::Eof),
+                Ok(n) => {
+                    began.get_or_insert_with(Instant::now);
+                    filled += n;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(Wait::Filled)
+}
+
+/// The rest of a frame that has begun: no idle tick, no wake — `deadline`
+/// to complete, then [`Wait::Stalled`].
+fn read_rest(
+    stream: &mut Stream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<Wait, std::io::Error> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(Wait::Stalled);
+        }
+        let mut fds = [libc::pollfd {
+            fd: stream.fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        // SAFETY: one initialized pollfd, count 1.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 1, millis(remaining)) };
+        if ready < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if ready == 0 {
+            continue;
+        }
+        if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            match stream.read(&mut buf[filled..]) {
+                Ok(0) => return Ok(Wait::Eof),
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(Wait::Filled)
+}
+
+/// A duration for `poll(2)`'s milliseconds, saturating at its maximum.
+fn millis(d: Duration) -> libc::c_int {
+    i32::try_from(d.as_millis()).unwrap_or(i32::MAX)
+}
+
 /// Read exactly one frame: the 5-byte header decides the length and the
 /// bound before any body is read (an over-bound frame is refused without
-/// reading its body — the stream is desynced anyway).
-fn read_frame(stream: &mut Stream, max_frame: u64) -> Result<Frame, ReadFault> {
+/// reading its body — the stream is desynced anyway). `idle` is the
+/// keepalive interval between frames; `budget` — the keepalive budget,
+/// interval × misses — is what a begun frame gets to complete.
+fn read_frame(
+    stream: &mut Stream,
+    wake: Option<&UnixStream>,
+    max_frame: u64,
+    idle: Duration,
+    budget: Duration,
+) -> Result<Frame, ReadFault> {
     let mut header = [0u8; HEADER_LEN];
-    stream.read_exact(&mut header).map_err(|e| match e.kind() {
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => ReadFault::Idle,
-        _ => ReadFault::Closed(e.to_string()),
-    })?;
+    match read_exact_wake(stream, wake, &mut header, idle, budget) {
+        Ok(Wait::Filled) => {}
+        Ok(Wait::Eof) => return Err(ReadFault::Closed("the connection ended".into())),
+        Ok(Wait::Idle) => return Err(ReadFault::Idle),
+        Ok(Wait::Woken) => return Err(ReadFault::Woken),
+        Ok(Wait::Stalled) => {
+            return Err(ReadFault::Closed(
+                "a frame began and did not complete in the keepalive budget".into(),
+            ));
+        }
+        Err(e) => return Err(ReadFault::Closed(e.to_string())),
+    }
     let len = check_frame_bound(&header, max_frame)
         .map_err(|e| ReadFault::Refused(frame_code(&e), e.to_string()))?;
     let mut payload = vec![0u8; len as usize];
-    stream
-        .read_exact(&mut payload)
-        .map_err(|e| ReadFault::Closed(e.to_string()))?;
+    match read_rest(stream, &mut payload, Instant::now() + budget) {
+        Ok(Wait::Filled) => {}
+        Ok(Wait::Eof) => return Err(ReadFault::Closed("the frame was cut short".into())),
+        Ok(Wait::Stalled) => {
+            return Err(ReadFault::Closed(
+                "a frame's body did not arrive in the keepalive budget".into(),
+            ));
+        }
+        Ok(Wait::Idle) | Ok(Wait::Woken) => {
+            return Err(ReadFault::Closed("the frame's body did not arrive".into()));
+        }
+        Err(e) => return Err(ReadFault::Closed(e.to_string())),
+    }
     parse_frame(header[0], payload).map_err(|e| ReadFault::Refused(frame_code(&e), e.to_string()))
+}
+
+/// A handshake read: no session yet, so no wakeup pipe to watch — a
+/// `Woken` cannot occur here and is reported as the fault it would be.
+fn read_handshake(
+    stream: &mut Stream,
+    max_frame: u64,
+    timeout: Duration,
+) -> Result<Frame, ReadFault> {
+    read_frame(stream, None, max_frame, timeout, timeout).map_err(|fault| match fault {
+        ReadFault::Woken => ReadFault::Closed("a wake without a wakeup pipe".into()),
+        other => other,
+    })
 }
 
 fn frame_code(e: &FrameError) -> u16 {
@@ -515,9 +827,22 @@ fn frame_code(e: &FrameError) -> u16 {
 
 enum ReadFault {
     Idle,
+    /// The kernel pushed events for this session: drain them, then read on.
+    Woken,
     Closed(String),
     /// Refused before execution: the registry code and the text.
     Refused(u16, String),
+}
+
+impl std::fmt::Display for ReadFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Idle => f.write_str("the read timed out"),
+            Self::Woken => f.write_str("a wake without a wakeup pipe"),
+            Self::Closed(reason) => f.write_str(reason),
+            Self::Refused(_, text) => f.write_str(text),
+        }
+    }
 }
 
 fn send(stream: &mut Stream, frame: &Frame) -> Result<(), String> {
@@ -599,14 +924,29 @@ struct WatchQueue {
     /// Watches the cache could no longer continue: the connection is told
     /// `RESUME_EXPIRED` for each, by name.
     lost: Vec<u64>,
+    /// The write end of the connection's wakeup pipe (nonblocking): a byte
+    /// whenever events arrive for an idle connection.
+    wake: Option<UnixStream>,
 }
 
 impl WatchQueue {
-    fn new(room: usize) -> Self {
+    fn new(room: usize, wake: Option<UnixStream>) -> Self {
         Self {
             events: VecDeque::new(),
             room,
             lost: Vec::new(),
+            wake,
+        }
+    }
+
+    /// Tell the connection something waits for it.
+    fn wake(&mut self) {
+        if let Some(pipe) = self.wake.as_mut()
+            && let Err(e) = pipe.write(&[1])
+            && e.kind() != std::io::ErrorKind::WouldBlock
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            tracing::debug!(target: "latticedb::host", event = "host.wake_failed", reason = %e);
         }
     }
 
@@ -639,20 +979,14 @@ fn serve_connection(
 ) -> Result<(), String> {
     let max_frame = shared.max_frame_bytes;
     // The handshake gets the keepalive budget: interval × misses.
-    let handshake_timeout = Duration::from_millis(
-        shared
-            .keepalive_interval_ms
-            .max(1)
-            .saturating_mul(u64::from(shared.keepalive_misses.max(1))),
-    );
-    stream
-        .set_read_timeout(Some(handshake_timeout))
-        .map_err(|e| e.to_string())?;
+    let handshake_timeout = shared.handshake_timeout();
     // -- HELLO: the version gate, the capabilities, the database.
-    let hello = match read_frame(&mut stream, max_frame) {
+    let hello = match read_handshake(&mut stream, max_frame, handshake_timeout) {
         Ok(f) => f,
         Err(ReadFault::Idle) => return Err("no HELLO in time".into()),
-        Err(ReadFault::Closed(r)) => return Err(r),
+        Err(e @ (ReadFault::Closed(_) | ReadFault::Woken)) => {
+            return Err(e.to_string());
+        }
         Err(ReadFault::Refused(code, text)) => {
             let _ = send(
                 &mut stream,
@@ -686,7 +1020,7 @@ fn serve_connection(
     };
     let request_id = tlv.request_id_value().unwrap_or(0);
     let database = tlv.get_str(DATABASE).unwrap_or("").to_string();
-    if database != shared.database {
+    let Some(db) = shared.databases.get(&database).cloned() else {
         let _ = send(
             &mut stream,
             &Frame::new(
@@ -695,7 +1029,7 @@ fn serve_connection(
             ),
         );
         return Err("unknown database".into());
-    }
+    };
     // The host advertises what it carries: pipelining, watches and resume
     // across connections (§12.23); Arrow waits for T-406.
     let server_caps =
@@ -742,7 +1076,7 @@ fn serve_connection(
     // -- A reconnect offers its token between PARAMS and AUTH; it is
     // evaluated once AUTH has admitted the connection (§5, §12.23).
     let mut offered: Option<String> = None;
-    let mut first = read_handshake_frame(&mut stream, max_frame)?;
+    let mut first = read_handshake_frame(&mut stream, max_frame, handshake_timeout)?;
     if first.frame_type == FrameType::Resume {
         if !negotiated.capabilities.contains(Capabilities::RESUME) {
             let text = "RESUME without the RESUME capability";
@@ -771,7 +1105,7 @@ fn serve_connection(
         match tlv.get(RESUME_TOKEN) {
             Some(token) if token.len() == TOKEN_LEN => {
                 offered = Some(hex(token));
-                first = read_handshake_frame(&mut stream, max_frame)?;
+                first = read_handshake_frame(&mut stream, max_frame, handshake_timeout)?;
             }
             _ => {
                 let _ = send(
@@ -804,13 +1138,12 @@ fn serve_connection(
             Ok(Vec::new())
         }
     };
-    let (queue, resumed, token_bytes) = match &offered {
+    let (queue, wake, resumed, token_bytes) = match &offered {
         Some(token_offered) => {
-            let queue = new_queue(&shared);
+            let (queue, wake) = new_queue(&shared)?;
             let fresh = fresh_token(&shared)?;
             let (tx, rx) = sync_channel(1);
-            shared
-                .requests
+            db.requests
                 .send(Request::Resume {
                     offered: token_offered.clone(),
                     fresh: hex(&fresh),
@@ -821,27 +1154,28 @@ fn serve_connection(
                 })
                 .map_err(|_| "the kernel thread is gone")?;
             match rx.recv() {
-                Ok(Ok(resumed)) => (queue, Some(resumed), fresh),
+                Ok(Ok(resumed)) => (queue, wake, Some(resumed), fresh),
                 Ok(Err(payload)) => {
                     // The session restarts fresh (§5).
                     let _ = send(&mut stream, &Frame::new(FrameType::Error, payload));
                     let fresh = fresh_token(&shared)?;
-                    (new_queue(&shared), None, fresh)
+                    let (queue, wake) = new_queue(&shared)?;
+                    (queue, wake, None, fresh)
                 }
                 Err(_) => return Err("no reply to the resume".into()),
             }
         }
         None => {
             let fresh = fresh_token(&shared)?;
-            (new_queue(&shared), None, fresh)
+            let (queue, wake) = new_queue(&shared)?;
+            (queue, wake, None, fresh)
         }
     };
     let session = match &resumed {
         Some(resumed) => resumed.session,
         None => {
             let (tx, rx) = sync_channel(1);
-            shared
-                .requests
+            db.requests
                 .send(Request::Open {
                     subject,
                     token: hex(&token_bytes),
@@ -864,6 +1198,8 @@ fn serve_connection(
     let line = Line {
         session,
         queue: Arc::clone(&queue),
+        db,
+        wake,
     };
     let (delivery, ended) = match session_loop(
         &mut stream,
@@ -878,7 +1214,7 @@ fn serve_connection(
     };
     // Whatever ended the loop, the kernel thread hears of it: a BYE ends the
     // session; anything else leaves it resumable until its token's TTL.
-    let _ = shared.requests.send(if ended == Ok(true) {
+    let _ = line.db.requests.send(if ended == Ok(true) {
         Request::Drop { session }
     } else {
         Request::Release {
@@ -897,18 +1233,31 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn new_queue(shared: &Shared) -> Arc<Mutex<WatchQueue>> {
-    Arc::new(Mutex::new(WatchQueue::new(
-        shared.credit_frames.max(1) as usize
-    )))
+/// A session's queue with its wakeup pipe: the kernel thread holds the
+/// write end and wakes the connection whenever it pushes events.
+fn new_queue(shared: &Shared) -> Result<(Arc<Mutex<WatchQueue>>, UnixStream), String> {
+    let (wake, tell) = UnixStream::pair().map_err(|e| format!("the session's wakeup pipe: {e}"))?;
+    // A full pipe means a wake is already pending: the kernel thread never
+    // waits on a connection.
+    tell.set_nonblocking(true)
+        .map_err(|e| format!("the session's wakeup pipe: {e}"))?;
+    let room = shared.credit_frames.max(1) as usize;
+    Ok((
+        Arc::new(Mutex::new(WatchQueue::new(room, Some(tell)))),
+        wake,
+    ))
 }
 
 /// The next handshake frame, refused by name when it does not decode.
-fn read_handshake_frame(stream: &mut Stream, max_frame: u64) -> Result<Frame, String> {
-    match read_frame(stream, max_frame) {
+fn read_handshake_frame(
+    stream: &mut Stream,
+    max_frame: u64,
+    timeout: Duration,
+) -> Result<Frame, String> {
+    match read_handshake(stream, max_frame, timeout) {
         Ok(f) => Ok(f),
         Err(ReadFault::Idle) => Err("no AUTH in time".into()),
-        Err(ReadFault::Closed(r)) => Err(r),
+        Err(e @ (ReadFault::Closed(_) | ReadFault::Woken)) => Err(e.to_string()),
         Err(ReadFault::Refused(code, text)) => {
             let _ = send(
                 stream,
@@ -924,6 +1273,11 @@ fn read_handshake_frame(stream: &mut Stream, max_frame: u64) -> Result<Frame, St
 struct Line {
     session: u64,
     queue: Arc<Mutex<WatchQueue>>,
+    /// The database the session belongs to.
+    db: Arc<Db>,
+    /// The read end of the session's wakeup pipe (the kernel holds the
+    /// write end in the queue).
+    wake: UnixStream,
 }
 
 /// What a connection delivered — for the resume it may get (§5): the last
@@ -979,9 +1333,8 @@ fn session_loop(
     send(stream, &Frame::new(FrameType::Ready, ready.encode())).map_err(failed)?;
     let mut outbox = Outbox::new(shared.credit_frames, shared.credit_bytes);
     let mut delivery = Delivery::default();
-    // A resumed session's backlog follows its READY at once.
-    drain_events(stream, line, &mut outbox, &mut delivery.sent).map_err(failed)?;
-    flush(stream, &mut outbox, &mut delivery.sent).map_err(failed)?;
+    // A resumed session's backlog needs no push of its own: the kernel's
+    // wake (a byte already in the pipe) delivers it at the first read.
     let outcome = session_body(
         stream,
         shared,
@@ -1028,11 +1381,14 @@ fn session_body(
 ) -> Result<bool, String> {
     let mut misses = 0u32;
     let interval = Duration::from_millis(shared.keepalive_interval_ms.max(1));
-    stream
-        .set_read_timeout(Some(interval))
-        .map_err(|e| e.to_string())?;
     loop {
-        let frame = match read_frame(stream, max_frame) {
+        let frame = match read_frame(
+            stream,
+            Some(&line.wake),
+            max_frame,
+            interval,
+            shared.handshake_timeout(),
+        ) {
             Ok(f) => f,
             Err(ReadFault::Idle) => {
                 if shared.stopping.load(Ordering::SeqCst) {
@@ -1050,6 +1406,12 @@ fn session_body(
                     send(stream, &f)?;
                 }
                 drain_events(stream, line, outbox, sent)?;
+                continue;
+            }
+            // Events the kernel pushed while this connection was idle.
+            Err(ReadFault::Woken) => {
+                drain_events(stream, line, outbox, sent)?;
+                flush(stream, outbox, sent)?;
                 continue;
             }
             Err(ReadFault::Closed(r)) => return Err(r),
@@ -1076,7 +1438,7 @@ fn session_body(
                     // A round trip: the units the renewal releases are in
                     // the queue before they are drained.
                     let (tx, rx) = sync_channel(1);
-                    let _ = shared.requests.send(Request::Renew {
+                    let _ = line.db.requests.send(Request::Renew {
                         session: line.session,
                         frames,
                         reply: tx,
@@ -1135,7 +1497,7 @@ fn session_body(
                     FrameType::TxnCommit => Some(false),
                     _ => None,
                 };
-                match kernel_txn(shared, line.session, begin) {
+                match kernel_txn(&line.db, line.session, begin) {
                     Ok(t) => Frame::new(FrameType::Ack, t.encode()),
                     Err(e) => Frame::new(FrameType::Error, error_from(request_id, &e)),
                 }
@@ -1147,14 +1509,20 @@ fn session_body(
                     .and_then(|t| t.get_u64(MIN_EPOCH))
                     .filter(|e| *e > 0);
                 let subtree = tlv.as_ref().and_then(|t| le_u32(t, SUBTREE));
-                match kernel_watch(shared, line.session, kinds, min_epoch, subtree.map(NodeId)) {
+                match kernel_watch(
+                    &line.db,
+                    line.session,
+                    kinds,
+                    min_epoch,
+                    subtree.map(NodeId),
+                ) {
                     Ok(t) => Frame::new(FrameType::Ack, t.encode()),
                     Err(e) => Frame::new(FrameType::Error, error_from(request_id, &e)),
                 }
             }
             FrameType::WatchUnsub => {
                 let id = tlv.as_ref().and_then(|t| t.get_u64(WATCH_ID)).unwrap_or(0);
-                let _ = shared.requests.send(Request::Unwatch {
+                let _ = line.db.requests.send(Request::Unwatch {
                     session: line.session,
                     watch_id: id,
                 });
@@ -1164,7 +1532,7 @@ fn session_body(
             }
             ft if is_write(ft) => {
                 let (tx, rx) = sync_channel(1);
-                shared
+                line.db
                     .requests
                     .send(Request::Write {
                         session: line.session,
@@ -1388,10 +1756,16 @@ fn authenticate(
                 r.put(AUTH_STEP, vec![2]);
                 r.put_str(AUTH_DATA, &server_first);
                 send(stream, &Frame::new(FrameType::Auth, r.encode()))?;
-                let second = match read_frame(stream, shared.max_frame_bytes) {
+                let second = match read_handshake(
+                    stream,
+                    shared.max_frame_bytes,
+                    shared.handshake_timeout(),
+                ) {
                     Ok(f) => f,
                     Err(ReadFault::Idle) => return Err("no AUTH step 2 in time".into()),
-                    Err(ReadFault::Closed(r)) => return Err(r),
+                    Err(e @ (ReadFault::Closed(_) | ReadFault::Woken)) => {
+                        return Err(e.to_string());
+                    }
                     Err(ReadFault::Refused(code, r)) => {
                         let _ = send(
                             stream,
@@ -1455,14 +1829,9 @@ fn authenticate(
 
 /// TXN_BEGIN / COMMIT / ROLLBACK through the queue; the kernel thread owns
 /// the explicit txn (SPEC-02 §5, §12.10).
-fn kernel_txn(
-    shared: &Arc<Shared>,
-    session: u64,
-    begin: Option<bool>,
-) -> Result<TlvMap, KernelError> {
+fn kernel_txn(db: &Db, session: u64, begin: Option<bool>) -> Result<TlvMap, KernelError> {
     let (tx, rx) = sync_channel(1);
-    shared
-        .requests
+    db.requests
         .send(Request::Txn {
             session,
             begin,
@@ -1476,15 +1845,14 @@ fn kernel_txn(
 
 /// WATCH_SUB through the queue: the kernel thread holds the watch.
 fn kernel_watch(
-    shared: &Arc<Shared>,
+    db: &Db,
     session: u64,
     kinds: u64,
     min_epoch: Option<u64>,
     subtree: Option<NodeId>,
 ) -> Result<TlvMap, KernelError> {
     let (tx, rx) = sync_channel(1);
-    shared
-        .requests
+    db.requests
         .send(Request::Watch {
             session,
             kinds,
@@ -1536,9 +1904,10 @@ struct SessionState {
 /// runs. It ends on `Shutdown` — never on a dropped sender, which the
 /// connection threads keep alive — rolling back every open txn first.
 fn kernel_thread(
+    db: Arc<Db>,
     mut kernel: Kernel,
     requests: Receiver<Request>,
-    back: SyncSender<Kernel>,
+    back: SyncSender<(String, Kernel)>,
     shared: Arc<Shared>,
 ) {
     let mut sessions: BTreeMap<u64, SessionState> = BTreeMap::new();
@@ -1546,6 +1915,12 @@ fn kernel_thread(
     while let Ok(req) = requests.recv() {
         match req {
             Request::Shutdown => break,
+            Request::AdvanceTime { to_us, reply } => {
+                let answer = kernel
+                    .advance_time(0, &Subject::trusted(TIME_SUBJECT), to_us)
+                    .map_err(|e| e.to_string());
+                let _ = reply.send(answer);
+            }
             Request::Open {
                 subject,
                 token,
@@ -1795,8 +2170,12 @@ fn kernel_thread(
             let _ = kernel.rollback_txn(session);
         }
     }
-    let _ = back.send(kernel);
+    let _ = back.send((db.key.clone(), kernel));
 }
+
+/// The subject the Host advances journal time under (SPEC-03 §9.12): time is
+/// a global fact the Host owns, never a session's private view.
+const TIME_SUBJECT: &str = "host";
 
 /// A session whose connection ended without BYE: resumable by its token
 /// until the TTL passes (SPEC-02 §5).
@@ -1870,6 +2249,7 @@ fn fan_out(kernel: &Kernel, sessions: &mut BTreeMap<u64, SessionState>) {
             queue.lost.push(*id);
         }
         let ids: Vec<u64> = state.watches.keys().copied().collect();
+        let mut pushed = !lost.is_empty();
         for id in ids {
             let Some(watch) = state.watches.get(&id) else {
                 continue;
@@ -1898,6 +2278,7 @@ fn fan_out(kernel: &Kernel, sessions: &mut BTreeMap<u64, SessionState>) {
                     }
                     for ev in unit {
                         queue.push(id, ev);
+                        pushed = true;
                     }
                     cursor = lsn;
                     i += width;
@@ -1909,6 +2290,9 @@ fn fan_out(kernel: &Kernel, sessions: &mut BTreeMap<u64, SessionState>) {
             if let Some(watch) = state.watches.get_mut(&id) {
                 watch.cursor = cursor;
             }
+        }
+        if pushed {
+            queue.wake();
         }
     }
 }

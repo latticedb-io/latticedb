@@ -467,8 +467,19 @@ checkpoint makes a stream seek again.
   `5` string (`10` reserved for enum) — anything else is `INVALID_KEY`.
 - **[S] Session tasks are threads** until a profile's session target or QUIC
   requires a runtime — then the model is a value of the host configuration
-  (SPEC-02 §12.24, amending §12.8). An idle connection's events arrive at its
-  next request or keepalive tick until a wakeup is added.
+  (SPEC-02 §12.24, amending §12.8). The kernel thread wakes an idle
+  connection's pipe the moment it pushes events for it: no request of the
+  client's and no keepalive tick is needed for delivery.
+- **[D] A frame, once begun, is never cut by a keepalive tick.** It has the
+  keepalive budget — interval × misses — to complete; past it the connection
+  ends and nothing else was sent. The wake is heeded at frame boundaries only.
+  (The first slice dropped a partial read at the tick and read the rest as a
+  new frame — a desync for any client that paused inside a frame; ED-50.)
+- **[S] The Host serves several databases** — one kernel thread each, its
+  journal, its sequencer, its sessions — and HELLO's key picks one (ARCH §4);
+  the policy table and the session cap are the Host's.
+- **[D] The Host clock's call** (`ServeHandle::advance_time`) crosses the
+  database's own queue; journal time moves under the Host's subject `host`.
 
 ## 9. Words with exactly one meaning
 
@@ -540,3 +551,4 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-109 manifest | "unlinked after the reader-grace window" with a window of zero read as "after a whole second" — a file's presence depended on how long a run took | P8: with no window nothing on disk may depend on the clock; a timed grace is wall-clock by design | fixed: `past_grace` (ED-49) |
 | T-506 fallback | `MANIFEST.prev` was kept as the fallback, but the previous snapshot's life was the clock accident above — the fallback served a fast run and not a slow one, and its sidecar went at once | SPEC-03 §3 and §8 read together: the generation `MANIFEST.prev` names is kept whole until the next swap | fixed: `manifest::retained_generations` (§9.12c) — found when ED-49's fix broke SFT-8.3 in CI |
 | process | a fix was pushed after running only the two test files it touched; CI found the break it caused in a third (SFT-8.3) | the testing law: the whole suite before every push, the more so for a fix in a shared path | the whole workspace suite runs before each commit from here on |
+| T-319 listener | a read that timed out mid-frame dropped the partial bytes and the next read took the rest as a new frame — a desync for a client that paused inside a frame past the keepalive interval | a begun frame is not an idle connection; the keepalive measures time between frames | fixed: a begun frame gets the keepalive budget, a tick never cuts it (ED-50); found by the wakeup's own test |

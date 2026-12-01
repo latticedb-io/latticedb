@@ -13,6 +13,7 @@ use lattice_core::ids::NodeId;
 use lattice_core::value::Value;
 use lattice_schema::entities::*;
 use lattice_schema::txn::SchemaOp;
+use lattice_tx::Reply;
 use lattice_tx::{Command, Kernel, codes};
 use lattice_wire::auth::{AuthEngine, AuthMethod, PolicyRule, PolicyTable, TlsState};
 use lattice_wire::commands::tags as w;
@@ -252,6 +253,7 @@ fn start(fx: &Fixture, tune: Tune, auth: AuthEngine, tcp: bool) -> ServeHandle {
             uds_path: fx.sock.clone(),
             tcp: tcp.then(|| "127.0.0.1:0".parse().expect("loopback")),
             database: "db".into(),
+            listen_backlog: 64,
             max_frame_bytes: tune.max_frame,
             credit_frames: tune.credit_frames,
             credit_bytes: 1 << 20,
@@ -417,6 +419,9 @@ struct Session {
     /// Empty unless the session negotiated RESUME.
     token: Vec<u8>,
     next: u64,
+    /// EVENT frames that came ahead of a reply: the server pushes events
+    /// the moment the kernel commits them, not at the client's next request.
+    early: Vec<TlvMap>,
 }
 
 impl Session {
@@ -463,6 +468,7 @@ impl Session {
             secret: secret.to_vec(),
             token,
             next: 1,
+            early: Vec::new(),
         }
     }
 
@@ -470,6 +476,14 @@ impl Session {
     /// and hand back the token the session was resumable by.
     fn crash(self) -> Vec<u8> {
         self.token
+    }
+
+    /// Every EVENT waiting for this session: those kept from ahead of a
+    /// reply, then those already on the connection — no renewal.
+    fn events(&mut self) -> Vec<TlvMap> {
+        let mut events = std::mem::take(&mut self.early);
+        events.extend(raw_events(&mut self.conn));
+        events
     }
 
     /// PING and read until its PONG: every frame before it is an EVENT.
@@ -497,18 +511,28 @@ impl Session {
         self.ping_until_pong()
     }
 
-    /// Everything the session has waiting, settled.
+    /// Everything the session has waiting, then the credit renewed and
+    /// settled (the renewal first: a reply itself may have waited for it).
     fn drain(&mut self) -> Vec<TlvMap> {
-        let mut events = self.ping_until_pong();
+        let mut events = self.events();
         events.extend(self.settle());
         events
     }
 
+    /// Send a request and read to its reply; EVENT frames pushed ahead of
+    /// the reply are kept in `early`.
     fn request(&mut self, ft: FrameType, mut map: TlvMap) -> Frame {
         map.put_u64(REQUEST_ID, self.next);
         self.next += 1;
         self.conn.send(ft, &map);
-        self.conn.recv().expect("a reply")
+        loop {
+            let f = self.conn.recv().expect("a reply");
+            if f.frame_type == FrameType::Event {
+                self.early.push(decode(&f));
+                continue;
+            }
+            return f;
+        }
     }
 
     /// Send now, read later (pipelining).
@@ -1003,11 +1027,11 @@ fn a_watch_delivers_other_sessions_events_in_epoch_order_and_filters_kinds() {
     assert_eq!(b.set_title(task, "t").frame_type, FrameType::Ack);
     assert_eq!(b.action(task, "start").frame_type, FrameType::Ack);
 
-    // Any request drains the events after its own reply — the committed
-    // units are already in the queue, before any renewal.
+    // The committed units were pushed as they committed — before any
+    // request of this session's, and before any renewal.
     let pong = a.ping();
     assert_eq!(pong.frame_type, FrameType::Pong);
-    let events = a.ping_until_pong();
+    let events = a.events();
     let all: Vec<&TlvMap> = events
         .iter()
         .filter(|e| e.get_u64(WATCH_ID) == Some(watch_all))
@@ -1143,26 +1167,22 @@ fn a_subscriber_stalls_on_its_credit_and_is_told_only_when_the_cache_moved_on() 
     let stall = sub.get_u64(WATCH_ID).expect("watch id");
     let mut b = Session::connect_uds(&fx, &tune, 2);
 
-    // Two units, a window of four: the first is held whole, the second
-    // waits; the wire credit shows two of the first unit's three events.
+    // Two units, a window of four: the first is pushed whole the moment it
+    // commits — three frames, after the ACK spent one of the four — and the
+    // second waits in the server's queue.
     for _ in 0..2 {
         node_of(&b.create("project", None));
     }
-    assert_eq!(a.ping().frame_type, FrameType::Pong);
-    let mut seen = raw_events(&mut a.conn);
+    let mut seen = a.events();
     let first = units_of(seen.clone(), stall);
     assert_eq!(first.len(), 1, "one unit so far: {first:?}");
-    assert_eq!(
-        first[0].1.len(),
-        2,
-        "cut by the wire credit, not by the server"
-    );
+    assert_eq!(first[0].1.len(), 3, "whole: the server never cuts a unit");
 
-    // Renewal completes the unit and releases the waiting one — in order.
+    // Renewal releases the waiting one — in order, after the first.
     seen.extend(a.settle());
     let all = units_of(seen, stall);
     assert_eq!(all.len(), 2, "both units now: {all:?}");
-    assert_eq!(all[0].1.len(), 3, "the first unit arrived whole after all");
+    assert_eq!(all[0].1.len(), 3);
 
     // A burst far past the window: the watch stalls, the cache (four events)
     // moves on — and the subscriber is told, by name. (The writer lives under
@@ -1179,16 +1199,6 @@ fn a_subscriber_stalls_on_its_credit_and_is_told_only_when_the_cache_moved_on() 
     while let Some(f) = a.conn.recv_within(Duration::from_millis(300)) {
         frames.push(f);
     }
-    eprintln!(
-        "DEBUG phase3 frames={} closed={} kinds={:?}",
-        frames.len(),
-        a.conn.closes_within(Duration::from_millis(100)),
-        frames
-            .iter()
-            .map(|f| f.frame_type)
-            .take(6)
-            .collect::<Vec<_>>()
-    );
     let error = frames
         .iter()
         .find(|f| f.frame_type == FrameType::Error)
@@ -1710,7 +1720,7 @@ fn a_watch_with_min_epoch_redelivers_from_the_cache_or_is_refused() {
         "the ACK names the current epoch"
     );
     // The backlog follows the ACK at once — before any renewal.
-    let redelivered = raw_events(&mut a.conn);
+    let redelivered = a.events();
     let mut again_units: Vec<u64> = redelivered
         .iter()
         .filter(|e| e.get_u64(WATCH_ID) == Some(again))
@@ -1996,7 +2006,7 @@ fn a_reconnect_with_its_token_reattaches_the_session_and_delivers_exactly_what_w
     assert_eq!(a2.session_id, 1, "the same session");
     assert_ne!(a2.token, token, "a fresh token");
     assert_ne!(a2.secret, old_secret, "a fresh secret");
-    let missed = units_of(raw_events(&mut a2.conn), watch);
+    let missed = units_of(a2.events(), watch);
     // The backlog spent nearly all of READY's credit: renew, settled.
     a2.settle();
     assert_eq!(c.ping().frame_type, FrameType::Pong);
@@ -2041,7 +2051,7 @@ fn a_reconnect_with_its_token_reattaches_the_session_and_delivers_exactly_what_w
 fn a_resume_redelivers_what_was_held_for_credit_when_the_connection_died() {
     let fx = database("resume-held");
     let tune = Tune {
-        credit_frames: 4,
+        credit_frames: 3,
         ..Tune::default()
     };
     let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
@@ -2053,16 +2063,16 @@ fn a_resume_redelivers_what_was_held_for_credit_when_the_connection_died() {
     for _ in 0..2 {
         node_of(&b.create("project", None));
     }
-    // READY granted 4 frames: the ACK and the PONG spent two; two events go
-    // out — both of the first unit — and the rest waits for credit.
-    assert_eq!(a.ping().frame_type, FrameType::Pong);
-    let got = raw_events(&mut a.conn);
+    // READY granted 3 frames and the ACK spent one: two events of the first
+    // unit go out the moment it commits, the rest waits for credit — a unit
+    // cut on the wire, which the server never does in its queue.
+    let got = a.events();
     assert_eq!(got.len(), 2, "credit stops the rest: {}", got.len());
     let first_unit = got[0].get_u64(EVENT_EPOCH).expect("epoch");
     assert_eq!(
         got[1].get_u64(EVENT_EPOCH),
         Some(first_unit),
-        "one unit, whole"
+        "two frames of one unit"
     );
     let token = a.crash();
     settle();
@@ -2356,5 +2366,243 @@ fn a_watch_the_cache_no_longer_holds_is_told_so_on_resume() {
     node_of(&b.create("project", None));
     assert_eq!(a2.ping().frame_type, FrameType::Pong);
     assert_eq!(unit_events(&mut a2, again).len(), 1);
+    handle.shutdown().expect("kernel back");
+}
+
+// -- a Host of several databases; the wakeup; the clock's call (T-319) ---------------
+
+/// Open a fixture's database for the listener.
+fn opened(fx: &Fixture) -> Kernel {
+    Kernel::open(&fx.dir, fx.options.clone())
+        .expect("open the fixture database")
+        .0
+}
+
+/// The Host serves several databases — one kernel thread each — and HELLO's
+/// key picks one: a write lands in that database's journal alone, an
+/// unknown key is refused before AUTH, the Host clock's call goes through
+/// the same queue, and every kernel comes back by key.
+#[test]
+fn a_host_serves_several_databases_and_hello_picks_one() {
+    use latticedb::serve::{Served, serve_many};
+    let fx_a = database("many-a");
+    let fx_b = database("many-b");
+    let policy = PolicyTable {
+        rules: vec![PolicyRule {
+            listener: "uds".into(),
+            database: "any".into(),
+            subject_pattern: "*".into(),
+            source: "any".into(),
+            tls_state: TlsState::Any,
+            method: AuthMethod::UdsPeer,
+            scope_bound: vec!["all".into()],
+        }],
+    };
+    let mut auth = AuthEngine::new(policy);
+    auth.uds_map.insert(
+        format!("{}:{}", my_uid(), std::process::id()),
+        "alice".into(),
+    );
+    let options = Tune::default();
+    let handle = serve_many(
+        vec![
+            Served {
+                key: "alpha".into(),
+                kernel: opened(&fx_a),
+            },
+            Served {
+                key: "beta".into(),
+                kernel: opened(&fx_b),
+            },
+        ],
+        auth,
+        ServeOptions {
+            uds_path: fx_a.sock.clone(),
+            tcp: None,
+            database: String::new(),
+            listen_backlog: 64,
+            max_frame_bytes: options.max_frame,
+            credit_frames: options.credit_frames,
+            credit_bytes: 1 << 20,
+            keepalive_interval_ms: options.keepalive_ms,
+            keepalive_misses: 3,
+            resume_ttl_s: 300,
+            session_cap_per_subject: 8,
+            queue_bound: 64,
+            clock: Arc::new(|| 42),
+            secret_fn: test_secret,
+        },
+    )
+    .expect("listener");
+    assert_eq!(handle.keys(), vec!["alpha".to_string(), "beta".to_string()]);
+
+    // An unknown key: refused before AUTH, the connection closed.
+    let mut unknown = Conn::uds(&fx_a.sock);
+    hello_db(&mut unknown, "gamma");
+    let err = unknown.recv().expect("refused");
+    assert_eq!(error_of(&err).0, codes::NOT_FOUND);
+    assert!(unknown.closes_within(Duration::from_secs(2)));
+
+    // A write under each key: two databases, two first nodes.
+    let mut in_beta = connect_key(&fx_a, "beta", 1);
+    assert_eq!(node_of(&in_beta.create("project", None)), 0);
+    let mut in_alpha = connect_key(&fx_a, "alpha", 2);
+    assert_eq!(node_of(&in_alpha.create("project", None)), 0);
+    // A watch in alpha never hears of beta's writes: another kernel.
+    let sub = decode(&in_alpha.request(FrameType::WatchSub, TlvMap::new()));
+    let alpha_watch = sub.get_u64(WATCH_ID).expect("watch id");
+    node_of(&in_beta.create("project", None));
+    assert_eq!(in_alpha.ping().frame_type, FrameType::Pong);
+    assert!(
+        in_alpha
+            .events()
+            .iter()
+            .all(|e| e.get_u64(WATCH_ID) != Some(alpha_watch))
+    );
+
+    // The Host clock's call: through the database's own kernel thread.
+    let advanced = handle
+        .advance_time("beta", 5_000)
+        .expect("the clock's call");
+    assert_eq!(
+        advanced,
+        Reply::Advanced {
+            to_us: 5_000,
+            fired: Vec::new()
+        }
+    );
+    assert!(
+        handle.advance_time("gamma", 5_000).is_err(),
+        "no such database is served"
+    );
+    let back = handle.shutdown_all().expect("kernels back");
+    assert_eq!(
+        back.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        vec!["alpha", "beta"]
+    );
+    assert_eq!(back[0].1.logical_us(), 0, "alpha's time did not move");
+    assert_eq!(back[1].1.logical_us(), 5_000, "beta's did");
+    assert_eq!(back[0].1.state().arrays().len(), 1);
+    assert_eq!(back[1].1.state().arrays().len(), 2);
+}
+
+/// HELLO naming a database, PARAMS, AUTH (`uds_peer`), READY.
+fn connect_key(fx: &Fixture, database: &str, expected_id: u64) -> Session {
+    let mut conn = Conn::uds(&fx.sock);
+    hello_db(&mut conn, database);
+    let params = conn.recv().expect("PARAMS");
+    assert_eq!(params.frame_type, FrameType::Params);
+    auth(&mut conn, "uds_peer", 1, "");
+    let ready = conn.recv().expect("READY");
+    assert_eq!(ready.frame_type, FrameType::Ready);
+    Session::from_ready(conn, &decode(&ready), expected_id)
+}
+
+fn hello_db(conn: &mut Conn, database: &str) {
+    let map = tlv(&[
+        (REQUEST_ID, u64le(1)),
+        (DATABASE, database.as_bytes().to_vec()),
+        (PROTOCOL_VERSION, u32le(WIRE_PROTOCOL_VERSION)),
+        (CAPABILITIES, u64le(PIPELINE | WATCH)),
+        (MAX_FRAME, u64le(64 * 1024)),
+    ]);
+    conn.send(FrameType::Hello, &map);
+}
+
+/// §12.21 with §12.24: the kernel thread wakes an idle connection — the
+/// event arrives with no request of the client's, far inside the keepalive
+/// interval, so nothing but the wakeup delivered it.
+#[test]
+fn an_idle_subscriber_is_woken_by_the_kernel() {
+    let fx = database("woken");
+    let tune = Tune {
+        keepalive_ms: 5_000,
+        ..Tune::default()
+    };
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
+    let mut a = Session::connect_uds(&fx, &tune, 1);
+    let sub = decode(&a.request(FrameType::WatchSub, TlvMap::new()));
+    let watch = sub.get_u64(WATCH_ID).expect("watch id");
+    let mut b = Session::connect_uds(&fx, &tune, 2);
+
+    let started = Instant::now();
+    node_of(&b.create("project", None));
+    let frame = a.conn.recv().expect("the event, pushed by the kernel");
+    assert_eq!(frame.frame_type, FrameType::Event, "{}", describe(&frame));
+    assert_eq!(decode(&frame).get_u64(WATCH_ID), Some(watch));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "no keepalive tick (5 s) was needed: {:?}",
+        started.elapsed()
+    );
+    handle.shutdown().expect("kernel back");
+}
+
+/// A frame that arrives in two parts survives a wake in between: the pipe
+/// is heeded only at a frame boundary, never in the middle of a frame — the
+/// reply to the whole frame comes first, the pushed event after it.
+#[test]
+fn a_frame_in_two_parts_survives_a_wake_in_between() {
+    let fx = database("wake-mid-frame");
+    // Interval 100 ms, budget 300 ms: the pause below outlasts one tick.
+    let tune = Tune {
+        keepalive_ms: 100,
+        ..Tune::default()
+    };
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
+    let mut a = Session::connect_uds(&fx, &tune, 1);
+    let sub = decode(&a.request(FrameType::WatchSub, TlvMap::new()));
+    let watch = sub.get_u64(WATCH_ID).expect("watch id");
+    let mut b = Session::connect_uds(&fx, &tune, 2);
+
+    // Half of a PING, then an event the kernel pushes, a pause past one
+    // keepalive interval, then the other half.
+    let ping = Frame::new(
+        FrameType::Ping,
+        tlv(&[(REQUEST_ID, u64le(77)), (NONCE, u64le(9))]).encode(),
+    );
+    let bytes = ping.encode();
+    a.conn.write(&bytes[..3]);
+    node_of(&b.create("project", None));
+    // Past one keepalive interval, inside the budget: no tick may cut the
+    // begun frame.
+    std::thread::sleep(Duration::from_millis(150));
+    a.conn.write(&bytes[3..]);
+    let pong = a.conn.recv().expect("the PING is answered whole");
+    assert_eq!(pong.frame_type, FrameType::Pong, "{}", describe(&pong));
+    assert_eq!(decode(&pong).get_u64(REQUEST_ID), Some(77));
+    let event = a
+        .conn
+        .recv_within(Duration::from_secs(2))
+        .expect("the pushed event, after the reply");
+    assert_eq!(event.frame_type, FrameType::Event, "{}", describe(&event));
+    assert_eq!(decode(&event).get_u64(WATCH_ID), Some(watch));
+    handle.shutdown().expect("kernel back");
+}
+
+/// A frame that begins and never completes ends the connection within the
+/// keepalive budget — and nothing else is sent first: a keepalive tick
+/// never cuts a begun frame, and the partial bytes are never read as a new
+/// one.
+#[test]
+fn a_frame_that_never_completes_ends_the_connection_within_the_budget() {
+    let fx = database("frame-stalled");
+    let tune = Tune {
+        keepalive_ms: 50,
+        ..Tune::default()
+    };
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
+    let mut a = Session::connect_uds(&fx, &tune, 1);
+    let ping = Frame::new(
+        FrameType::Ping,
+        tlv(&[(REQUEST_ID, u64le(1)), (NONCE, u64le(1))]).encode(),
+    );
+    let bytes = ping.encode();
+    a.conn.write(&bytes[..4]);
+    // Budget = interval × misses = 150 ms; EOF is the very first byte back.
+    assert!(
+        a.conn.closes_within(Duration::from_secs(5)),
+        "the connection ends, and nothing came before the end"
+    );
     handle.shutdown().expect("kernel back");
 }

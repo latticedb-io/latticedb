@@ -95,6 +95,14 @@ pub fn plan_reload(live: &mut HostConfig, next: &HostConfig) -> ReloadOutcome {
         ln.session_cap_per_subject,
         nn.session_cap_per_subject
     );
+    f!("network", "listen_uds", ln.listen_uds, nn.listen_uds);
+    f!("network", "listen_tcp", ln.listen_tcp, nn.listen_tcp);
+    f!(
+        "network",
+        "session_target",
+        ln.session_target,
+        nn.session_target
+    );
     f!(
         "network",
         "listen_backlog",

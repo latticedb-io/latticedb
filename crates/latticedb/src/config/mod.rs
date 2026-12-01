@@ -130,6 +130,16 @@ pub struct NetworkConfig {
     /// Largest page a cursor returns, bytes (SPEC-02 §6: the default window
     /// is 8 MiB).
     pub cursor_window_bytes: u64,
+    /// The data plane's UDS socket; a relative path resolves against the
+    /// Host directory (ARCHITECTURE §4). Restart-required.
+    pub listen_uds: String,
+    /// The data plane's TCP listener, `ip:port`; empty = none. Plaintext TCP
+    /// is admitted only where the policy table says so; TLS is T-402's
+    /// (SPEC-02 §12.25). Restart-required.
+    pub listen_tcp: String,
+    /// Sessions this profile targets on one Host — §12.24's trigger, read by
+    /// the Host at start (SPEC-02 §12.26). Restart-required.
+    pub session_target: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -438,6 +448,22 @@ impl HostConfig {
             4096,
             1024 * 1024 * 1024,
             "bytes",
+        )?;
+        non_empty("network", "listen_uds", &n.listen_uds)?;
+        if !n.listen_tcp.trim().is_empty()
+            && n.listen_tcp.trim().parse::<std::net::SocketAddr>().is_err()
+        {
+            return Err(err(
+                "parameter `network.listen_tcp` must be empty or an `ip:port` address".to_string(),
+            ));
+        }
+        clamp_u32(
+            "network",
+            "session_target",
+            n.session_target,
+            1,
+            1_048_576,
+            "sessions",
         )?;
 
         non_empty("auth", "policy_table_path", &self.auth.policy_table_path)?;

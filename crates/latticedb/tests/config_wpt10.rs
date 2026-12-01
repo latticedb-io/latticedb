@@ -15,7 +15,7 @@ use latticedb::logging::{LogDest, LogFormat as SinkFormat, Rotation};
 
 /// The inventory: every scalar parameter of the tree, by section. The reload
 /// test asserts that hot ∪ restart covers exactly these.
-const INVENTORY: usize = 53;
+const INVENTORY: usize = 56;
 
 /// Inventory: legal-extreme config, every field at its clamp minimum.
 /// MUST differ from [`extremes_max`] in every field (reload completeness).
@@ -33,6 +33,9 @@ fn extremes_min() -> HostConfig {
             listen_backlog: 1,
             cursor_window_rows: 0,
             cursor_window_bytes: 4096,
+            listen_uds: "min.sock".into(),
+            listen_tcp: String::new(),
+            session_target: 1,
         },
         auth: latticedb::config::AuthConfig {
             policy_table_path: "min-policies.toml".into(),
@@ -108,6 +111,9 @@ fn extremes_max() -> HostConfig {
             listen_backlog: 32_767,
             cursor_window_rows: 16_777_216,
             cursor_window_bytes: 1024 * 1024 * 1024,
+            listen_uds: "max.sock".into(),
+            listen_tcp: "127.0.0.1:65535".into(),
+            session_target: 1_048_576,
         },
         auth: latticedb::config::AuthConfig {
             policy_table_path: "max-policies.toml".into(),
@@ -315,7 +321,7 @@ fn wpt_10_3_legal_extremes_roundtrip() {
 /// WPT-10.6 (config level): reload applies the documented safe class live
 /// (keepalive, cooldown, credit caps, metrics, log level, trace threshold);
 /// `max_frame` and everything else is restart-required and untouched until
-/// restart. Completeness: with all 53 parameters differing, every one is
+/// restart. Completeness: with all 56 parameters differing, every one is
 /// classified exactly once (hot ∪ restart = the full tree, no drift).
 #[test]
 fn wpt_10_6_hot_reload_classes() {
@@ -370,8 +376,8 @@ fn wpt_10_6_hot_reload_classes() {
     );
 
     // Completeness / anti-drift: hot ∪ restart covers every parameter once
-    // (inventory: network 11 + auth 4 + engine 6 + storage 15 + resources 11 +
-    // observability 6 = 53).
+    // (inventory: network 14 + auth 4 + engine 6 + storage 15 + resources 11 +
+    // observability 6 = 56).
     let mut all = outcome.applied.clone();
     all.extend(outcome.restart_required.iter().cloned());
     all.sort();
@@ -384,6 +390,9 @@ fn wpt_10_6_hot_reload_classes() {
     for key in [
         "network.cursor_window_rows",
         "network.cursor_window_bytes",
+        "network.listen_uds",
+        "network.listen_tcp",
+        "network.session_target",
         "engine.watch_buffer_events",
         "engine.node_read_preview_cells",
         "storage.journal_max_segment_bytes",
@@ -530,4 +539,53 @@ fn the_host_binary_takes_the_config_verbs() {
         "one form: the verb: {stdout}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The listener's parameters (T-319; SPEC-02 §12.26): the UDS socket is
+/// required, the TCP listener is an address or absent, the session target is
+/// clamped — every refusal names its key; and the profiles carry §12.26's
+/// targets.
+#[test]
+fn listener_parameters_are_strict_and_the_profiles_carry_the_targets() {
+    for (line, replacement, needle) in [
+        (
+            "listen_tcp = \"\"",
+            "listen_tcp = \"not an address\"",
+            "network.listen_tcp",
+        ),
+        (
+            "listen_uds = \"latticedb.sock\"",
+            "listen_uds = \"\"",
+            "network.listen_uds",
+        ),
+        (
+            "session_target = 64",
+            "session_target = 0",
+            "network.session_target",
+        ),
+        (
+            "session_target = 64",
+            "session_target = 1048577",
+            "network.session_target",
+        ),
+    ] {
+        let text = DEV_TOML.replacen(line, replacement, 1);
+        assert_ne!(text, DEV_TOML, "{line} is in the dev profile");
+        let e = parse_config(&text).expect_err("a bad listener parameter is refused");
+        assert!(e.message.contains(needle), "{needle}: {}", e.message);
+    }
+    let tcp = DEV_TOML.replacen("listen_tcp = \"\"", "listen_tcp = \"127.0.0.1:5432\"", 1);
+    let cfg = parse_config(&tcp).expect("an address is accepted");
+    assert_eq!(cfg.network.listen_tcp, "127.0.0.1:5432");
+
+    for (profile, target) in [
+        ("dev", 64),
+        ("laptop", 256),
+        ("server", 2048),
+        ("analytics", 512),
+    ] {
+        let cfg = load_profile(profile).expect("profile");
+        assert_eq!(cfg.network.session_target, target, "{profile}");
+        assert!(!cfg.network.listen_uds.is_empty(), "{profile}");
+    }
 }

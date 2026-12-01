@@ -61,6 +61,9 @@ pub fn autodetect(specs: &HostSpecs) -> Result<String, super::ConfigError> {
             listen_backlog: 4096,
             cursor_window_rows: 1_048_576,
             cursor_window_bytes: 8 * 1024 * 1024,
+            listen_uds: "latticedb.sock".into(),
+            listen_tcp: String::new(),
+            session_target: 2048,
         },
         auth: AuthConfig {
             policy_table_path: "policies.toml".into(),
