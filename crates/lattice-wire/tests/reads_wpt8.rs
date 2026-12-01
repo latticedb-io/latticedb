@@ -8,8 +8,8 @@ use lattice_wire::commands::{CommandError, codes};
 use lattice_wire::frame::FrameType;
 use lattice_wire::reads::{
     BlockerEntry, CellRow, CursorKind, CursorTable, EdgeRow, HistoryEvent, NodeRow, PlanOutcome,
-    READ_CELL_COUNT_TAG, ReadAdapter, ReadDispatch, ReadReply, decode_cell_stream, read_codes,
-    read_tags, schema_fingerprint, unpack3,
+    READ_CELL_COUNT_TAG, ReadAdapter, ReadDispatch, ReadReply, decode_cell_stream, read_tags,
+    schema_fingerprint, unpack3,
 };
 use std::collections::BTreeMap;
 
@@ -141,7 +141,7 @@ impl ReadAdapter for FakeReader {
             && e > self.epoch
         {
             return Err(CommandError {
-                code: read_codes::BAD_CURSOR_PARAMS,
+                code: codes::INVALID_KEY,
                 hint: format!("current epoch is {}", self.epoch),
                 detail: format!("at_epoch {e} is in the future"),
             });
@@ -471,7 +471,7 @@ fn wpt_8_3_cursor_pagination_order_and_stability() {
         fingerprints.len()
     );
 
-    // CURSOR_CLOSE → subsequent fetch is CURSOR_NOT_FOUND.
+    // CURSOR_CLOSE → subsequent fetch is NOT_FOUND.
     let close = tlv(&[(read_tags::CURSOR_ID, cursor_id.to_le_bytes().to_vec())]);
     let ReadReply::Ack(_) = ReadDispatch::dispatch(
         &mut big_view,
@@ -491,7 +491,7 @@ fn wpt_8_3_cursor_pagination_order_and_stability() {
         0,
     )
     .expect_err("closed cursor");
-    assert_eq!(err.code, read_codes::CURSOR_NOT_FOUND);
+    assert_eq!(err.code, codes::NOT_FOUND);
 }
 
 fn fetch_of(cursor_id: u64) -> BTreeMap<u16, Vec<u8>> {
@@ -501,7 +501,7 @@ fn fetch_of(cursor_id: u64) -> BTreeMap<u16, Vec<u8>> {
     ])
 }
 
-/// Cursor TTL: fetch after idle > ttl → CURSOR_EXPIRED with the TTL hint.
+/// Cursor TTL: fetch after idle > ttl → NOT_FOUND with the TTL hint (§12.11).
 #[test]
 fn cursor_idle_ttl_expires_with_hint() {
     let mut adapter = FakeReader::new();
@@ -526,7 +526,11 @@ fn cursor_idle_ttl_expires_with_hint() {
         61_000_000,
     )
     .expect_err("expired");
-    assert_eq!(err.code, read_codes::CURSOR_EXPIRED);
+    assert_eq!(
+        err.code,
+        codes::NOT_FOUND,
+        "§12.11: an expired cursor is NOT_FOUND"
+    );
     assert!(
         err.hint.contains("60s"),
         "hint carries the TTL: {}",
@@ -677,14 +681,14 @@ fn node_read_inline_tlv() {
     assert_eq!(n, 1, "node 0 has one cell inline");
 }
 
-/// Unknown read frame → NOT_READABLE with the read-frame list hint.
+/// Unknown read frame → CAPABILITY_MISMATCH with the read-frame list hint.
 #[test]
 fn unknown_read_frame_hint() {
     let mut adapter = FakeReader::new();
     let mut cursors = CursorTable::new(60);
     let err = ReadDispatch::dispatch(&mut adapter, &mut cursors, FrameType::Bye, &tlv(&[]), 0)
         .expect_err("not a read");
-    assert_eq!(err.code, read_codes::NOT_READABLE);
+    assert_eq!(err.code, codes::CAPABILITY_MISMATCH);
     assert!(
         err.hint.contains("SNAPSHOT"),
         "hint lists read frames: {}",
@@ -700,7 +704,7 @@ fn cursor_open_unknown_kind_hint_law() {
     let open = tlv(&[(read_tags::INDEX_KIND, vec![9])]);
     let err = ReadDispatch::dispatch(&mut adapter, &mut cursors, FrameType::CursorOpen, &open, 0)
         .expect_err("unknown kind");
-    assert_eq!(err.code, read_codes::BAD_CURSOR_PARAMS);
+    assert_eq!(err.code, codes::INVALID_KEY);
     assert!(err.hint.contains("by_state") && err.hint.contains("type_scan"));
 }
 
@@ -756,9 +760,9 @@ fn decode_blockers(ack: &[u8]) -> String {
     text
 }
 
-/// Sanity: error-code registry disjointness (read codes ⊂ 0x03xx, unused).
+/// §12.11: no cursor refusal leaves the §7 registry.
 #[test]
-fn read_codes_do_not_collide_with_write_codes() {
+fn cursor_refusals_stay_in_the_registry() {
     assert_eq!(codes::INTERNAL, 0x03FF);
-    assert_ne!(read_codes::CURSOR_EXPIRED, codes::NOT_FOUND);
+    assert_ne!(codes::NOT_FOUND, codes::INVALID_KEY);
 }

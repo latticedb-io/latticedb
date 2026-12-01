@@ -178,6 +178,18 @@ entry + the owning spec + `docs/MODEL.md`.
   RESUME's place, `NO_OPEN_TXN`), SQ-65 (threads vs async session tasks);
   ED-44–ED-47 recorded. Next: the Host `serve` command + clock loop, then
   T-402. 520 workspace tests green.
+- **T-319, second slice (2026-12-01) — the owner's decisions applied:** SQ-32 (c),
+  SQ-64 (a + reservations, RESUME (b)), SQ-65 (a) → SPEC-02 §12.22, §12.23, §12.24
+  (amending §12.8); ARCH §3/§8, MANIFEST §10, MODEL §8a/§11 updated. Code: the
+  registries live in `lattice-wire` (`control`, `value`, `watch_tags`,
+  `commands::tags`) and are pinned by `registry_golden`; `read_codes`/`watch_codes`
+  retired; `NO_OPEN_TXN`; RESUME in `serve.rs` (resumable table in the kernel thread,
+  `Delivery` tracks what a connection sent, Renew is a round trip); §12.21 corrected
+  to stall + `Kernel::watch_cache_floor`. Tests: serve 28, registry_golden 5; 41
+  mutations killed, a kernel test of the cache floor; 534 workspace tests green.
+  Next: the Host `serve` command, the
+  clock loop, the event wakeup (§12.24); then T-402. The session-target numbers for
+  the profiles are the owner's to set (the SQ-65 trigger).
    Then **T-323 access-control research** (owner request 2026-11-30; BACKLOG SQ-57 has
    the questions and a first-pass recommendation; paper in `docs/ACCESS-CONTROL.md`;
    the owner's decisions become DECs for SPEC-01 §14) BEFORE T-318's authorization half.

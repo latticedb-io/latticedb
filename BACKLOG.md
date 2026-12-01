@@ -88,7 +88,7 @@ plus a `.checkpoint` — from memory).
 | 24 | SQ-21 | T-318 | logging facility DELIVERED (ARCH §12.1); allow/deny journal record still open | DECIDED 2026-12-01 and IMPLEMENTED (T-318) — SPEC-03 §9.12a: `AUTHZ` record kind 15; an allow closes the unit it authorized, a deny is a unit of one, trusted subjects write none |
 | 25 | SQ-31 | T-316 | CLI command set and output | DECIDED 2026-11-29 — SPEC-02 §12.16: verbs = the §7–§10 registry + schema + bundles + ops; aligned text, `--format json`; a script mode with no control flow |
 | 26 | SQ-07 | T-316, T-319 | Host → Database has no task | DECIDED 2026-11-29 — MANIFEST §10 + ARCH §4: new task T-322 (Host database registry) BEFORE T-316; T-319 depends on it |
-| 27 | SQ-32 | T-319 | tag and record registries only in code | write into the specs by DEC |
+| 27 | SQ-32 | T-319 | tag and record registries only in code | DECIDED 2026-12-01 — (c): wire tags, codes and the inline value codec are SPEC-02 §12.22's with one golden test (`registry_golden`); journal byte layouts code-owned with golden files; IMPLEMENTED |
 | 28 | SQ-04 | T-319 | control-frame wire contract unpinned | DECIDED 2026-12-01 — SPEC-02 §12.19: the frame-type and control TLV registry, WINDOW_UPDATE, READY's session_secret, ERROR with a code for every refusal, TXN_BEGIN answered, TLV ping, HELLO's database |
 | 29 | SQ-10 | T-317 | no code for a state-locked write | DECIDED 2026-11-30 — SPEC-02 §12.17: `FORBIDDEN` + hint, no new code; one code per kind of failure |
 | 30 | SQ-11 | T-319 | `CURSOR_EXPIRED` has no code | DECIDED — SPEC-02 §12.11 |
@@ -123,12 +123,12 @@ plus a `.checkpoint` — from memory).
 | 57 | ED-39 | T-317 review | a guard on a τ with a lag poisoned the kernel; a lag elapsing was no evaluation point | FIXED in T-317 (SPEC-01 §19 DEC-12) |
 | 58 | ED-40 | T-318 | two GUARD edges with the same σ between one source and target — only the first is ever fired | FIXED in T-325 — every matching edge is evaluated, each with its own lag |
 | 59 | SQ-62 | M4 (the Kotlin SDK) | where the SDKs live — one repository or one each | DECIDED 2026-11-30 — (b): the Rust workspace stays, one repository per non-Rust SDK, the contract produced here (ARCHITECTURE §3) |
-| 62 | SQ-64 | T-319 | the control TLVs §12.19 does not pin (ERROR, credit_bytes, session_id, AUTH, WATCH, GRANT), RESUME's place in the handshake, `NO_OPEN_TXN` missing from the registry | OPEN 2026-12-01 — carried code-owned by the listener; recommended: one DEC pinning them, adding `NO_OPEN_TXN 0x031A`, RESUME after AUTH before READY |
-| 63 | SQ-65 | T-319 | ARCH §8 says async session tasks; the listener's first slice is one thread per connection | OPEN 2026-12-01 — recommended: decide before T-402 (TLS); until then threads, events at the next tick |
+| 62 | SQ-64 | T-319 | the control TLVs §12.19 does not pin, RESUME's place in the handshake, `NO_OPEN_TXN` missing from the registry | DECIDED 2026-12-01 — (a) with reservations + RESUME (b): SPEC-02 §12.23 (the tag table, `credit_bytes` required, `NO_OPEN_TXN 0x031A`, the audit's moves, pools at `0x0100+`, RESUME between PARAMS and AUTH); IMPLEMENTED |
+| 63 | SQ-65 | T-319 | ARCH §8 says async session tasks; the listener is one thread per connection | DECIDED 2026-12-01 — (a): SPEC-02 §12.24 amends §12.8 — threads until a profile's session target or QUIC requires a runtime; the model becomes host configuration; ARCH §3/§8 and MANIFEST amended |
 | 64 | ED-44 | T-303 | the SCRAM cooldown never ends (no clock in `cooldowns`) | RECORDED 2026-12-01 — T-320 (WPT-4.2) |
 | 65 | ED-45 | T-319 | watch fan-out resolves `readable_nodes` per session per unit | RECORDED 2026-12-01 — measure at T-320 (WPT-9.3) |
-| 66 | ED-46 | T-319 | `EVENT` carries no `delta` | RECORDED 2026-12-01 — T-406 |
-| 67 | ED-47 | T-319 | `LINK`'s params: `AUX 0x0034` in the listener, a byte of `EDGE_ID` in the wire crate's decoder | RECORDED 2026-12-01 — SQ-32 |
+| 66 | ED-46 | T-319 | `EVENT` carries no `delta` | RECORDED 2026-12-01 — `event_delta 0x0078` reserved by SPEC-02 §12.23; T-406 |
+| 67 | ED-47 | T-319 | `LINK`'s params: `AUX 0x0034` in the listener, a byte of `EDGE_ID` in the wire crate's decoder | FIXED in T-319 (SPEC-02 §12.22: `AUX 0x0034`, the decoder re-pointed) |
 
 
 **SQ-01 · RemoveAttribute op missing from the §16 registry · found T-209 ·
@@ -579,6 +579,12 @@ mode". Open: the verbs, the invocation model, the output. Proposal:
 encoding in a placeholder decoder (ED-18), journal record layouts in `lattice_tx::records`.
 Decide: (a) write both registries into the specs by DEC (golden tests keep code in step);
 (b) declare them code-owned with mandatory golden tests. Either way one registry per kind.
+**DECIDED 2026-12-01 (owner: (c), mixed) — SPEC-02 §12.22; IMPLEMENTED the same day:** the wire
+tag table, the codes and the inline value codec are the spec's, pinned by `lattice-wire`
+`registry_golden`; journal byte layouts stay code-owned with golden files. The audit found
+more than the tags: the listener's own watch tag set beside the wire crate's, and
+`read_codes` / `watch_codes` — a second error registry colliding with `TXN_NESTED`…
+`CANCELLED` on six numbers, against §12.11/§12.18. Both retired.
 
 **SQ-55 · The CLI's textual grammar has no definition · found on the T-316 re-read
 2026-11-29 · owner decision required (with SQ-31).** **DECIDED 2026-11-29 (SPEC-02 §12.16):** (a) —
@@ -1514,13 +1520,15 @@ project now reaches `running` on time).
 
 
 **SQ-64 · The control TLVs §12.19 does not pin, RESUME's place in the handshake, and a code §12.19 names that the registry lacks · found on T-319 2026-12-01 · owner decision required.** §12.19 pins nine control tags; the listener needs more and carries them code-owned until decided: `ERROR`'s `0x0003 code / 0x0004 hint / 0x0005 detail`; `0x0013 resume_token_ttl_s` (PARAMS); `0x0023 credit_bytes (u64)` beside the pinned `0x0020 credit (u32)` — §6's window is `{frames, bytes}` and without a bytes tag a client could never renew it; `0x0024 session_id` (READY — §3 lists it, §12.19 does not); `AUTH`'s `0x0040 method / 0x0041 step / 0x0042 data` (the server-first and the server-final are AUTH frames, steps 2 and 3); `WATCH_SUB`'s `0x0056 kinds (u64 bitmask, 0 = all) / 0x0055 min_epoch / 0x0057 subtree`, its ACK's `0x0054 watch_id`, `EVENT`'s `0x0054 watch_id / 0x0055 epoch / 0x0056 kind / 0x0020 node (u32) / 0x0058 transition / 0x0059 enabled`; `GRANT`'s `0x0060 role / 0x0061 subject / 0x0062 target`. Three more points: (a) where RESUME sits — §3 has READY right after AUTH, §5 has RESUME{token} on the reconnect; the listener advertises no RESUME until this is decided; (b) `NO_OPEN_TXN` is named by §12.19 (4) but the registry has no such code — the kernel answers `INVALID_KEY "no open txn"`; (c) `EVENT`'s `delta` is not carried (ED-46). Recommendation: one DEC on SPEC-02 §12 pinning exactly what `crates/latticedb/src/serve.rs` carries, adding `NO_OPEN_TXN 0x031A`, and placing RESUME after AUTH, before READY. Subordinate to SQ-32 (where the registries live).
+**DECIDED 2026-12-01 (owner: (a) for the tags with weak reservations at `0x0100+`, `credit_bytes` required, an audit of the current numbers; (b) for RESUME) — SPEC-02 §12.23; IMPLEMENTED the same day.** The audit moved three unshipped families so that no two share a number outside §12.19's own seven shares (watch → `0x0070`, AUTH → `0x0080`, replies → `0x0090`, grants → `0x00A0`), retired the second error registry, and reserved pools for the features the specs already name. RESUME's frame goes between PARAMS and AUTH — the only placement where READY still follows AUTH directly for a fresh client — and is evaluated after AUTH. Writing the tests for §12.21 showed the first reading was wrong: a full window STALLS a subscriber (nothing dropped, units whole); it is told `RESUME_EXPIRED` only when the kernel's cache no longer holds its place — the cache's floor is `Kernel::watch_cache_floor`.
 
 **SQ-65 · The session-task model: threads now, async per ARCHITECTURE §8 · found on T-319 2026-12-01 · owner decision required (not blocking).** ARCH §8: "async session tasks multiplex sockets". No async runtime is in the workspace, and the kernel crates may hold none (blocking APIs only). The listener's first slice runs one thread per connection over blocking I/O. One consequence: an event for an idle connection is delivered at its next request or keepalive tick — there is no wakeup. Options: (a) keep threads and add a writer thread per connection (or a wakeup pipe) for immediate pushes; (b) move the Host to an async runtime when T-402 brings TLS — the larger change, the one ARCH §8 describes. Recommendation: decide before T-402; until then (a), with the tick latency recorded here.
+**DECIDED 2026-12-01 (owner: (a), with the trigger to (b) explicit) — SPEC-02 §12.24, amending §12.8; ARCH §3/§8 and MANIFEST §10 amended the same day.** The target is services using LatticeDB as an internal database, not a public one with external users, so the session counts behind the async choice are not the v1 target — multitenancy may still reach them, hence the trigger: a profile's session target (none is written today) or QUIC. The model becomes a value of the host configuration when the second one exists. Found on the re-read: §12.8 (2026-11-27, CONFIRMED) had already chosen tokio for the wire crate — the first slice was built without re-reading it (MODEL §11).
 
 **ED-44 · The SCRAM cooldown never ends · T-303 · T-320 (WPT-4.2).** `AuthEngine::cooldowns` is a set with no clock: a source in cooldown stays there for the process's life (§4: "default 10 s, host config"). The listener's test checks only that the sixth attempt is refused before an exchange.
 
 **ED-45 · Watch fan-out resolves `readable_nodes` per session per committed unit · T-319 · T-320 (WPT-9.3: 5 subscribers, 1k events).** `fan_out` calls `Kernel::watch_events_since_as` per watch, which builds the subject's readable set each time — correct, and O(sessions × units) where it should be O(sessions) per unit. Measure at WPT-9.3; resolve before T-320.
 
-**ED-46 · `EVENT` carries no `delta` · T-319 · T-406.** §9's `WATCH_EVENT {epoch, kind, node, delta}`: the listener carries epoch, kind, node, transition and the `Enabled` flag; an attribute event's new value waits for the Arrow/value codec (ED-18, SQ-33).
+**ED-46 · `EVENT` carries no `delta` · T-319 · T-406.** §9's `WATCH_EVENT {epoch, kind, node, delta}`: the listener carries epoch, kind, node, transition and the `Enabled` flag; an attribute event's new value waits for the Arrow/value codec (ED-18, SQ-33). `event_delta 0x0078` is reserved by SPEC-02 §12.23.
 
-**ED-47 · `LINK`'s params have two code-owned readings · T-319 · SQ-32.** The listener reads `AUX 0x0034` (a u32); the wire crate's own command decoder reads a byte of `EDGE_ID 0x0033` (the placeholder-grade layer, ED-18). The listener's is the one a client can use; fold the other into SQ-32's decision.
+**ED-47 · `LINK`'s params have two code-owned readings · T-319 · SQ-32.** The listener reads `AUX 0x0034` (a u32); the wire crate's own command decoder reads a byte of `EDGE_ID 0x0033` (the placeholder-grade layer, ED-18). The listener's is the one a client can use; fold the other into SQ-32's decision. **FIXED in T-319 (SPEC-02 §12.22):** `AUX 0x0034` is `LINK`'s params; the decoder reads it.

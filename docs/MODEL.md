@@ -413,7 +413,7 @@ checkpoint makes a stream seek again.
   guessed** — the prefix is then all there is for the machine-local facts (ED-15,
   ED-16).
 
-## 8a. The wire session — the listener's first slice (T-319) [S]
+## 8a. The wire session — the listener (T-319) [S]
 
 - **[S] `trust` never crosses a wire** (SPEC-02 §4): the UDS method is `uds_peer`
   — the kernel's credentials for the peer (`SO_PEERCRED` on Linux: the
@@ -427,30 +427,48 @@ checkpoint makes a stream seek again.
 - **[D] The frame bound is checked on the header**: an over-bound frame is
   refused `FRAME_TOO_LARGE` without reading its body; a truncated body ends the
   connection, and the journal keeps exactly what was committed before.
-- **[S] Credit (§6, §12.19, §12.21)**: READY grants `{credit (u32),
-  credit_bytes}`; every frame the server sends — replies, events, its own
-  PINGs — consumes it; a reply that does not fit waits in order and the command
-  behind it is committed all the same; WINDOW_UPDATE adds to it.
+- **[S] The registries (SPEC-02 §12.22–§12.23):** every wire tag, code and the
+  inline value codec's type byte is the spec's, pinned by one golden test;
+  journal byte layouts are code-owned with golden files. Tag numbers are scoped
+  per frame type; outside §12.19's seven shares no two families share a number.
+  `0x0100` and up are reserved pools for the features named in §12.23.
+- **[S] Credit (§6, §12.19, §12.23)**: READY grants `{credit (u32), credit_bytes
+  (u64)}` — both required wherever credit is granted or renewed; every frame the
+  server sends — replies, events, its own PINGs — consumes it; a reply that does
+  not fit waits in order and the command behind it is committed all the same;
+  WINDOW_UPDATE adds to it.
 - **[S] CANCEL** with another session's secret is ignored and logged on the
   security channel (no reply, no secret in the log); with the right secret it is
   acknowledged — nothing of this slice is in flight beyond the frame being
   answered.
-- **[D] Watches (§9, §12.21)**: the kernel thread fills each subscriber's own
-  queue after every committed unit; the queue's room is the subscriber's
-  credit; a subscriber that outgrows it is told `RESUME_EXPIRED` and loses its
-  watches. `WATCH_SUB` without `min_epoch` starts at the current epoch (history
-  is not news); with `min_epoch = e` it redelivers everything strictly after
-  `e` from the kernel's cache, at once — an `e` the cache no longer holds is
-  refused. `kinds` is a u64 bitmask (`1 << kind`, 0 = every kind); the events of
-  one unit share its epoch. `EVENT` carries `{watch_id, epoch, kind, node,
-  transition?, enabled?}` — no `delta` until T-406 (ED-46).
-- **[D] A node reference on the wire is `u32` LE**, the width the wire crate's
-  command layer reads; `LINK`'s kind is one byte; an edge id is `u64`.
-- **[O] RESUME across connections** is not advertised — its place in the
-  handshake is SQ-64; so are the control TLVs §12.19 leaves unpinned.
-- **[D] Session tasks are threads** in this slice (no async runtime in the
-  workspace) — SQ-65; an idle connection's events arrive at its next request or
-  keepalive tick.
+- **[S] Watches (§9, §12.21)**: the kernel thread fills each subscriber's own
+  queue after every committed unit, at subscription, at a renewal and at a
+  resume — whole units, in order. The queue's room is the subscriber's credit: a
+  unit that does not fit STALLS the watch (its place is kept, nothing dropped)
+  until credit comes; only when the kernel's cache no longer holds that place
+  (`Kernel::watch_cache_floor`) is the subscriber told `RESUME_EXPIRED`, the
+  watch named. `WATCH_SUB` without `min_epoch` starts at the current epoch
+  (history is not news); with `min_epoch = e` it redelivers everything strictly
+  after `e` from the cache, at once — an `e` below the floor is refused. `kinds`
+  is a u64 bitmask (`1 << kind`, 0 = every kind); the events of one unit share
+  its epoch. `EVENT` carries `{watch_id, epoch, kind, node, transition?,
+  enabled?}`; `delta` is reserved until ED-18/ED-46.
+- **[S] RESUME (§5, §12.23):** a connection that ends without BYE leaves its
+  session resumable by its token for the TTL — its watches, its open txn, its
+  place under the cap. The reconnect sends `RESUME {token}` between PARAMS and
+  AUTH; the server evaluates it after AUTH: the token must be one it still
+  holds, offered by its own subject over the same transport. Then the session is
+  reattached — the same id, a fresh secret, a fresh single-use token, the
+  watches rewound to what the connection SENT (a unit that was cut comes again,
+  whole) — or, for any other offer, the same `RESUME_EXPIRED` byte for byte and
+  a fresh session. Without the RESUME capability no token is issued.
+- **[D] A node reference on the wire is `u32` LE**; `LINK`'s kind is one byte;
+  an edge id is `u64`; the inline value codec is `1` bool, `2` i64, `3` f64,
+  `5` string (`10` reserved for enum) — anything else is `INVALID_KEY`.
+- **[S] Session tasks are threads** until a profile's session target or QUIC
+  requires a runtime — then the model is a value of the host configuration
+  (SPEC-02 §12.24, amending §12.8). An idle connection's events arrive at its
+  next request or keepalive tick until a wakeup is added.
 
 ## 9. Words with exactly one meaning
 
@@ -511,3 +529,10 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-319 listener | node ids read as `u64`; `min_epoch = 0` read as "from the journal's start"; "strictly epoch-ordered" read as strictly increasing LSNs | the wire crate reads `u32`; absent means now; a unit's events share its epoch | fixed; one test pins each |
 | T-319 listener | a watch registered behind the current epoch got its backlog at the next commit | §12.21: the cache serves `min_epoch` at subscription | fixed; fan-out runs at subscribe |
 | T-303 engine | the SCRAM path matched the policy with `TlsState::Any` | §4: `tls_state` is part of the rule | fixed in T-319: the engine takes the connection's state |
+| T-319 listener | SQ-65 built threads without re-reading §12.8 (tokio, confirmed 2026-11-27) | rule 10: the contract is re-read before every task | surfaced to the owner; §12.24 amends §12.8 |
+| T-319 listener | the listener defined its own watch tags, AUTH/reply/grant tags overlapping other families; `read_codes` / `watch_codes` were a second error registry colliding on six numbers | one registry per kind (§7, §12.19); §12.11/§12.18: no code outside the registry | fixed: §12.22–§12.23, `registry_golden` |
+| T-319 listener | a full window read as "fallen behind" — the subscriber was told `RESUME_EXPIRED` at once | §12.21: it stalls, told only when the cache no longer holds its place | fixed; `Kernel::watch_cache_floor` decides |
+| T-319 listener | "behind the cache" tested as `cursor + 1 < oldest held` | LSN gaps between units are normal (AUTHZ records take LSNs) — every fresh watch was "lost" | fixed: the cache floor |
+| T-319 listener | a resumed watch rewound only what had been sent; one that sent nothing kept its queued cursor | nothing sent means nothing delivered | fixed: rewind to the watch's start |
+| T-319 listener | the delivery record was dropped on an error exit; the Renew was fire-and-forget | a crash is the case resume exists for; the connection drained before the kernel released the stalled units | fixed (found by mutations); Renew is a round trip |
+| T-319 listener | the RESUME frame's place after AUTH would have made the server wait for it | READY follows AUTH directly; the only placement is between PARAMS and AUTH, evaluated after AUTH | §12.23 |

@@ -303,6 +303,9 @@ pub struct Kernel {
     manifest: Manifest,
     events: VecDeque<WatchEvent>,
     events_dropped: u64,
+    /// The last LSN when the watch buffer was (re)started empty: nothing
+    /// before it was ever held.
+    events_open_lsn: u64,
     txn: Option<OpenTxn>,
     poisoned: Option<String>,
     /// Parsed parts by id — loaded on first read, dropped at checkpoint.
@@ -725,6 +728,7 @@ impl Kernel {
             manifest: Manifest::fresh(),
             events: VecDeque::new(),
             events_dropped: 0,
+            events_open_lsn: 0,
             txn: None,
             poisoned: None,
             parts: BTreeMap::new(),
@@ -825,6 +829,7 @@ impl Kernel {
             manifest: loaded.manifest,
             events: VecDeque::new(),
             events_dropped: 0,
+            events_open_lsn: 0,
             txn: None,
             poisoned: None,
             parts: BTreeMap::new(),
@@ -840,6 +845,9 @@ impl Kernel {
             checkpoint_failures: 0,
             advance_times: loaded.times,
         };
+        // The watch buffer starts here: nothing replayed from the journal
+        // is in it, and no event at or before this LSN ever will be.
+        kernel.events_open_lsn = kernel.last_lsn();
         kernel.seed_columns(loaded.parts)?;
         // A healed database gets a fresh generation at once: the damaged
         // parts are gone from disk before the first command.
@@ -1419,7 +1427,7 @@ impl Kernel {
                 self.txn = Some(other);
                 Err(err)
             }
-            None => Err(KernelError::new(codes::INVALID_KEY, "", "no open txn")),
+            None => Err(KernelError::new(codes::NO_OPEN_TXN, "", "no open txn")),
         }
     }
 
@@ -2439,6 +2447,21 @@ impl Kernel {
     /// Events dropped from the buffer since open.
     pub fn watch_events_dropped(&self) -> u64 {
         self.events_dropped
+    }
+
+    /// The lowest LSN from which the watch buffer still holds EVERY event
+    /// after it (§12.21's resume cache): the buffer starts empty at open —
+    /// nothing at or before that LSN was ever held — and drops its oldest
+    /// event when full, after which only the oldest held one's predecessor
+    /// is a complete starting point. LSN gaps between units are not losses.
+    pub fn watch_cache_floor(&self) -> u64 {
+        if self.events_dropped > 0 {
+            self.events
+                .front()
+                .map_or(self.events_open_lsn, |e| e.lsn.saturating_sub(1))
+        } else {
+            self.events_open_lsn
+        }
     }
 
     /// Is `node` inside the composition subtree rooted at `root`?

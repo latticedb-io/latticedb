@@ -10,27 +10,38 @@
 //!
 //! Event payload TLV: [epoch u64][kind u8][node u32][delta len u32][bytes].
 
+use crate::commands::codes;
 use crate::frame::FrameType;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
-/// Watch-side TLV tags (SPEC-02 §9; disjoint from §7/§8).
+/// The watch-plane TLV tags (SPEC-02 §9; §12.23) — ONE set, disjoint from
+/// every other family. An unknown watch is `NOT_FOUND`, a malformed watch
+/// request `INVALID_KEY` (§12.18): no code outside the §7 registry.
 pub mod watch_tags {
+    /// `u64` — WATCH_SUB's ACK / WATCH_UNSUB / EVENT.
     pub const WATCH_ID: u16 = 0x0070;
+    /// `u64` — WATCH_SUB's ACK: the current epoch.
     pub const CURRENT_EPOCH: u16 = 0x0071;
+    /// `u32` — WATCH_SUB: the root of the subtree watched (absent = all).
     pub const SUBTREE: u16 = 0x0072;
+    /// `u64` — WATCH_SUB: the kinds bitmask, `1 << kind` (0 = every kind).
     pub const KINDS: u16 = 0x0073;
+    /// `u64` — WATCH_SUB: the epoch the client has seen; strictly after it
+    /// is redelivered (absent = from now).
     pub const MIN_EPOCH: u16 = 0x0074;
+    /// `u64` — EVENT: the unit's epoch.
     pub const EVENT_EPOCH: u16 = 0x0075;
+    /// `u8` — EVENT: the kind (the bit position).
     pub const EVENT_KIND: u16 = 0x0076;
+    /// `u32` — EVENT: the node.
     pub const EVENT_NODE: u16 = 0x0077;
+    /// EVENT: the changed value — RESERVED (ED-46, with ED-18's codec).
     pub const EVENT_DELTA: u16 = 0x0078;
-}
-
-/// Watch error codes (0x03xx registry extension).
-pub mod watch_codes {
-    pub const WATCH_NOT_FOUND: u16 = 0x0317;
-    pub const BAD_WATCH_PARAMS: u16 = 0x0318;
+    /// `string` — EVENT: the transition an `action` event fired.
+    pub const EVENT_TRANSITION: u16 = 0x0079;
+    /// `u8` — EVENT: an `enabled` event's flag (1 enabled, 0 disabled).
+    pub const EVENT_ENABLED: u16 = 0x007A;
 }
 
 /// Mutation event kinds (SPEC-02 §9 closed set).
@@ -75,7 +86,7 @@ impl EventKind {
                         known.push(i.to_string());
                     }
                     return Err(WatchError {
-                        code: watch_codes::BAD_WATCH_PARAMS,
+                        code: codes::INVALID_KEY,
                         hint: format!("known kinds: {}", known.join(", ")),
                         detail: format!("unknown event kind {b}"),
                     });
@@ -182,7 +193,7 @@ impl WatchTable {
             .remove(&watch_id)
             .map(|_| ())
             .ok_or_else(|| WatchError {
-                code: watch_codes::WATCH_NOT_FOUND,
+                code: codes::NOT_FOUND,
                 hint: String::new(),
                 detail: format!("watch {watch_id} not found"),
             })
@@ -235,7 +246,7 @@ impl WatchTable {
     ) -> Result<Vec<MutationEvent>, WatchError> {
         let Some(sub) = self.subs.get_mut(&watch_id) else {
             return Err(WatchError {
-                code: watch_codes::WATCH_NOT_FOUND,
+                code: codes::NOT_FOUND,
                 hint: "subscribe first (WATCH_SUB)".into(),
                 detail: format!("watch {watch_id} not found"),
             });
@@ -314,7 +325,7 @@ impl WatchDispatch {
             Some(chunk) => Some(u64::from_le_bytes(*chunk)),
             None if payload.contains_key(&watch_tags::MIN_EPOCH) => {
                 return Err(WatchError {
-                    code: watch_codes::BAD_WATCH_PARAMS,
+                    code: codes::INVALID_KEY,
                     hint: "min_epoch expects 8 bytes".into(),
                     detail: "field has wrong length".into(),
                 });
@@ -338,21 +349,21 @@ impl WatchDispatch {
     ) -> Result<(), WatchError> {
         let Some(bytes) = payload.get(&watch_tags::WATCH_ID) else {
             return Err(WatchError {
-                code: watch_codes::BAD_WATCH_PARAMS,
+                code: codes::INVALID_KEY,
                 hint: "watch_id tag required".into(),
                 detail: "WATCH_UNSUB without watch_id".into(),
             });
         };
         if bytes.len() != 8 {
             return Err(WatchError {
-                code: watch_codes::BAD_WATCH_PARAMS,
+                code: codes::INVALID_KEY,
                 hint: "watch_id expects 8 bytes".into(),
                 detail: format!("field has {} bytes", bytes.len()),
             });
         }
         let Some(chunk) = bytes.first_chunk::<8>() else {
             return Err(WatchError {
-                code: watch_codes::BAD_WATCH_PARAMS,
+                code: codes::INVALID_KEY,
                 hint: "watch_id expects 8 bytes".into(),
                 detail: format!("field has {} bytes", bytes.len()),
             });
@@ -374,7 +385,7 @@ impl WatchDispatch {
                 Ok(Vec::new())
             }
             _ => Err(WatchError {
-                code: watch_codes::BAD_WATCH_PARAMS,
+                code: codes::INVALID_KEY,
                 hint: "watch frames: WATCH_SUB WATCH_UNSUB".into(),
                 detail: "frame is not a watch command".into(),
             }),

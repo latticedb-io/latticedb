@@ -204,7 +204,7 @@ fn wpt_5_2_txn_atomicity_none_applied_and_error_names_the_failing_command() {
         "the single LSN range is absent — nothing was journaled"
     );
     assert_eq!(digest(kernel.state()), live_before);
-    refused(kernel.commit_txn(0), codes::INVALID_KEY);
+    refused(kernel.commit_txn(0), codes::NO_OPEN_TXN);
 
     kernel.close().expect("close");
     let (reopened, report) = Kernel::open(&dir, options()).expect("reopen");

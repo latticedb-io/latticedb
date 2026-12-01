@@ -1,28 +1,32 @@
-//! The Host listener (SPEC-02 §1–§6; §12.19–12.21): the UDS and TCP data
-//! planes, the handshake, authentication and the session loop, over the
+//! The Host listener (SPEC-02 §1–§6, §9; §12.19–§12.24): the UDS and TCP
+//! data planes, the handshake, authentication and the session loop, over the
 //! assembled kernel. One kernel thread owns the database while the listener
 //! runs — every request crosses a bounded queue to it and every reply comes
 //! back on the request's own channel; one thread per connection does framing,
-//! credit, keepalive and the handshake. No async runtime is in the workspace
-//! yet: ARCHITECTURE §8's async session tasks are threads here (recorded in
-//! TASKS T-319 — whether they stay threads is the owner's call).
+//! credit, keepalive and the handshake. No async runtime is in the
+//! workspace: ARCHITECTURE §8's async session tasks are threads until the
+//! SQ-65 trigger (SPEC-02 §12.24) — a profile's session target, or QUIC.
 //!
-//! What this slice carries: HELLO → PARAMS → AUTH → READY with its
-//! `session_secret`, session id and credit; WINDOW_UPDATE, PING/PONG, BYE,
-//! CANCEL (the secret checked); TXN_BEGIN/COMMIT/ROLLBACK; the §7 write
-//! commands the provisional value codec covers (ED-18); WATCH_SUB /
-//! WATCH_UNSUB with EVENT pushes — each subscriber's queue is the listener's
-//! own, bounded by its credit (§12.21), filled by the kernel thread after
-//! every committed unit and drained by its connection after every reply and
-//! at every keepalive tick. Authentication: `uds_peer` (SCM_CREDENTIALS →
-//! the host map) and the two-step `scram_sha_256`; `trust` is library mode
-//! only and refused on the wire. Refused by name until their own slices:
-//! reads over the wire (Arrow payloads, T-406), TLS (T-402), RESUME across
-//! connections (its place in the handshake is SQ-64), ROW_APPEND and
-//! CELLS_APPEND (ED-18).
+//! What this slice carries: HELLO → PARAMS → (RESUME) → AUTH → READY with its
+//! `session_secret`, session id, resume token and credit; WINDOW_UPDATE,
+//! PING/PONG, BYE, CANCEL (the secret checked); TXN_BEGIN/COMMIT/ROLLBACK;
+//! the §7 write commands the provisional value codec covers (ED-18);
+//! WATCH_SUB / WATCH_UNSUB with EVENT pushes — each subscriber's queue is
+//! the listener's own, bounded by its credit (§12.21), filled by the kernel
+//! thread after every committed unit and at subscription, drained by its
+//! connection after every reply and at every keepalive tick; RESUME: a
+//! connection that ends without BYE leaves its session resumable by its
+//! token for the TTL, a reconnect that offers the token between PARAMS and
+//! AUTH gets it back once AUTH admits the connection — the same session id,
+//! a fresh token, its watches rewound to what the connection sent.
+//! Authentication: `uds_peer` (the kernel's credentials → the host map) and
+//! the two-step `scram_sha_256`; `trust` is library mode only and refused on
+//! the wire. Refused by name until their own slices: reads over the wire
+//! (Arrow payloads, T-406), TLS (T-402), ROW_APPEND and CELLS_APPEND (ED-18).
 //!
-//! Tags the DECs pin (§12.19) are used as written; the rest of the control
-//! TLVs here are code-owned until SQ-64 is decided, like the §7–§8 tags.
+//! Every tag and code comes from the wire crate's registries, pinned to the
+//! spec by `lattice-wire` registry_golden; the read plane's tags are
+//! provisional until T-406.
 
 use lattice_core::ids::NodeId;
 use lattice_core::value::Value;
@@ -32,11 +36,20 @@ use lattice_tx::{Command, Kernel, KernelError, Reply, Subject, WatchEvent, codes
 use lattice_validate::RequiredScope;
 use lattice_wire::auth::{AuthEngine, TlsState};
 use lattice_wire::commands::tags as wire;
+use lattice_wire::control::tags::{
+    AUTH_DATA, AUTH_METHOD, AUTH_STEP, CAPABILITIES, CREDIT, CREDIT_BYTES, DATABASE, EDGE_ID,
+    ERROR_CODE, ERROR_DETAIL, ERROR_HINT, FIRST_LSN, LAST_LSN, MAX_FRAME, NODE, NONCE,
+    PROTOCOL_VERSION, REQUEST_ID, RESUME_TOKEN, RESUME_TTL, SESSION_ID, SESSION_SECRET, STATE,
+};
 use lattice_wire::frame::{
     Frame, FrameError, FrameType, HEADER_LEN, check_frame_bound, parse_frame,
 };
 use lattice_wire::handshake::{Capabilities, WIRE_PROTOCOL_VERSION, process_hello};
 use lattice_wire::tlv::TlvMap;
+use lattice_wire::watches::watch_tags::{
+    CURRENT_EPOCH, EVENT_ENABLED, EVENT_EPOCH, EVENT_KIND, EVENT_NODE, EVENT_TRANSITION, KINDS,
+    MIN_EPOCH, SUBTREE, WATCH_ID,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -154,9 +167,29 @@ enum Request {
     /// enforced (SPEC-02 §10).
     Open {
         subject: Subject,
+        /// The session's resume token (empty: the client negotiated no
+        /// RESUME, so a disconnect ends the session).
+        token: String,
         queue: Arc<Mutex<WatchQueue>>,
         /// The session's id once admitted.
         reply: SyncSender<Result<u64, Vec<u8>>>,
+    },
+    /// A reconnect offers a token (SPEC-02 §5, §12.23): the session it
+    /// names is reattached under a fresh token, or refused.
+    Resume {
+        offered: String,
+        fresh: String,
+        subject: Subject,
+        listener: &'static str,
+        queue: Arc<Mutex<WatchQueue>>,
+        reply: SyncSender<Result<Resumed, Vec<u8>>>,
+    },
+    /// The connection ended without BYE: the session stays resumable until
+    /// its token's TTL, its watches rewound to what was delivered.
+    Release {
+        session: u64,
+        listener: &'static str,
+        delivered: BTreeMap<u64, u64>,
     },
     Write {
         session: u64,
@@ -182,15 +215,16 @@ enum Request {
         session: u64,
         watch_id: u64,
     },
-    UnwatchAll {
-        session: u64,
-    },
-    /// Credit renewed: room for that many more held events (§12.21).
+    /// Credit renewed: room for that many more held events (§12.21). A
+    /// round trip — the connection drains only once the kernel has
+    /// released what the subscriber waited for.
     Renew {
         session: u64,
         frames: u32,
+        reply: SyncSender<()>,
     },
-    /// The session ended: its watches go, its explicit txn rolls back.
+    /// The session ended by BYE: its watches go, its explicit txn rolls
+    /// back, its place under the cap is free.
     Drop {
         session: u64,
     },
@@ -408,39 +442,8 @@ fn accept_loop(acceptor: Acceptor, shared: Arc<Shared>) {
     }
 }
 
-// -- control-plane TLV tags (SPEC-02 §12.19 pins the first nine) ----------------
-
-const REQUEST_ID: u16 = 0x0001;
-const DATABASE: u16 = 0x0002;
-const PROTOCOL_VERSION: u16 = 0x0010;
-const CAPABILITIES: u16 = 0x0011;
-const MAX_FRAME: u16 = 0x0012;
-const CREDIT: u16 = 0x0020;
-const SESSION_SECRET: u16 = 0x0021;
-const NONCE: u16 = 0x0030;
-// Code-owned until SQ-64 is decided.
-const ERROR_CODE: u16 = 0x0003;
-const ERROR_HINT: u16 = 0x0004;
-const ERROR_DETAIL: u16 = 0x0005;
-const RESUME_TTL: u16 = 0x0013;
-const CREDIT_BYTES: u16 = 0x0023;
-const SESSION_ID: u16 = 0x0024;
-const AUTH_METHOD: u16 = 0x0040;
-const AUTH_STEP: u16 = 0x0041;
-const AUTH_DATA: u16 = 0x0042;
-const NODE: u16 = 0x0050;
-const EDGE_ID: u16 = 0x0051;
-const FIRST_LSN: u16 = 0x0052;
-const LAST_LSN: u16 = 0x0053;
-const WATCH_ID: u16 = 0x0054;
-const EPOCH: u16 = 0x0055;
-const KINDS: u16 = 0x0056;
-const SUBTREE: u16 = 0x0057;
-const TRANSITION: u16 = 0x0058;
-const ENABLED: u16 = 0x0059;
-const ROLE: u16 = 0x0060;
-const GRANT_SUBJECT: u16 = 0x0061;
-const GRANT_TARGET: u16 = 0x0062;
+// The registries live in the wire crate and are pinned to the spec by
+// `lattice-wire` registry_golden (SPEC-02 §12.19, §12.22, §12.23).
 
 /// Events read from the kernel per watch per committed unit — a fixed
 /// internal batch, not a tunable.
@@ -564,20 +567,38 @@ impl Outbox {
 }
 
 /// Flush everything credit now allows; the queue keeps the rest.
-fn flush(stream: &mut Stream, outbox: &mut Outbox) -> Result<(), String> {
+fn flush(
+    stream: &mut Stream,
+    outbox: &mut Outbox,
+    sent: &mut BTreeMap<u64, u64>,
+) -> Result<(), String> {
     while let Some(frame) = outbox.pop_ready() {
         send(stream, &frame)?;
+        note_sent(&frame, sent);
     }
     Ok(())
 }
 
+/// An EVENT that left the connection is delivered: its epoch is what the
+/// watch resumes from.
+fn note_sent(frame: &Frame, sent: &mut BTreeMap<u64, u64>) {
+    if let Some((watch, epoch)) = event_of(frame) {
+        sent.insert(watch, epoch);
+    }
+}
+
 /// One session's watch queue (§12.21): the listener's own holding area,
-/// filled by the kernel thread, bounded by the subscriber's credit.
+/// filled by the kernel thread, bounded by the subscriber's credit. A
+/// subscriber whose window is full STALLS — its watch keeps its place and
+/// nothing is dropped — until the kernel's cache no longer holds that place;
+/// then it is told (`lost`), never truncated.
 struct WatchQueue {
     events: VecDeque<(u64, WatchEvent)>,
-    /// Events still held for this subscriber before it has fallen behind.
+    /// Events still held for this subscriber before it stalls.
     room: usize,
-    fallen_behind: bool,
+    /// Watches the cache could no longer continue: the connection is told
+    /// `RESUME_EXPIRED` for each, by name.
+    lost: Vec<u64>,
 }
 
 impl WatchQueue {
@@ -585,14 +606,13 @@ impl WatchQueue {
         Self {
             events: VecDeque::new(),
             room,
-            fallen_behind: false,
+            lost: Vec::new(),
         }
     }
 
-    /// Hold one event; `false` = no room, the subscriber fell behind.
+    /// Hold one event; `false` = no room (the subscriber stalls).
     fn push(&mut self, watch_id: u64, event: WatchEvent) -> bool {
         if self.room == 0 {
-            self.fallen_behind = true;
             return false;
         }
         self.room -= 1;
@@ -676,9 +696,10 @@ fn serve_connection(
         );
         return Err("unknown database".into());
     }
-    // The host advertises what it carries: pipelining and watches (resume
-    // across connections waits for SQ-64; Arrow for T-406).
-    let server_caps = Capabilities(Capabilities::PIPELINE | Capabilities::WATCH);
+    // The host advertises what it carries: pipelining, watches and resume
+    // across connections (§12.23); Arrow waits for T-406.
+    let server_caps =
+        Capabilities(Capabilities::PIPELINE | Capabilities::WATCH | Capabilities::RESUME);
     let negotiated = match process_hello(
         le_u32(&tlv, PROTOCOL_VERSION).unwrap_or(0),
         tlv.get_u64(CAPABILITIES).unwrap_or(0),
@@ -718,53 +739,293 @@ fn serve_connection(
     params.put_u64(MAX_FRAME, max_frame);
     send(&mut stream, &Frame::new(FrameType::Params, params.encode()))?;
 
-    // -- AUTH, the session, READY.
-    let (subject, request_id) = authenticate(&mut stream, &shared, listener, &source)?;
-    let queue = Arc::new(Mutex::new(WatchQueue::new(
-        shared.credit_frames.max(1) as usize
-    )));
-    let (tx, rx) = sync_channel(1);
-    shared
-        .requests
-        .send(Request::Open {
-            subject,
-            queue: Arc::clone(&queue),
-            reply: tx,
-        })
-        .map_err(|_| "the kernel thread is gone")?;
-    // The kernel thread numbers the session it admits: a refused one takes
-    // no id.
-    let session = match rx.recv() {
-        Ok(Ok(session)) => session,
-        Ok(Err(payload)) => {
-            let _ = send(&mut stream, &Frame::new(FrameType::Error, payload));
-            return Err("session refused".into());
+    // -- A reconnect offers its token between PARAMS and AUTH; it is
+    // evaluated once AUTH has admitted the connection (§5, §12.23).
+    let mut offered: Option<String> = None;
+    let mut first = read_handshake_frame(&mut stream, max_frame)?;
+    if first.frame_type == FrameType::Resume {
+        if !negotiated.capabilities.contains(Capabilities::RESUME) {
+            let text = "RESUME without the RESUME capability";
+            let _ = send(
+                &mut stream,
+                &Frame::new(
+                    FrameType::Error,
+                    error_payload(0, codes::CAPABILITY_MISMATCH, "RESUME", text),
+                ),
+            );
+            return Err(text.into());
         }
-        Err(_) => return Err("no reply to the session open".into()),
+        let tlv = match TlvMap::decode_request(&first.payload) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = send(
+                    &mut stream,
+                    &Frame::new(
+                        FrameType::Error,
+                        error_payload(0, codes::INVALID_KEY, "RESUME", &e.to_string()),
+                    ),
+                );
+                return Err(format!("RESUME: {e}"));
+            }
+        };
+        match tlv.get(RESUME_TOKEN) {
+            Some(token) if token.len() == TOKEN_LEN => {
+                offered = Some(hex(token));
+                first = read_handshake_frame(&mut stream, max_frame)?;
+            }
+            _ => {
+                let _ = send(
+                    &mut stream,
+                    &Frame::new(
+                        FrameType::Error,
+                        error_payload(
+                            0,
+                            codes::INVALID_KEY,
+                            "RESUME",
+                            "a resume_token of 32 bytes",
+                        ),
+                    ),
+                );
+                return Err("RESUME without a token".into());
+            }
+        }
+    }
+
+    // -- AUTH, then the session and READY: the one the token reattaches, or
+    // a fresh one after `RESUME_EXPIRED`.
+    let (subject, request_id) = authenticate(&mut stream, &shared, listener, &source, first)?;
+    let resumable = negotiated.capabilities.contains(Capabilities::RESUME);
+    // A token is 32 opaque bytes from the host's entropy; the kernel thread
+    // keys resumable sessions by their hex.
+    let fresh_token = |shared: &Shared| -> Result<Vec<u8>, String> {
+        if resumable {
+            Ok((shared.secret_fn)()?.to_vec())
+        } else {
+            Ok(Vec::new())
+        }
     };
-    let outcome = session_loop(&mut stream, &shared, session, &queue, max_frame, request_id);
-    // Whatever ended the loop, the kernel thread hears of it.
-    let _ = shared.requests.send(Request::Drop { session });
-    outcome
+    let (queue, resumed, token_bytes) = match &offered {
+        Some(token_offered) => {
+            let queue = new_queue(&shared);
+            let fresh = fresh_token(&shared)?;
+            let (tx, rx) = sync_channel(1);
+            shared
+                .requests
+                .send(Request::Resume {
+                    offered: token_offered.clone(),
+                    fresh: hex(&fresh),
+                    subject: subject.clone(),
+                    listener,
+                    queue: Arc::clone(&queue),
+                    reply: tx,
+                })
+                .map_err(|_| "the kernel thread is gone")?;
+            match rx.recv() {
+                Ok(Ok(resumed)) => (queue, Some(resumed), fresh),
+                Ok(Err(payload)) => {
+                    // The session restarts fresh (§5).
+                    let _ = send(&mut stream, &Frame::new(FrameType::Error, payload));
+                    let fresh = fresh_token(&shared)?;
+                    (new_queue(&shared), None, fresh)
+                }
+                Err(_) => return Err("no reply to the resume".into()),
+            }
+        }
+        None => {
+            let fresh = fresh_token(&shared)?;
+            (new_queue(&shared), None, fresh)
+        }
+    };
+    let session = match &resumed {
+        Some(resumed) => resumed.session,
+        None => {
+            let (tx, rx) = sync_channel(1);
+            shared
+                .requests
+                .send(Request::Open {
+                    subject,
+                    token: hex(&token_bytes),
+                    queue: Arc::clone(&queue),
+                    reply: tx,
+                })
+                .map_err(|_| "the kernel thread is gone")?;
+            // The kernel thread numbers the session it admits: a refused one
+            // takes no id.
+            match rx.recv() {
+                Ok(Ok(session)) => session,
+                Ok(Err(payload)) => {
+                    let _ = send(&mut stream, &Frame::new(FrameType::Error, payload));
+                    return Err("session refused".into());
+                }
+                Err(_) => return Err("no reply to the session open".into()),
+            }
+        }
+    };
+    let line = Line {
+        session,
+        queue: Arc::clone(&queue),
+    };
+    let (delivery, ended) = match session_loop(
+        &mut stream,
+        &shared,
+        &line,
+        max_frame,
+        request_id,
+        token_bytes,
+    ) {
+        Ok((delivery, bye)) => (delivery, Ok(bye)),
+        Err((delivery, e)) => (delivery, Err(e)),
+    };
+    // Whatever ended the loop, the kernel thread hears of it: a BYE ends the
+    // session; anything else leaves it resumable until its token's TTL.
+    let _ = shared.requests.send(if ended == Ok(true) {
+        Request::Drop { session }
+    } else {
+        Request::Release {
+            session,
+            listener,
+            delivered: delivery.cursor(),
+        }
+    });
+    ended.map(|_| ())
 }
 
+/// A session token: 32 opaque bytes from the host's entropy.
+const TOKEN_LEN: usize = 32;
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn new_queue(shared: &Shared) -> Arc<Mutex<WatchQueue>> {
+    Arc::new(Mutex::new(WatchQueue::new(
+        shared.credit_frames.max(1) as usize
+    )))
+}
+
+/// The next handshake frame, refused by name when it does not decode.
+fn read_handshake_frame(stream: &mut Stream, max_frame: u64) -> Result<Frame, String> {
+    match read_frame(stream, max_frame) {
+        Ok(f) => Ok(f),
+        Err(ReadFault::Idle) => Err("no AUTH in time".into()),
+        Err(ReadFault::Closed(r)) => Err(r),
+        Err(ReadFault::Refused(code, text)) => {
+            let _ = send(
+                stream,
+                &Frame::new(FrameType::Error, error_payload(0, code, &text, "")),
+            );
+            Err(text)
+        }
+    }
+}
+
+/// A session's line to the kernel thread: its id and the queue the kernel
+/// fills for it.
+struct Line {
+    session: u64,
+    queue: Arc<Mutex<WatchQueue>>,
+}
+
+/// What a connection delivered — for the resume it may get (§5): the last
+/// epoch it SENT per watch, and the watches with events still unsent when
+/// it ended.
+#[derive(Default)]
+struct Delivery {
+    sent: BTreeMap<u64, u64>,
+    pending: Vec<u64>,
+}
+
+impl Delivery {
+    /// The cursor each watch resumes from: what was sent — or the epoch
+    /// before the last one sent, when events of that unit were still unsent
+    /// (the unit is delivered again rather than cut in two).
+    fn cursor(&self) -> BTreeMap<u64, u64> {
+        self.sent
+            .iter()
+            .map(|(watch, epoch)| {
+                let from = if self.pending.contains(watch) {
+                    epoch.saturating_sub(1)
+                } else {
+                    *epoch
+                };
+                (*watch, from)
+            })
+            .collect()
+    }
+}
+
+/// READY, then the session loop. Returns what the connection delivered and
+/// whether the client ended it with BYE.
 fn session_loop(
     stream: &mut Stream,
     shared: &Arc<Shared>,
-    session: u64,
-    queue: &Arc<Mutex<WatchQueue>>,
+    line: &Line,
     max_frame: u64,
     request_id: u64,
-) -> Result<(), String> {
-    let secret = (shared.secret_fn)()?;
+    // The raw token READY carries (empty: the client negotiated no RESUME).
+    token: Vec<u8>,
+) -> Result<(Delivery, bool), (Delivery, String)> {
+    let failed = |e: String| (Delivery::default(), e);
+    let secret = (shared.secret_fn)().map_err(failed)?;
     let mut ready = TlvMap::new();
     ready.put_u64(REQUEST_ID, request_id);
-    ready.put_u64(SESSION_ID, session);
+    ready.put_u64(SESSION_ID, line.session);
     ready.put(SESSION_SECRET, secret.to_vec());
+    if !token.is_empty() {
+        ready.put(RESUME_TOKEN, token);
+    }
     ready.put(CREDIT, shared.credit_frames.to_le_bytes().to_vec());
     ready.put_u64(CREDIT_BYTES, shared.credit_bytes);
-    send(stream, &Frame::new(FrameType::Ready, ready.encode()))?;
+    send(stream, &Frame::new(FrameType::Ready, ready.encode())).map_err(failed)?;
     let mut outbox = Outbox::new(shared.credit_frames, shared.credit_bytes);
+    let mut delivery = Delivery::default();
+    // A resumed session's backlog follows its READY at once.
+    drain_events(stream, line, &mut outbox, &mut delivery.sent).map_err(failed)?;
+    flush(stream, &mut outbox, &mut delivery.sent).map_err(failed)?;
+    let outcome = session_body(
+        stream,
+        shared,
+        line,
+        &mut outbox,
+        max_frame,
+        &secret,
+        &mut delivery.sent,
+    );
+    // What never left this connection is pending for the resume.
+    for frame in &outbox.queue {
+        if let Some((watch, _)) = event_of(frame) {
+            delivery.pending.push(watch);
+        }
+    }
+    for (watch, _) in locked(&line.queue).events.iter() {
+        delivery.pending.push(*watch);
+    }
+    // What left a connection that ended badly still counts: it is what a
+    // resume rewinds to.
+    match outcome {
+        Ok(bye) => Ok((delivery, bye)),
+        Err(e) => Err((delivery, e)),
+    }
+}
+
+/// The watch and epoch an EVENT frame carries, if it is one.
+fn event_of(frame: &Frame) -> Option<(u64, u64)> {
+    if frame.frame_type != FrameType::Event {
+        return None;
+    }
+    let t = TlvMap::decode(&frame.payload).ok()?;
+    Some((t.get_u64(WATCH_ID)?, t.get_u64(EVENT_EPOCH)?))
+}
+
+fn session_body(
+    stream: &mut Stream,
+    shared: &Arc<Shared>,
+    line: &Line,
+    outbox: &mut Outbox,
+    max_frame: u64,
+    secret: &[u8],
+    sent: &mut BTreeMap<u64, u64>,
+) -> Result<bool, String> {
     let mut misses = 0u32;
     let interval = Duration::from_millis(shared.keepalive_interval_ms.max(1));
     stream
@@ -788,7 +1049,7 @@ fn session_loop(
                 if let Some(f) = outbox.push(Frame::new(FrameType::Ping, ping.encode())) {
                     send(stream, &f)?;
                 }
-                drain_events(stream, shared, session, queue, &mut outbox)?;
+                drain_events(stream, line, outbox, sent)?;
                 continue;
             }
             Err(ReadFault::Closed(r)) => return Err(r),
@@ -812,11 +1073,20 @@ fn session_loop(
                     .unwrap_or(0);
                 outbox.grant(frames, bytes);
                 if frames > 0 {
-                    // Blocking: a renewal the kernel thread never heard of
-                    // would read as "fell behind" on its side.
-                    let _ = shared.requests.send(Request::Renew { session, frames });
+                    // A round trip: the units the renewal releases are in
+                    // the queue before they are drained.
+                    let (tx, rx) = sync_channel(1);
+                    let _ = shared.requests.send(Request::Renew {
+                        session: line.session,
+                        frames,
+                        reply: tx,
+                    });
+                    let _ = rx.recv();
                 }
-                flush(stream, &mut outbox)?;
+                // Credit is also what a stalled watch waited for: its units
+                // are in the queue now.
+                drain_events(stream, line, outbox, sent)?;
+                flush(stream, outbox, sent)?;
                 continue;
             }
             FrameType::Ping => {
@@ -826,7 +1096,7 @@ fn session_loop(
                 r.put_u64(NONCE, nonce);
                 Frame::new(FrameType::Pong, r.encode())
             }
-            FrameType::Bye => return Ok(()),
+            FrameType::Bye => return Ok(true),
             FrameType::Cancel => {
                 // CANCEL carries the session's secret (§5, §12.19): another
                 // session's secret is ignored — and logged, without the
@@ -839,7 +1109,7 @@ fn session_loop(
                     tracing::warn!(
                         target: "latticedb::security",
                         event = "security.cancel_secret_mismatch",
-                        session,
+                        session = line.session,
                         "CANCEL with another session's secret ignored"
                     );
                     continue;
@@ -856,7 +1126,7 @@ fn session_loop(
                     request_id,
                     codes::CAPABILITY_MISMATCH,
                     "RESUME",
-                    "resume across connections is not carried by this host",
+                    "RESUME belongs to the handshake, between PARAMS and AUTH",
                 ),
             ),
             FrameType::TxnBegin | FrameType::TxnCommit | FrameType::TxnRollback => {
@@ -865,7 +1135,7 @@ fn session_loop(
                     FrameType::TxnCommit => Some(false),
                     _ => None,
                 };
-                match kernel_txn(shared, session, begin) {
+                match kernel_txn(shared, line.session, begin) {
                     Ok(t) => Frame::new(FrameType::Ack, t.encode()),
                     Err(e) => Frame::new(FrameType::Error, error_from(request_id, &e)),
                 }
@@ -874,10 +1144,10 @@ fn session_loop(
                 let kinds = tlv.as_ref().and_then(|t| t.get_u64(KINDS)).unwrap_or(0);
                 let min_epoch = tlv
                     .as_ref()
-                    .and_then(|t| t.get_u64(EPOCH))
+                    .and_then(|t| t.get_u64(MIN_EPOCH))
                     .filter(|e| *e > 0);
                 let subtree = tlv.as_ref().and_then(|t| le_u32(t, SUBTREE));
-                match kernel_watch(shared, session, kinds, min_epoch, subtree.map(NodeId)) {
+                match kernel_watch(shared, line.session, kinds, min_epoch, subtree.map(NodeId)) {
                     Ok(t) => Frame::new(FrameType::Ack, t.encode()),
                     Err(e) => Frame::new(FrameType::Error, error_from(request_id, &e)),
                 }
@@ -885,7 +1155,7 @@ fn session_loop(
             FrameType::WatchUnsub => {
                 let id = tlv.as_ref().and_then(|t| t.get_u64(WATCH_ID)).unwrap_or(0);
                 let _ = shared.requests.send(Request::Unwatch {
-                    session,
+                    session: line.session,
                     watch_id: id,
                 });
                 let mut r = TlvMap::new();
@@ -897,7 +1167,7 @@ fn session_loop(
                 shared
                     .requests
                     .send(Request::Write {
-                        session,
+                        session: line.session,
                         frame_type: ft,
                         payload: frame.payload.clone(),
                         reply: tx,
@@ -954,8 +1224,8 @@ fn session_loop(
             send(stream, &f)?;
         }
         // The events of the unit just committed follow its reply.
-        drain_events(stream, shared, session, queue, &mut outbox)?;
-        flush(stream, &mut outbox)?;
+        drain_events(stream, line, outbox, sent)?;
+        flush(stream, outbox, sent)?;
     }
 }
 
@@ -974,55 +1244,49 @@ fn is_write(ft: FrameType) -> bool {
 }
 
 /// Move what the kernel thread holds for this session into the outbox. A
-/// subscriber that fell behind its credit is told (`RESUME_EXPIRED`) and
-/// loses its watches — never a silent gap (§12.21).
+/// watch the cache could no longer continue is told (`RESUME_EXPIRED`, by
+/// name) — never a silent gap (§12.21).
 fn drain_events(
     stream: &mut Stream,
-    shared: &Arc<Shared>,
-    session: u64,
-    queue: &Arc<Mutex<WatchQueue>>,
+    line: &Line,
     outbox: &mut Outbox,
+    sent: &mut BTreeMap<u64, u64>,
 ) -> Result<(), String> {
-    let (fallen, events) = {
-        let mut q = locked(queue);
-        let held = std::mem::take(&mut q.events);
-        if q.fallen_behind {
-            q.fallen_behind = false;
-            (true, held)
-        } else {
-            (false, held)
-        }
+    let (lost, events) = {
+        let mut q = locked(&line.queue);
+        (std::mem::take(&mut q.lost), std::mem::take(&mut q.events))
     };
-    if fallen {
-        let _ = shared.requests.send(Request::UnwatchAll { session });
-        let frame = Frame::new(
-            FrameType::Error,
-            error_payload(
-                0,
-                codes::RESUME_EXPIRED,
-                "WATCH",
-                "the subscriber fell behind its credit; resubscribe from a retained epoch",
-            ),
-        );
-        if let Some(f) = outbox.push(frame) {
-            send(stream, &f)?;
-        }
-        return Ok(());
-    }
     for (watch_id, ev) in events {
         let mut r = TlvMap::new();
         r.put_u64(REQUEST_ID, 0);
         r.put_u64(WATCH_ID, watch_id);
-        r.put_u64(EPOCH, ev.lsn);
-        r.put(KINDS, vec![ev.event.kind as u8]);
-        r.put(NODE, ev.event.node.0.to_le_bytes().to_vec());
+        r.put_u64(EVENT_EPOCH, ev.lsn);
+        r.put(EVENT_KIND, vec![ev.event.kind as u8]);
+        r.put(EVENT_NODE, ev.event.node.0.to_le_bytes().to_vec());
         if let Some(t) = &ev.event.transition {
-            r.put_str(TRANSITION, t.as_str());
+            r.put_str(EVENT_TRANSITION, t.as_str());
         }
         if let Some(e) = ev.event.enabled {
-            r.put(ENABLED, vec![u8::from(e)]);
+            r.put(EVENT_ENABLED, vec![u8::from(e)]);
         }
-        if let Some(f) = outbox.push(Frame::new(FrameType::Event, r.encode())) {
+        let frame = Frame::new(FrameType::Event, r.encode());
+        if let Some(f) = outbox.push(frame) {
+            send(stream, &f)?;
+            note_sent(&f, sent);
+        }
+    }
+    for watch in lost {
+        let mut t = TlvMap::new();
+        t.put_u64(REQUEST_ID, 0);
+        t.put(ERROR_CODE, codes::RESUME_EXPIRED.to_le_bytes().to_vec());
+        t.put_str(ERROR_HINT, "WATCH");
+        t.put_str(
+            ERROR_DETAIL,
+            "the kernel's cache no longer holds this watch's epoch; resubscribe from a retained epoch",
+        );
+        t.put_u64(WATCH_ID, watch);
+        let frame = Frame::new(FrameType::Error, t.encode());
+        if let Some(f) = outbox.push(frame) {
             send(stream, &f)?;
         }
     }
@@ -1072,6 +1336,7 @@ fn authenticate(
     shared: &Arc<Shared>,
     listener: &str,
     source: &str,
+    frame: Frame,
 ) -> Result<(Subject, u64), String> {
     let refused = |stream: &mut Stream, request_id: u64, hint: &str| {
         let _ = send(
@@ -1082,18 +1347,6 @@ fn authenticate(
             ),
         );
         format!("AUTH_FAILED: {hint}")
-    };
-    let frame = match read_frame(stream, shared.max_frame_bytes) {
-        Ok(f) => f,
-        Err(ReadFault::Idle) => return Err("no AUTH in time".into()),
-        Err(ReadFault::Closed(r)) => return Err(r),
-        Err(ReadFault::Refused(code, text)) => {
-            let _ = send(
-                stream,
-                &Frame::new(FrameType::Error, error_payload(0, code, &text, "")),
-            );
-            return Err(text);
-        }
     };
     if frame.frame_type != FrameType::Auth {
         return Err(refused(stream, 0, "expected AUTH"));
@@ -1250,7 +1503,11 @@ fn kernel_watch(
 struct Watch {
     /// Bit per `EventKind`; 0 = every kind.
     kinds: u64,
-    /// The last LSN served; the next event is strictly after it.
+    /// The LSN it was subscribed from: a resume that delivered nothing
+    /// rewinds to here.
+    from: u64,
+    /// The last LSN held for the subscriber; the next unit is strictly
+    /// after it.
     cursor: u64,
     /// Only events of nodes under this root.
     subtree: Option<NodeId>,
@@ -1268,6 +1525,8 @@ impl Watch {
 
 struct SessionState {
     subject: Subject,
+    /// The token a reconnect may resume this session by.
+    token: String,
     watches: BTreeMap<u64, Watch>,
     next_watch: u64,
     queue: Arc<Mutex<WatchQueue>>,
@@ -1283,14 +1542,17 @@ fn kernel_thread(
     shared: Arc<Shared>,
 ) {
     let mut sessions: BTreeMap<u64, SessionState> = BTreeMap::new();
+    let mut resumable: BTreeMap<String, Resumable> = BTreeMap::new();
     while let Ok(req) = requests.recv() {
         match req {
             Request::Shutdown => break,
             Request::Open {
                 subject,
+                token,
                 queue,
                 reply,
             } => {
+                expire_resumable(&mut kernel, &mut resumable, &shared);
                 let mut counts = locked(&shared.sessions_per_subject);
                 let open = counts.entry(subject.id.clone()).or_insert(0);
                 let answer = if *open >= shared.session_cap_per_subject {
@@ -1309,6 +1571,7 @@ fn kernel_thread(
                         session,
                         SessionState {
                             subject,
+                            token,
                             watches: BTreeMap::new(),
                             next_watch: 1,
                             queue,
@@ -1317,6 +1580,86 @@ fn kernel_thread(
                     Ok(session)
                 };
                 let _ = reply.send(answer);
+            }
+            Request::Resume {
+                offered,
+                fresh,
+                subject,
+                listener,
+                queue,
+                reply,
+            } => {
+                expire_resumable(&mut kernel, &mut resumable, &shared);
+                let expired = || {
+                    error_payload(
+                        0,
+                        codes::RESUME_EXPIRED,
+                        "RESUME",
+                        "token unknown or expired",
+                    )
+                };
+                let answer = match resumable.remove(&offered) {
+                    None => Err(expired()),
+                    // The token belongs to its subject and its transport
+                    // class; anyone else gets the generic answer.
+                    Some(found)
+                        if found.state.subject.id != subject.id || found.listener != listener =>
+                    {
+                        tracing::warn!(
+                            target: "latticedb::security",
+                            event = "security.resume_refused",
+                            session = found.session,
+                            "RESUME with another subject's or transport's token refused"
+                        );
+                        resumable.insert(offered, found);
+                        Err(expired())
+                    }
+                    Some(mut found) => {
+                        let session = found.session;
+                        // The token is single-use: the next one is the READY's.
+                        // (A watch the cache can no longer continue is
+                        // dropped and named by the fan-out that follows —
+                        // §12.21.)
+                        found.state.token = fresh;
+                        found.state.queue = queue;
+                        sessions.insert(session, found.state);
+                        fan_out(&kernel, &mut sessions);
+                        Ok(Resumed { session })
+                    }
+                };
+                let _ = reply.send(answer);
+            }
+            Request::Release {
+                session,
+                listener,
+                delivered,
+            } => {
+                expire_resumable(&mut kernel, &mut resumable, &shared);
+                let Some(mut state) = sessions.remove(&session) else {
+                    continue;
+                };
+                if state.token.is_empty() {
+                    finalize(&mut kernel, &shared, session, &state);
+                    continue;
+                }
+                // Each watch resumes from what the connection SENT — or from
+                // its start, if it sent nothing.
+                for (id, watch) in state.watches.iter_mut() {
+                    watch.cursor = delivered.get(id).map_or(watch.from, |sent| {
+                        let sent = *sent;
+                        watch.cursor.min(sent)
+                    });
+                }
+                let released_us = (shared.clock)();
+                resumable.insert(
+                    state.token.clone(),
+                    Resumable {
+                        session,
+                        state,
+                        released_us,
+                        listener,
+                    },
+                );
             }
             Request::Write {
                 session,
@@ -1374,7 +1717,7 @@ fn kernel_thread(
                 subtree,
                 reply,
             } => {
-                let horizon = kernel.watch_events_since(0, 1).first().map_or(0, |e| e.lsn);
+                let floor = kernel.watch_cache_floor();
                 let answer = 'admit: {
                     let Some(state) = sessions.get_mut(&session) else {
                         break 'admit Err(error_payload(0, codes::AUTH_FAILED, "no session", ""));
@@ -1382,12 +1725,12 @@ fn kernel_thread(
                     match min_epoch {
                         // §12.21: the kernel's buffer is the resume cache —
                         // an epoch it no longer holds is refused, never skipped.
-                        Some(e) if e + 1 < horizon => Err(error_payload(
+                        Some(e) if e < floor => Err(error_payload(
                             0,
                             codes::RESUME_EXPIRED,
                             "WATCH_SUB",
                             &format!(
-                                "the retained events begin at {horizon}; `{e}` is no longer held"
+                                "the retained events start after `{floor}`; `{e}` is no longer held"
                             ),
                         )),
                         // No `min_epoch` = from the current epoch on.
@@ -1399,13 +1742,14 @@ fn kernel_thread(
                                 watch_id,
                                 Watch {
                                     kinds,
+                                    from: from.unwrap_or(current),
                                     cursor: from.unwrap_or(current),
                                     subtree,
                                 },
                             );
                             let mut t = TlvMap::new();
                             t.put_u64(WATCH_ID, watch_id);
-                            t.put_u64(EPOCH, current);
+                            t.put_u64(CURRENT_EPOCH, current);
                             Ok(t)
                         }
                     }
@@ -1422,31 +1766,31 @@ fn kernel_thread(
                     state.watches.remove(&watch_id);
                 }
             }
-            Request::UnwatchAll { session } => {
-                if let Some(state) = sessions.get_mut(&session) {
-                    state.watches.clear();
-                }
-            }
-            Request::Renew { session, frames } => {
+            Request::Renew {
+                session,
+                frames,
+                reply,
+            } => {
                 if let Some(state) = sessions.get(&session) {
                     locked(&state.queue).renew(frames);
+                    // Credit is what a stalled subscriber waits for.
+                    fan_out(&kernel, &mut sessions);
                 }
+                let _ = reply.send(());
             }
             Request::Drop { session } => {
                 if let Some(state) = sessions.remove(&session) {
-                    if kernel.in_txn(session) {
-                        let _ = kernel.rollback_txn(session);
-                    }
-                    let mut counts = locked(&shared.sessions_per_subject);
-                    if let Some(c) = counts.get_mut(&state.subject.id) {
-                        *c = c.saturating_sub(1);
-                    }
+                    finalize(&mut kernel, &shared, session, &state);
                 }
             }
         }
     }
     // Shutdown: nothing unvalidated survives the listener.
-    for session in sessions.keys().copied().collect::<Vec<_>>() {
+    for session in sessions
+        .keys()
+        .copied()
+        .chain(resumable.values().map(|r| r.session))
+    {
         if kernel.in_txn(session) {
             let _ = kernel.rollback_txn(session);
         }
@@ -1454,31 +1798,109 @@ fn kernel_thread(
     let _ = back.send(kernel);
 }
 
+/// A session whose connection ended without BYE: resumable by its token
+/// until the TTL passes (SPEC-02 §5).
+struct Resumable {
+    session: u64,
+    state: SessionState,
+    released_us: u64,
+    listener: &'static str,
+}
+
+/// What a resumed connection gets: its session.
+struct Resumed {
+    session: u64,
+}
+
+/// A session that will not come back: its explicit txn rolls back and its
+/// place under the cap is free.
+fn finalize(kernel: &mut Kernel, shared: &Shared, session: u64, state: &SessionState) {
+    if kernel.in_txn(session) {
+        let _ = kernel.rollback_txn(session);
+    }
+    let mut counts = locked(&shared.sessions_per_subject);
+    if let Some(c) = counts.get_mut(&state.subject.id) {
+        *c = c.saturating_sub(1);
+    }
+}
+
+/// Resumable sessions past their TTL end for good. Lazy — checked whenever
+/// the table is touched, so no timer thread exists for it.
+fn expire_resumable(
+    kernel: &mut Kernel,
+    resumable: &mut BTreeMap<String, Resumable>,
+    shared: &Shared,
+) {
+    let now = (shared.clock)();
+    let ttl_us = shared.resume_ttl_s.saturating_mul(1_000_000);
+    let stale: Vec<String> = resumable
+        .iter()
+        .filter(|(_, r)| now.saturating_sub(r.released_us) >= ttl_us)
+        .map(|(token, _)| token.clone())
+        .collect();
+    for token in stale {
+        if let Some(found) = resumable.remove(&token) {
+            finalize(kernel, shared, found.session, &found.state);
+        }
+    }
+}
+
 /// After a committed unit: every watch of every session gets the unit's
 /// events it admits, into that session's own queue (§12.21).
+/// After a committed unit, a subscription, a renewal or a resume: every
+/// watch of every session gets the units it admits — whole units only, in
+/// order — into that session's own queue (§12.21). A unit that does not
+/// fit the window waits (the watch keeps its place); a watch whose place
+/// the kernel's cache no longer holds is dropped and named.
 fn fan_out(kernel: &Kernel, sessions: &mut BTreeMap<u64, SessionState>) {
+    let floor = kernel.watch_cache_floor();
     for state in sessions.values_mut() {
         if state.watches.is_empty() {
             continue;
         }
         let mut queue = locked(&state.queue);
+        let lost: Vec<u64> = state
+            .watches
+            .iter()
+            .filter(|(_, w)| w.cursor < floor)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &lost {
+            state.watches.remove(id);
+            queue.lost.push(*id);
+        }
         let ids: Vec<u64> = state.watches.keys().copied().collect();
         for id in ids {
             let Some(watch) = state.watches.get(&id) else {
                 continue;
             };
             let mut cursor = watch.cursor;
-            while !queue.fallen_behind {
+            'pages: loop {
                 let page = kernel.watch_events_since_as(cursor, EVENT_PAGE, &state.subject);
                 if page.is_empty() {
                     break;
                 }
                 let more = page.len() == EVENT_PAGE;
-                for ev in &page {
-                    cursor = ev.lsn;
-                    if watch.matches(kernel, ev) && !queue.push(id, ev.clone()) {
-                        break;
+                let mut i = 0;
+                while i < page.len() {
+                    let lsn = page[i].lsn;
+                    let unit: Vec<WatchEvent> = page[i..]
+                        .iter()
+                        .take_while(|e| e.lsn == lsn)
+                        .filter(|e| watch.matches(kernel, e))
+                        .cloned()
+                        .collect();
+                    let width = page[i..].iter().take_while(|e| e.lsn == lsn).count();
+                    if unit.len() > queue.room {
+                        // The window cannot hold the unit whole: the watch
+                        // keeps its place until credit comes.
+                        break 'pages;
                     }
+                    for ev in unit {
+                        queue.push(id, ev);
+                    }
+                    cursor = lsn;
+                    i += width;
                 }
                 if !more {
                     break;
@@ -1509,11 +1931,7 @@ fn ack_payload(request_id: u64, reply: &Reply) -> Vec<u8> {
         }
         Reply::Action { node, to, .. } => {
             t.put(NODE, node.0.to_le_bytes().to_vec());
-            t.put_str(TRANSITION, to.as_str());
-        }
-        Reply::Advanced { to_us, fired } => {
-            t.put_u64(EPOCH, *to_us);
-            t.put_u64(LAST_LSN, fired.len() as u64);
+            t.put_str(STATE, to.as_str());
         }
         _ => {}
     }
@@ -1620,11 +2038,11 @@ fn decode_command(frame_type: FrameType, payload: &[u8]) -> Result<Command, Kern
             }
         }
         FrameType::Grant | FrameType::Revoke => {
-            let subject = text(GRANT_SUBJECT);
+            let subject = text(wire::GRANT_SUBJECT);
             if subject.is_empty() {
                 return Err(invalid("GRANT", "a subject"));
             }
-            let target = match text(GRANT_TARGET).split_once(':') {
+            let target = match text(wire::GRANT_TARGET).split_once(':') {
                 Some(("graph", k)) => {
                     GrantTarget::Graph(Key::parse(k).map_err(|e| invalid("GRANT", &e.to_string()))?)
                 }
@@ -1633,7 +2051,7 @@ fn decode_command(frame_type: FrameType, payload: &[u8]) -> Result<Command, Kern
                         .map(NodeId)
                         .map_err(|e| invalid("GRANT", &e.to_string()))?,
                 ),
-                Some(("database", "")) | None if text(GRANT_TARGET) == "database" => {
+                Some(("database", "")) | None if text(wire::GRANT_TARGET) == "database" => {
                     GrantTarget::Database
                 }
                 _ => {
@@ -1646,14 +2064,14 @@ fn decode_command(frame_type: FrameType, payload: &[u8]) -> Result<Command, Kern
             if frame_type == FrameType::Grant {
                 Command::Grant {
                     grant: Grant {
-                        role: key(ROLE)?,
+                        role: key(wire::GRANT_ROLE)?,
                         subject,
                         target,
                     },
                 }
             } else {
                 Command::Revoke {
-                    role: key(ROLE)?,
+                    role: key(wire::GRANT_ROLE)?,
                     subject,
                     target,
                 }
@@ -1702,25 +2120,9 @@ fn initial_attrs(t: &TlvMap) -> Result<Vec<(Key, Value)>, KernelError> {
     Ok(attrs)
 }
 
+/// The wire's one inline value codec (SPEC-02 §12.22); a value that does
+/// not decode is `INVALID_KEY` naming why.
 fn decode_inline_value(bytes: &[u8]) -> Result<Value, KernelError> {
-    let bad = |detail: &str| KernelError::new(codes::INVALID_KEY, "value", detail);
-    let Some((&ty, body)) = bytes.split_first() else {
-        return Err(bad("empty: a type byte, then the bytes"));
-    };
-    match ty {
-        1 => body
-            .first()
-            .map(|b| Value::Bool(*b != 0))
-            .ok_or_else(|| bad("bool: one byte")),
-        2 => <[u8; 8]>::try_from(body)
-            .map(|b| Value::I64(i64::from_le_bytes(b)))
-            .map_err(|_| bad("i64: eight bytes")),
-        3 => <[u8; 8]>::try_from(body)
-            .map(|b| Value::F64(f64::from_le_bytes(b)))
-            .map_err(|_| bad("f64: eight bytes")),
-        5 => std::str::from_utf8(body)
-            .map_err(|_| bad("string: utf8"))
-            .and_then(|s| Value::str(s).map_err(|e| bad(&e.to_string()))),
-        _ => Err(bad("type byte: 1 bool, 2 i64, 3 f64, 5 string")),
-    }
+    lattice_wire::value::decode_inline(bytes)
+        .map_err(|e| KernelError::new(codes::INVALID_KEY, "value", e.to_string()))
 }

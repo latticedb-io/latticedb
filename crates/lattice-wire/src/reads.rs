@@ -13,7 +13,7 @@
 //! Time travel (WPT-8.2) is adapter-side: `at_epoch ≤ current` returns
 //! the exact older view and leaves live state untouched.
 //!
-//! Cursors (idle TTL, default 60 s, `CURSOR_EXPIRED` after expiry) page
+//! Cursors (idle TTL, default 60 s; an expired one is `NOT_FOUND`, §12.11) page
 //! CELLS batches by row budget with no dup/loss (WPT-8.3).
 
 use crate::commands::{CommandError, codes};
@@ -44,14 +44,6 @@ pub mod read_tags {
     pub const RANGE_TO: u16 = 0x006A;
     pub const OPS: u16 = 0x006B;
     pub const AT_EPOCH: u16 = 0x0060;
-}
-
-/// Read error codes (0x03xx registry extension).
-pub mod read_codes {
-    pub const CURSOR_EXPIRED: u16 = 0x0313;
-    pub const CURSOR_NOT_FOUND: u16 = 0x0314;
-    pub const BAD_CURSOR_PARAMS: u16 = 0x0315;
-    pub const NOT_READABLE: u16 = 0x0316;
 }
 
 /// One node row of a snapshot read.
@@ -125,7 +117,7 @@ impl CursorKind {
     pub const SHARED_KEY: u8 = 2;
     pub const TYPE_SCAN: u8 = 3;
 
-    /// Decode from TLV params. Unknown kind ⇒ BAD_CURSOR_PARAMS with the
+    /// Decode from TLV params. Unknown kind ⇒ INVALID_KEY with the
     /// known-kinds hint (hint law, §7 semantics carried to §8 params).
     fn from_wire(kind: u8, params: &BTreeMap<u16, Vec<u8>>) -> Result<Self, CommandError> {
         let le16 = |tag: u16| -> Option<u16> {
@@ -161,7 +153,7 @@ impl CursorKind {
                 type_code: le16(read_tags::TYPE_CODE).ok_or_else(|| missing_param("type_code"))?,
             }),
             _ => Err(CommandError {
-                code: read_codes::BAD_CURSOR_PARAMS,
+                code: codes::INVALID_KEY,
                 hint: "index kinds: 0=by_state 1=attr_presence 2=shared_key 3=type_scan".into(),
                 detail: format!("unknown index kind {kind}"),
             }),
@@ -171,7 +163,7 @@ impl CursorKind {
 
 fn missing_param(what: &'static str) -> CommandError {
     CommandError {
-        code: read_codes::BAD_CURSOR_PARAMS,
+        code: codes::INVALID_KEY,
         hint: format!("tag for {what} is required"),
         detail: format!("CURSOR_OPEN missing {what}"),
     }
@@ -253,7 +245,7 @@ impl CursorTable {
     ) -> Result<Vec<u8>, CommandError> {
         let Some(cur) = self.open.get_mut(&cursor_id) else {
             return Err(CommandError {
-                code: read_codes::CURSOR_NOT_FOUND,
+                code: codes::NOT_FOUND,
                 hint: "open a cursor first (CURSOR_OPEN)".into(),
                 detail: format!("cursor {cursor_id} not found"),
             });
@@ -261,7 +253,7 @@ impl CursorTable {
         if now_us.saturating_sub(cur.last_touch_us) > self.ttl_s * 1_000_000 {
             self.open.remove(&cursor_id);
             return Err(CommandError {
-                code: read_codes::CURSOR_EXPIRED,
+                code: codes::NOT_FOUND,
                 hint: format!("idle TTL is {}s — reopen with CURSOR_OPEN", self.ttl_s),
                 detail: format!("cursor {cursor_id} expired"),
             });
@@ -278,7 +270,7 @@ impl CursorTable {
             .remove(&cursor_id)
             .map(|_| ())
             .ok_or_else(|| CommandError {
-                code: read_codes::CURSOR_NOT_FOUND,
+                code: codes::NOT_FOUND,
                 hint: String::new(),
                 detail: format!("cursor {cursor_id} not found"),
             })
@@ -814,7 +806,7 @@ impl ReadDispatch {
                 Ok(ReadReply::Ack(ack))
             }
             _ => Err(CommandError {
-                code: read_codes::NOT_READABLE,
+                code: codes::CAPABILITY_MISMATCH,
                 hint: "read frames: SNAPSHOT NODE_READ CURSOR_* BLOCKERS HISTORY SCHEMA_PLAN"
                     .into(),
                 detail: "frame is not a read command".into(),

@@ -1014,3 +1014,63 @@ fn a_torn_tail_is_logged_as_a_structured_storage_event() {
     );
     let _ = reopened.close();
 }
+
+/// SPEC-02 §12.21 (the reading of 2026-12-01): the cache's floor is where the
+/// watch buffer still holds EVERY event after it. A created database holds
+/// everything, a reopened one nothing from before its open; once the buffer
+/// has dropped, only the
+/// oldest held event's predecessor is a complete starting point; a reopen
+/// starts the buffer empty again. LSN gaps between units are not losses.
+#[test]
+fn the_watch_cache_floor_is_where_the_buffer_still_holds_everything() {
+    let dir = test_dir("cache-floor");
+    let mut small = options();
+    small.limits.watch_buffer_events = 4;
+    let mut kernel = Kernel::create(&dir, 1, small.clone()).expect("create database");
+    kernel
+        .execute(0, &subject(), &Command::SchemaTxn { ops: schema_ops() })
+        .expect("install schema");
+    assert_eq!(
+        kernel.watch_cache_floor(),
+        0,
+        "a created database holds everything"
+    );
+
+    // Two units of three events each fill the four-slot buffer and drop two.
+    let project = create(&mut kernel, "project", None, vec![]);
+    create(&mut kernel, "task", Some(project.0), vec![]);
+    assert!(kernel.watch_events_dropped() >= 2, "the buffer dropped");
+    let oldest = kernel.watch_events_since(0, 1)[0].lsn;
+    assert_eq!(
+        kernel.watch_cache_floor(),
+        oldest - 1,
+        "the predecessor of the oldest held event"
+    );
+    // Everything after the floor is held — asking from one lower returns no more.
+    assert_eq!(
+        kernel
+            .watch_events_since(kernel.watch_cache_floor(), 10_000)
+            .len(),
+        kernel
+            .watch_events_since(kernel.watch_cache_floor() - 1, 10_000)
+            .len()
+    );
+    // Nothing at or before the floor is held.
+    assert!(
+        kernel
+            .watch_events_since(kernel.watch_cache_floor(), 10_000)
+            .iter()
+            .all(|e| e.lsn > kernel.watch_cache_floor())
+    );
+    let last = kernel.last_lsn();
+    let _ = kernel.close();
+
+    let reopened = Kernel::open(&dir, small).expect("reopen").0;
+    assert_eq!(reopened.watch_events_dropped(), 0);
+    assert_eq!(
+        reopened.watch_cache_floor(),
+        last,
+        "a reopen holds nothing from before it"
+    );
+    let _ = reopened.close();
+}

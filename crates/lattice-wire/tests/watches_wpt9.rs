@@ -2,9 +2,10 @@
 //! 500 concurrent mutations (no loss vs journal-derived set) · WPT-9.2
 //! kind filter correctness · WPT-9.3 5-subscriber fairness at 1k events.
 
+use lattice_wire::commands::codes;
 use lattice_wire::frame::FrameType;
 use lattice_wire::watches::{
-    EventKind, MutationEvent, WatchDispatch, WatchSource, WatchTable, watch_codes, watch_tags,
+    EventKind, MutationEvent, WatchDispatch, WatchSource, WatchTable, watch_tags,
 };
 use std::collections::BTreeMap;
 
@@ -284,7 +285,7 @@ fn subtree_filter_uses_engine_ancestry() {
     assert_eq!(nodes, vec![2, 1], "subtree 1 only: {nodes:?}");
 }
 
-/// WATCH_UNSUB stops delivery; unknown id → WATCH_NOT_FOUND.
+/// WATCH_UNSUB stops delivery; unknown id → NOT_FOUND (§12.18).
 #[test]
 fn unsub_stops_and_unknown_id_errors() {
     let mut source = FakeSource::new();
@@ -303,23 +304,23 @@ fn unsub_stops_and_unknown_id_errors() {
     source.mutate(EventKind::Attr, 1);
     table.poll(&source, 10);
     let err = table.drain(watch_id, 10).expect_err("unsubscribed");
-    assert_eq!(err.code, watch_codes::WATCH_NOT_FOUND);
+    assert_eq!(err.code, codes::NOT_FOUND);
 
     // Unknown id at UNSUB → same code.
     unsub_payload.insert(watch_tags::WATCH_ID, 999u64.to_le_bytes().to_vec());
     let err2 = WatchDispatch::dispatch(&mut table, &source, FrameType::WatchUnsub, &unsub_payload)
         .expect_err("unknown");
-    assert_eq!(err2.code, watch_codes::WATCH_NOT_FOUND);
+    assert_eq!(err2.code, codes::NOT_FOUND);
 }
 
-/// Hint law: unknown event kind byte → BAD_WATCH_PARAMS listing known kinds.
+/// Hint law: unknown event kind byte → INVALID_KEY listing known kinds.
 #[test]
 fn unknown_kind_hint_law() {
     let source = FakeSource::new();
     let mut table = WatchTable::new();
     let payload = sub_payload(None, Some(vec![0, 9]), None); // 9 unknown
     let err = WatchDispatch::sub(&mut table, &source, &payload).expect_err("unknown kind");
-    assert_eq!(err.code, watch_codes::BAD_WATCH_PARAMS);
+    assert_eq!(err.code, codes::INVALID_KEY);
     assert!(err.hint.contains("known kinds"), "hint law: {}", err.hint);
 }
 

@@ -38,6 +38,12 @@ pub mod tags {
     pub const TRANSITION: u16 = 0x0050;
     pub const ACTOR_HINT: u16 = 0x0051;
     pub const PAYLOAD: u16 = 0x0052;
+    /// GRANT / REVOKE: the role key (the authorization block, §12.23).
+    pub const GRANT_ROLE: u16 = 0x00A0;
+    /// GRANT / REVOKE: the subject.
+    pub const GRANT_SUBJECT: u16 = 0x00A1;
+    /// GRANT / REVOKE: `database` | `graph:<key>` | `node:<id>`.
+    pub const GRANT_TARGET: u16 = 0x00A2;
 }
 
 /// Closed error-code registry (SPEC-02 §7, 0x03xx) — ONE registry, owned by
@@ -214,7 +220,7 @@ impl CommandDispatch {
                     let mut known = executor.attr_keys();
                     return Err(Self::name_hint("attribute", &name, &mut known));
                 };
-                let value = decode_inline(vbytes);
+                let value = decode_inline(vbytes)?;
                 executor
                     .set_cell(node, attr, KeyIndex(0), value, lsn)
                     .map_err(|e| CommandError {
@@ -285,10 +291,11 @@ impl CommandDispatch {
             .get(&tags::KIND)
             .map(|b| b[0])
             .unwrap_or(kind_default);
-        let aux = payload
-            .get(&tags::EDGE_ID)
-            .and_then(|b| b.first().copied())
-            .unwrap_or(0) as u32;
+        // `params` ride in `aux` (u32 LE); no tag = none (§12.22).
+        let aux = match payload.get(&tags::AUX) {
+            None => 0,
+            Some(bytes) => u32::from_le_bytes(fixed::<4>(bytes)?),
+        };
         let Some(eid) = executor.add_edge(src, dst, kind, aux) else {
             return Err(CommandError {
                 code: codes::CYCLE,
@@ -359,7 +366,7 @@ impl CommandDispatch {
                 detail: "ATTR_SET without value".into(),
             });
         };
-        let value = decode_inline(vbytes);
+        let value = decode_inline(vbytes)?;
         executor
             .set_cell(node, attr, KeyIndex(0), value, lsn)
             .map_err(|e| {
@@ -412,7 +419,7 @@ impl CommandDispatch {
                 detail: "CELLS_APPEND without value".into(),
             });
         };
-        let value = decode_inline(vbytes);
+        let value = decode_inline(vbytes)?;
         // R12: append-only axis.
         if let Some(max) = executor.current_max_k(node, attr)
             && k < max
@@ -507,30 +514,14 @@ impl CommandDispatch {
     }
 }
 
-/// Inline value decode (hint-law payload convention):
-/// [1 byte type tag][value bytes] — tag per value_codec registry subset:
-/// 1=Bool(1B) 2=I64(8B) 5=Str(rest) 10=Enum(1B).
-fn decode_inline(bytes: &[u8]) -> Value {
-    if bytes.is_empty() {
-        return Value::Bool(false);
-    }
-    match bytes[0] {
-        1 => Value::Bool(bytes.get(1).map(|b| *b != 0).unwrap_or(false)),
-        2 => {
-            let mut arr = [0u8; 8];
-            for (i, b) in bytes[1..].iter().take(8).enumerate() {
-                arr[i] = *b;
-            }
-            Value::I64(i64::from_le_bytes(arr))
-        }
-        5 => Value::Str(
-            String::from_utf8_lossy(&bytes[1..])
-                .into_owned()
-                .into_boxed_str(),
-        ),
-        10 => Value::Enum(bytes.get(1).copied().unwrap_or(0)),
-        _ => Value::Bool(false),
-    }
+/// Inline value decode: the one codec of the wire (`crate::value`,
+/// SPEC-02 §12.22); a value that does not decode is `INVALID_KEY`.
+fn decode_inline(bytes: &[u8]) -> Result<Value, CommandError> {
+    crate::value::decode_inline(bytes).map_err(|e| CommandError {
+        code: codes::INVALID_KEY,
+        hint: "value".into(),
+        detail: e.to_string(),
+    })
 }
 
 /// Edge kind constants (mirror of engine's registry — bytes only here).

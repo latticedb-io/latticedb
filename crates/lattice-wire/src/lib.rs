@@ -2,12 +2,15 @@
 //! policy table, SCRAM/cert/UDS auth, sessions, pipelining, cursors,
 //! watches, Arrow IPC payloads (SPEC-02).
 //!
-//! This crate owns the tokio runtime for the data-plane listeners (SPEC-02
-//! §12.8); kernel crates are async-runtime-free and receive commands via
-//! bounded queues at the sequencing point (ARCHITECTURE §8 execution model).
+//! Kernel crates are async-runtime-free and receive commands via bounded
+//! queues at the sequencing point (ARCHITECTURE §8 execution model). The
+//! data-plane listener's session tasks are threads until the SQ-65 trigger
+//! (SPEC-02 §12.24); tokio, when it comes, is confined to this crate and
+//! `lattice-admin` (§12.8).
 
 pub mod auth;
 pub mod commands;
+pub mod control;
 pub mod crypto;
 pub mod frame;
 pub mod handshake;
@@ -16,4 +19,5 @@ pub mod scram;
 pub mod secrets;
 pub mod session;
 pub mod tlv;
+pub mod value;
 pub mod watches;

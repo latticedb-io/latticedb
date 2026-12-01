@@ -281,7 +281,8 @@ compliance time-travel (epoch reads + audit).
   bounded queues at the sequencing point; gateways/pooler stay external protocol
    clients. Pool sizes/budgets via SPEC-02 §10 config (profiles + autodetect).
 - **Pre-implementation decisions (2026-11-27):** wire runtime = tokio, confined to
-  `lattice-wire`/`lattice-admin` (SPEC-02 §12.8); global allocator = mimalloc default,
+  `lattice-wire`/`lattice-admin` (SPEC-02 §12.8; amended 2026-12-01 — the data-plane
+  listener's session tasks are threads until SPEC-02 §12.24's trigger); global allocator = mimalloc default,
   build-feature-selectable, tunables in §10 config (SPEC-02 §12.9); journal I/O =
   buffered writes + `fdatasync` (default) at the group-commit boundary, O_DIRECT
   deferred behind an M5 evidence gate (SPEC-03 §9.8); Q10 closed — see §9.
@@ -327,6 +328,12 @@ compliance time-travel (epoch reads + audit).
   reading before any task, and non-normative: the contract wins on any conflict. A name
   is not a definition: a concept the model does not pin is a question for the architect
   pair, never an implementation choice.
+- **Wire registries and the session model (2026-12-01, SQ-32, SQ-64, SQ-65):** wire tags,
+  codes and the inline value codec are SPEC-02's with one golden test; journal byte
+  layouts are code-owned with golden files (SPEC-02 §12.22). The control tags are pinned
+  with weak reservations at `0x0100+`, RESUME sits between PARAMS and AUTH (§12.23). The
+  data-plane listener's session tasks are threads until a profile's session target or
+  QUIC requires a runtime — the model is host configuration (§12.24, amending §12.8).
 
 ## 11. Glossary
 

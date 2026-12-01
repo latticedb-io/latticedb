@@ -97,9 +97,33 @@ and, where a contract decision is involved, its DEC.
   deliver other sessions' events in epoch order through per-subscriber queues
   bounded by credit; `min_epoch` redelivers from the kernel's cache; a
   subscriber that falls behind is told `RESUME_EXPIRED`, never truncated.
-  Reads over the wire, RESUME, ROW_APPEND and CELLS_APPEND are refused by name
-  until their slices. Tests: `latticedb` serve, 20 over real sockets; 21
-  mutations killed.
+  Reads over the wire, ROW_APPEND and CELLS_APPEND are refused by name
+  until their slices.
+- **RESUME across connections (SPEC-02 §12.23, SQ-64).** A connection that ends
+  without BYE leaves its session resumable by its token for the TTL — its
+  watches, an open txn, its place under the cap. The reconnect offers the token
+  between PARAMS and AUTH; after AUTH the session comes back under the same id
+  with a fresh secret and a fresh single-use token, and the watches deliver
+  exactly the units the connection did not send — whole units, in order. Any
+  other offer gets the same `RESUME_EXPIRED` and a fresh session.
+- **The wire registries pinned (SPEC-02 §12.22–§12.23, SQ-32, SQ-64).** Every
+  frame type, tag, code, the inline value codec's type bytes, the event kinds
+  and the capability bits are one registry each, checked against the spec by
+  `lattice-wire` registry_golden. Tag numbers are scoped per frame type; no two
+  families share a number outside the seven §12.19 already shares. Pools at
+  `0x0100+` are reserved for the features the specs name. `credit_bytes` is
+  required wherever credit is granted; `NO_OPEN_TXN = 0x031A` is a code.
+- **Watches stall, they do not fall (SPEC-02 §12.21).** A subscriber whose
+  credit window cannot hold the next unit whole keeps its place — nothing is
+  dropped, units are never cut — and continues on renewal; it is told
+  `RESUME_EXPIRED` (the watch named) only when the kernel's cache no longer
+  holds that place (`Kernel::watch_cache_floor`).
+- **Session tasks are threads until a trigger (SPEC-02 §12.24, SQ-65).** The
+  data-plane listener runs one thread per connection; the model becomes a host
+  configuration when an async one exists — the trigger is a profile's session
+  target or QUIC. Amends §12.8, ARCHITECTURE §3/§8 and the MANIFEST.
+  Tests: `latticedb` serve, 28 over real sockets; `lattice-wire` registry_golden,
+  5; 41 mutations killed.
 
 ### Changed
 
@@ -118,6 +142,12 @@ and, where a contract decision is involved, its DEC.
   `tls = none` rule never admitted plaintext. The engine now takes the state
   (found by T-319; a `require` rule refuses plaintext at step 1).
 - `uds_peer` failures count toward the source's cooldown, like SCRAM's (§4).
+- **A second error-code registry** (`read_codes`, `watch_codes`) collided with
+  the §7 registry on six numbers (`TXN_NESTED`…`CANCELLED`); it is retired —
+  cursor and watch refusals answer `NOT_FOUND` / `INVALID_KEY` /
+  `CAPABILITY_MISMATCH` as §12.11 and §12.18 say (SPEC-02 §12.22).
+- **`LINK`'s params had two code-owned readings** (ED-47): `AUX 0x0034` is the
+  one; the wire crate's decoder read a byte of `EDGE_ID`.
 - **`Machine::state_key_of` of a node nothing ever applied panicked** (a
   rolled-back txn's id): `DispatchError::UnknownNode`, `NOT_FOUND` on the wire.
 - A script that failed midway lost the output of the lines that had run.

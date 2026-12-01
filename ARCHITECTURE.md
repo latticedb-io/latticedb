@@ -122,7 +122,8 @@ one repository per non-Rust SDK (SQ-62, owner 2026-11-30). The contract they con
 produced by THIS repository: the specs, a machine-readable frame schema and the
 conformance suite. A Rust client, if ever, is a workspace crate.
 No async runtime in kernel crates — `wire`/`admin` own tokio/tonic and hand commands to
-blocking kernel APIs via bounded queues (SPEC-02 §12.8); the global allocator is
+blocking kernel APIs via bounded queues (SPEC-02 §12.8; the data-plane listener's session
+tasks are threads until SPEC-02 §12.24's trigger — then a host configuration); the global allocator is
 mimalloc by default behind a build feature, its tunables surfaced as §10 config
 (SPEC-02 §12.9).
 
@@ -254,7 +255,9 @@ journal facts; re-derivable at replay; wall-clock never enters predicates.
 - **Readers:** lock-free epoch snapshots (mmap + atomic manifest swap; LMDB discipline).
 - **Execution model:** one process, no edge↔kernel IPC. The Host binary owns the
   wire/admin listeners; async session tasks multiplex sockets, parse frames, and submit
-  commands to the synchronous kernel through bounded queues at the sequencing point.
+  commands to the synchronous kernel through bounded queues at the sequencing point
+  (session tasks: threads until SPEC-02 §12.24's trigger — a profile's session target or
+  QUIC — then async, as a value of the host configuration).
   Kernel crates (core/engine/storage/tx) run on dedicated OS thread pools, expose
   blocking APIs only, and contain no async runtime. This topology is forced by the v1
   auth design (UDS SCM_CREDENTIALS and TLS-at-origin identify the client only when the

@@ -20,6 +20,7 @@ use lattice_wire::frame::{Frame, FrameType};
 use lattice_wire::handshake::WIRE_PROTOCOL_VERSION;
 use lattice_wire::tlv::TlvMap;
 use latticedb::serve::{ServeHandle, ServeOptions, serve};
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
@@ -41,19 +42,25 @@ const ERROR_CODE: u16 = 0x0003;
 const ERROR_HINT: u16 = 0x0004;
 const ERROR_DETAIL: u16 = 0x0005;
 const SESSION_ID: u16 = 0x0024;
-const AUTH_METHOD: u16 = 0x0040;
-const AUTH_STEP: u16 = 0x0041;
-const AUTH_DATA: u16 = 0x0042;
-const NODE: u16 = 0x0050;
-const FIRST_LSN: u16 = 0x0052;
-const LAST_LSN: u16 = 0x0053;
-const WATCH_ID: u16 = 0x0054;
-const EPOCH: u16 = 0x0055;
-const KINDS: u16 = 0x0056;
-const TRANSITION: u16 = 0x0058;
-const ROLE: u16 = 0x0060;
-const GRANT_SUBJECT: u16 = 0x0061;
-const GRANT_TARGET: u16 = 0x0062;
+const AUTH_METHOD: u16 = 0x0080;
+const AUTH_STEP: u16 = 0x0081;
+const AUTH_DATA: u16 = 0x0082;
+const NODE: u16 = 0x0090;
+const FIRST_LSN: u16 = 0x0092;
+const LAST_LSN: u16 = 0x0093;
+const WATCH_ID: u16 = 0x0070;
+const CURRENT_EPOCH: u16 = 0x0071;
+/// WATCH_SUB: the epoch the client has seen.
+const MIN_EPOCH: u16 = 0x0074;
+const EVENT_EPOCH: u16 = 0x0075;
+const EVENT_KIND: u16 = 0x0076;
+const EVENT_NODE: u16 = 0x0077;
+const EVENT_TRANSITION: u16 = 0x0079;
+const KINDS: u16 = 0x0073;
+const RESUME_TOKEN: u16 = 0x0022;
+const ROLE: u16 = 0x00A0;
+const GRANT_SUBJECT: u16 = 0x00A1;
+const GRANT_TARGET: u16 = 0x00A2;
 
 const PIPELINE: u64 = 1 << 6;
 const WATCH: u64 = 1 << 3;
@@ -62,19 +69,35 @@ const KIND_ATTR: u8 = 1;
 const KIND_STRUCT: u8 = 2;
 const KIND_ACTION: u8 = 3;
 
-const SECRET: [u8; 32] = [0xA5; 32];
+/// Every secret and token the test host issues is unique: a counter in the
+/// first eight bytes, the marker elsewhere.
+const SECRET_FILL: u8 = 0xA5;
+static ENTROPY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn test_secret() -> Result<[u8; 32], String> {
-    Ok(SECRET)
+    let n = ENTROPY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut bytes = [SECRET_FILL; 32];
+    bytes[..8].copy_from_slice(&n.to_le_bytes());
+    Ok(bytes)
 }
 
+fn is_ours(bytes: &[u8]) -> bool {
+    bytes.len() == 32 && bytes[8..] == [SECRET_FILL; 24]
+}
+
+const RESUME_CAP: u64 = 1 << 2;
+const RESUME_TTL: u16 = 0x0006;
+
 /// The listener's parameters a test may tune; the rest are fixed here.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Tune {
     session_cap: u32,
     credit_frames: u32,
     keepalive_ms: u64,
     max_frame: u64,
+    resume_ttl_s: u64,
+    /// The listener's microsecond clock — a test moves it by hand.
+    clock: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Default for Tune {
@@ -84,6 +107,8 @@ impl Default for Tune {
             credit_frames: 64,
             keepalive_ms: 500,
             max_frame: 64 * 1024,
+            resume_ttl_s: 300,
+            clock: Arc::new(std::sync::atomic::AtomicU64::new(1_000)),
         }
     }
 }
@@ -91,13 +116,19 @@ impl Default for Tune {
 struct Fixture {
     dir: PathBuf,
     sock: PathBuf,
+    options: lattice_tx::KernelOptions,
 }
 
 /// A database with the fixture catalog, three roles and — for `alice`, the
 /// subject the UDS map resolves to — every scope at the database.
 fn database(name: &str) -> Fixture {
+    database_with(name, options())
+}
+
+/// The same, over explicit kernel options.
+fn database_with(name: &str, options: lattice_tx::KernelOptions) -> Fixture {
     let dir = test_dir(name);
-    let mut kernel = Kernel::create(&dir, 1, options()).expect("create database");
+    let mut kernel = Kernel::create(&dir, 1, options.clone()).expect("create database");
     kernel
         .execute(
             0,
@@ -141,6 +172,7 @@ fn database(name: &str) -> Fixture {
     Fixture {
         dir,
         sock: test_dir(name).join("host.sock"),
+        options,
     }
 }
 
@@ -210,7 +242,7 @@ fn my_uid() -> u32 {
 /// The listener over the fixture's database; the kernel comes back from
 /// `ServeHandle::shutdown` and is what assertions run on.
 fn start(fx: &Fixture, tune: Tune, auth: AuthEngine, tcp: bool) -> ServeHandle {
-    let kernel = Kernel::open(&fx.dir, options())
+    let kernel = Kernel::open(&fx.dir, fx.options.clone())
         .expect("open the fixture database")
         .0;
     serve(
@@ -225,10 +257,13 @@ fn start(fx: &Fixture, tune: Tune, auth: AuthEngine, tcp: bool) -> ServeHandle {
             credit_bytes: 1 << 20,
             keepalive_interval_ms: tune.keepalive_ms,
             keepalive_misses: 3,
-            resume_ttl_s: 300,
+            resume_ttl_s: tune.resume_ttl_s,
             session_cap_per_subject: tune.session_cap,
             queue_bound: 64,
-            clock: Arc::new(|| 42),
+            clock: ({
+                let clock = Arc::clone(&tune.clock);
+                Arc::new(move || clock.load(std::sync::atomic::Ordering::Relaxed))
+            }),
             secret_fn: test_secret,
         },
     )
@@ -378,6 +413,9 @@ fn decode(frame: &Frame) -> TlvMap {
 struct Session {
     conn: Conn,
     session_id: u64,
+    secret: Vec<u8>,
+    /// Empty unless the session negotiated RESUME.
+    token: Vec<u8>,
     next: u64,
 }
 
@@ -385,13 +423,19 @@ impl Session {
     /// HELLO → PARAMS → AUTH (`uds_peer`) → READY, asserting each step. The
     /// client asks for twice the host's clamp and gets the clamp (WPT-10.1).
     fn connect_uds(fx: &Fixture, tune: &Tune, expected_id: u64) -> Self {
+        Self::connect_cap(fx, tune, expected_id, PIPELINE | WATCH)
+    }
+
+    /// The same with the capabilities the test chooses.
+    fn connect_cap(fx: &Fixture, tune: &Tune, expected_id: u64, caps: u64) -> Self {
         let mut conn = Conn::uds(&fx.sock);
-        let params = hello(&mut conn, PIPELINE | WATCH, tune.max_frame * 2);
+        let params = hello(&mut conn, caps, tune.max_frame * 2);
         assert_eq!(
             get_u32(&params, PROTOCOL_VERSION),
             Some(WIRE_PROTOCOL_VERSION)
         );
-        assert_eq!(params.get_u64(CAPABILITIES), Some(PIPELINE | WATCH));
+        assert_eq!(params.get_u64(CAPABILITIES), Some(caps));
+        assert_eq!(params.get_u64(RESUME_TTL), Some(tune.resume_ttl_s));
         assert_eq!(
             params.get_u64(MAX_FRAME),
             Some(tune.max_frame),
@@ -405,12 +449,59 @@ impl Session {
 
     fn from_ready(conn: Conn, r: &TlvMap, expected_id: u64) -> Self {
         assert_eq!(r.get_u64(SESSION_ID), Some(expected_id));
-        assert_eq!(r.get(SESSION_SECRET), Some(SECRET.to_vec().as_slice()));
+        let secret = r.get(SESSION_SECRET).expect("the session secret");
+        assert!(is_ours(secret), "a 32-byte secret from the host's entropy");
+        let token = r.get(RESUME_TOKEN).unwrap_or(&[]).to_vec();
+        assert!(
+            token.is_empty() || is_ours(&token),
+            "a resume token is issued whole or not at all"
+        );
+        assert_ne!(token, secret, "the token is not the secret");
         Self {
             conn,
             session_id: expected_id,
+            secret: secret.to_vec(),
+            token,
             next: 1,
         }
+    }
+
+    /// End the connection without BYE — a crash, as the server sees it —
+    /// and hand back the token the session was resumable by.
+    fn crash(self) -> Vec<u8> {
+        self.token
+    }
+
+    /// PING and read until its PONG: every frame before it is an EVENT.
+    fn ping_until_pong(&mut self) -> Vec<TlvMap> {
+        let id = self.send(FrameType::Ping, tlv(&[(NONCE, u64le(7))]));
+        let mut events = Vec::new();
+        loop {
+            let f = self.conn.recv().expect("a frame");
+            if f.frame_type == FrameType::Pong && decode(&f).get_u64(REQUEST_ID) == Some(id) {
+                return events;
+            }
+            assert_eq!(f.frame_type, FrameType::Event, "{}", describe(&f));
+            events.push(decode(&f));
+        }
+    }
+
+    /// Renew the credit like a consuming client must (§6, §12.21), then
+    /// settle: the PONG of a PING sent after the WINDOW_UPDATE comes after
+    /// everything the renewal released, so no frame of it leaks past here.
+    fn settle(&mut self) -> Vec<TlvMap> {
+        self.conn.send(
+            FrameType::WindowUpdate,
+            &tlv(&[(REQUEST_ID, u64le(0)), (CREDIT, u32le(64))]),
+        );
+        self.ping_until_pong()
+    }
+
+    /// Everything the session has waiting, settled.
+    fn drain(&mut self) -> Vec<TlvMap> {
+        let mut events = self.ping_until_pong();
+        events.extend(self.settle());
+        events
     }
 
     fn request(&mut self, ft: FrameType, mut map: TlvMap) -> Frame {
@@ -573,7 +664,7 @@ fn uds_hello_auth_ready_then_create_node_is_journaled() {
         max_frame: 16 * 1024,
         ..Tune::default()
     };
-    let handle = start(&fx, tune, uds_peer_engine(), false);
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let mut s = Session::connect_uds(&fx, &tune, 1);
     let node = node_of(&s.create("project", None));
     assert_eq!(node, 0, "the first node of a fresh database");
@@ -595,7 +686,7 @@ fn uds_hello_auth_ready_then_create_node_is_journaled() {
 fn an_oversized_frame_is_refused_without_its_body() {
     let fx = database("frame-too-large");
     let tune = Tune::default();
-    let handle = start(&fx, tune, uds_peer_engine(), false);
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let mut conn = Conn::uds(&fx.sock);
     // HELLO announcing 64 KiB + 1 bytes — and nothing after the header.
     conn.write(&[0x01, 0x01, 0x00, 0x01, 0x00]);
@@ -621,10 +712,10 @@ fn a_truncated_payload_closes_the_stream_and_leaves_the_journal_intact() {
         keepalive_ms: 50,
         ..Tune::default()
     };
-    let handle = start(&fx, tune, uds_peer_engine(), false);
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let mut a = Session::connect_uds(&fx, &tune, 1);
     let sub = decode(&a.request(FrameType::WatchSub, TlvMap::new()));
-    let e0 = sub.get_u64(EPOCH).expect("current epoch");
+    let e0 = sub.get_u64(CURRENT_EPOCH).expect("current epoch");
     let node = node_of(&a.create("project", None));
     let mut conn = Conn::uds(&fx.sock);
     hello(&mut conn, PIPELINE, 64 * 1024);
@@ -635,7 +726,7 @@ fn a_truncated_payload_closes_the_stream_and_leaves_the_journal_intact() {
     assert!(conn.closes_within(Duration::from_secs(2)));
     let mut b = Session::connect_uds(&fx, &tune, 3);
     let sub = decode(&b.request(FrameType::WatchSub, TlvMap::new()));
-    let e1 = sub.get_u64(EPOCH).expect("current epoch");
+    let e1 = sub.get_u64(CURRENT_EPOCH).expect("current epoch");
     assert!(e1 > e0, "the committed write moved the epoch: {e0} → {e1}");
     let kernel = handle.shutdown().expect("kernel back");
     assert_eq!(kernel.last_lsn(), e1, "the broken frame committed nothing");
@@ -649,7 +740,7 @@ fn a_truncated_payload_closes_the_stream_and_leaves_the_journal_intact() {
 fn a_major_version_mismatch_creates_no_session() {
     let fx = database("version");
     let tune = Tune::default();
-    let handle = start(&fx, tune, uds_peer_engine(), false);
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let mut conn = Conn::uds(&fx.sock);
     let map = tlv(&[
         (REQUEST_ID, u64le(7)),
@@ -679,7 +770,7 @@ fn a_major_version_mismatch_creates_no_session() {
 fn a_pipeline_of_mixed_commands_is_answered_in_order_with_its_request_ids() {
     let fx = database("pipeline");
     let tune = Tune::default();
-    let handle = start(&fx, tune, uds_peer_engine(), false);
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let mut s = Session::connect_uds(&fx, &tune, 1);
     let mut ids = Vec::new();
     for i in 0..100u32 {
@@ -756,7 +847,7 @@ fn ping_pong_then_silence_reclaims_the_session() {
         session_cap: 1,
         ..Tune::default()
     };
-    let handle = start(&fx, tune, uds_peer_engine(), false);
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let mut a = Session::connect_uds(&fx, &tune, 1);
     let pong = a.request(FrameType::Ping, tlv(&[(NONCE, u64le(0xDEAD_BEEF))]));
     assert_eq!(pong.frame_type, FrameType::Pong);
@@ -823,12 +914,15 @@ fn connect_eventually(fx: &Fixture, expected_id: u64) -> Session {
 fn cancel_checks_the_session_secret() {
     let fx = database("cancel");
     let tune = Tune::default();
-    let handle = start(&fx, tune, uds_peer_engine(), false);
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let mut s = Session::connect_uds(&fx, &tune, 1);
-    let ack = s.request(FrameType::Cancel, tlv(&[(SESSION_SECRET, SECRET.to_vec())]));
+    let ack = s.request(
+        FrameType::Cancel,
+        tlv(&[(SESSION_SECRET, s.secret.clone())]),
+    );
     assert_eq!(ack.frame_type, FrameType::Ack);
     // A forged secret, then a PING in the same write: only the PONG comes.
-    let mut wrong = SECRET;
+    let mut wrong = s.secret.clone();
     wrong[0] ^= 0xFF;
     s.send(FrameType::Cancel, tlv(&[(SESSION_SECRET, wrong.to_vec())]));
     let ping_id = s.send(FrameType::Ping, tlv(&[(NONCE, u64le(5))]));
@@ -854,7 +948,7 @@ fn a_reply_is_held_until_the_credit_is_renewed() {
         credit_frames: 1,
         ..Tune::default()
     };
-    let handle = start(&fx, tune, uds_peer_engine(), false);
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let mut s = Session::connect_uds(&fx, &tune, 1);
     assert_eq!(node_of(&s.create("project", None)), 0);
     s.send(
@@ -888,7 +982,7 @@ fn a_reply_is_held_until_the_credit_is_renewed() {
 fn a_watch_delivers_other_sessions_events_in_epoch_order_and_filters_kinds() {
     let fx = database("watch");
     let tune = Tune::default();
-    let handle = start(&fx, tune, uds_peer_engine(), false);
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let mut a = Session::connect_uds(&fx, &tune, 1);
     let mut b = Session::connect_uds(&fx, &tune, 2);
 
@@ -896,12 +990,12 @@ fn a_watch_delivers_other_sessions_events_in_epoch_order_and_filters_kinds() {
     let project = node_of(&b.create("project", None));
     let sub = decode(&a.request(FrameType::WatchSub, TlvMap::new()));
     let watch_all = sub.get_u64(WATCH_ID).expect("watch id");
-    let e0 = sub.get_u64(EPOCH).expect("current epoch");
+    let e0 = sub.get_u64(CURRENT_EPOCH).expect("current epoch");
     let sub = decode(&a.request(FrameType::WatchSub, tlv(&[(KINDS, u64le(1 << KIND_STATE))])));
     let watch_state = sub.get_u64(WATCH_ID).expect("watch id");
     assert_eq!(a.ping().frame_type, FrameType::Pong);
     assert!(
-        drain_events(&mut a.conn).is_empty(),
+        a.drain().is_empty(),
         "a watch without min_epoch starts at the current epoch"
     );
 
@@ -909,10 +1003,11 @@ fn a_watch_delivers_other_sessions_events_in_epoch_order_and_filters_kinds() {
     assert_eq!(b.set_title(task, "t").frame_type, FrameType::Ack);
     assert_eq!(b.action(task, "start").frame_type, FrameType::Ack);
 
-    // Any request drains the events after its own reply.
+    // Any request drains the events after its own reply — the committed
+    // units are already in the queue, before any renewal.
     let pong = a.ping();
     assert_eq!(pong.frame_type, FrameType::Pong);
-    let events = drain_events(&mut a.conn);
+    let events = a.ping_until_pong();
     let all: Vec<&TlvMap> = events
         .iter()
         .filter(|e| e.get_u64(WATCH_ID) == Some(watch_all))
@@ -929,16 +1024,16 @@ fn a_watch_delivers_other_sessions_events_in_epoch_order_and_filters_kinds() {
     // Units are epoch-ordered; the events of one unit share its epoch.
     let mut last = e0;
     for e in &all {
-        let epoch = e.get_u64(EPOCH).expect("epoch");
+        let epoch = e.get_u64(EVENT_EPOCH).expect("epoch");
         assert!(epoch >= last, "epoch-ordered: {last} then {epoch}");
         last = epoch;
     }
-    let epochs: Vec<u64> = all.iter().filter_map(|e| e.get_u64(EPOCH)).collect();
+    let epochs: Vec<u64> = all.iter().filter_map(|e| e.get_u64(EVENT_EPOCH)).collect();
     assert!(
         epochs.iter().any(|e| *e > e0 + 1),
         "several committed units moved the epoch several times: {epochs:?}"
     );
-    let kind_of = |e: &TlvMap| e.get(KINDS).and_then(|b| b.first().copied());
+    let kind_of = |e: &TlvMap| e.get(EVENT_KIND).and_then(|b| b.first().copied());
     let kinds: Vec<u8> = all.iter().filter_map(|e| kind_of(e)).collect();
     assert_eq!(
         kinds.iter().filter(|k| **k == KIND_STRUCT).count(),
@@ -956,12 +1051,12 @@ fn a_watch_delivers_other_sessions_events_in_epoch_order_and_filters_kinds() {
         .find(|e| kind_of(e) == Some(KIND_ACTION))
         .expect("the action event");
     assert_eq!(
-        get_u32(action, NODE),
+        get_u32(action, EVENT_NODE),
         Some(task),
         "the event names the node"
     );
-    assert_eq!(action.get_str(TRANSITION), Some("start"));
-    assert!(action.get_u64(EPOCH).is_some_and(|e| e > e0));
+    assert_eq!(action.get_str(EVENT_TRANSITION), Some("start"));
+    assert!(action.get_u64(EVENT_EPOCH).is_some_and(|e| e > e0));
     // The kinds filter is the server's: only STATE events pass it — the
     // task's initial state and the action's state change.
     assert_eq!(
@@ -974,7 +1069,10 @@ fn a_watch_delivers_other_sessions_events_in_epoch_order_and_filters_kinds() {
         state_only.iter().all(|e| kind_of(e) == Some(KIND_STATE)),
         "nothing but state events pass a state-only filter"
     );
-    let mut state_nodes: Vec<u32> = state_only.iter().filter_map(|e| get_u32(e, NODE)).collect();
+    let mut state_nodes: Vec<u32> = state_only
+        .iter()
+        .filter_map(|e| get_u32(e, EVENT_NODE))
+        .collect();
     state_nodes.sort();
     assert_eq!(state_nodes, vec![task, task], "the creation and the action");
 
@@ -986,7 +1084,7 @@ fn a_watch_delivers_other_sessions_events_in_epoch_order_and_filters_kinds() {
     let fresh = node_of(&b.create("project", None));
     assert_eq!(b.action(task, "fail").frame_type, FrameType::Ack);
     assert_eq!(a.ping().frame_type, FrameType::Pong);
-    let after = drain_events(&mut a.conn);
+    let after = a.drain();
     assert!(
         after.iter().all(|e| e.get_u64(WATCH_ID) != Some(watch_all)),
         "an unsubscribed watch delivers nothing"
@@ -996,7 +1094,10 @@ fn a_watch_delivers_other_sessions_events_in_epoch_order_and_filters_kinds() {
         .filter(|e| e.get_u64(WATCH_ID) == Some(watch_state))
         .collect();
     // The new project's initial state and `fail`'s state change.
-    let mut still_nodes: Vec<u32> = still.iter().filter_map(|e| get_u32(e, NODE)).collect();
+    let mut still_nodes: Vec<u32> = still
+        .iter()
+        .filter_map(|e| get_u32(e, EVENT_NODE))
+        .collect();
     still_nodes.sort();
     let mut expected = vec![fresh, task];
     expected.sort();
@@ -1004,7 +1105,7 @@ fn a_watch_delivers_other_sessions_events_in_epoch_order_and_filters_kinds() {
     assert!(
         still
             .iter()
-            .all(|e| e.get(KINDS) == Some(&[KIND_STATE][..])),
+            .all(|e| e.get(EVENT_KIND) == Some(&[KIND_STATE][..])),
         "and only state events"
     );
     let kernel = handle.shutdown().expect("kernel back");
@@ -1012,7 +1113,8 @@ fn a_watch_delivers_other_sessions_events_in_epoch_order_and_filters_kinds() {
 }
 
 /// Every EVENT frame waiting on the connection.
-fn drain_events(conn: &mut Conn) -> Vec<TlvMap> {
+/// Every EVENT already waiting on the connection — no renewal.
+fn raw_events(conn: &mut Conn) -> Vec<TlvMap> {
     let mut out = Vec::new();
     while let Some(f) = conn.recv_within(Duration::from_millis(200)) {
         assert_eq!(f.frame_type, FrameType::Event, "{}", describe(&f));
@@ -1021,43 +1123,109 @@ fn drain_events(conn: &mut Conn) -> Vec<TlvMap> {
     out
 }
 
-/// §12.21: a subscriber whose held events outgrow its credit is told
-/// (`RESUME_EXPIRED`) and loses its watches — never a silent gap.
+/// §12.21: a subscriber whose window is full STALLS — nothing is dropped
+/// while credit remains, units are never cut — and continues on renewal;
+/// only when the kernel's cache no longer holds its place is it told
+/// (`RESUME_EXPIRED`, the watch named) — never a silent gap. The same cache
+/// refuses a `min_epoch` it no longer holds.
 #[test]
-fn a_subscriber_that_falls_behind_its_credit_is_told_and_loses_its_watches() {
-    let fx = database("fallen-behind");
+fn a_subscriber_stalls_on_its_credit_and_is_told_only_when_the_cache_moved_on() {
+    let mut options = options();
+    options.limits.watch_buffer_events = 4;
+    let fx = database_with("stalled", options);
     let tune = Tune {
         credit_frames: 4,
         ..Tune::default()
     };
-    let handle = start(&fx, tune, uds_peer_engine(), false);
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let mut a = Session::connect_uds(&fx, &tune, 1);
-    let mut b = Session::connect_uds(&fx, &tune, 2);
     let sub = decode(&a.request(FrameType::WatchSub, TlvMap::new()));
-    let _watch = sub.get_u64(WATCH_ID).expect("watch id");
-    // Three units without a drain in between: more held events than credit.
-    for _ in 0..3 {
+    let stall = sub.get_u64(WATCH_ID).expect("watch id");
+    let mut b = Session::connect_uds(&fx, &tune, 2);
+
+    // Two units, a window of four: the first is held whole, the second
+    // waits; the wire credit shows two of the first unit's three events.
+    for _ in 0..2 {
         node_of(&b.create("project", None));
     }
     assert_eq!(a.ping().frame_type, FrameType::Pong);
+    let mut seen = raw_events(&mut a.conn);
+    let first = units_of(seen.clone(), stall);
+    assert_eq!(first.len(), 1, "one unit so far: {first:?}");
+    assert_eq!(
+        first[0].1.len(),
+        2,
+        "cut by the wire credit, not by the server"
+    );
+
+    // Renewal completes the unit and releases the waiting one — in order.
+    seen.extend(a.settle());
+    let all = units_of(seen, stall);
+    assert_eq!(all.len(), 2, "both units now: {all:?}");
+    assert_eq!(all[0].1.len(), 3, "the first unit arrived whole after all");
+
+    // A burst far past the window: the watch stalls, the cache (four events)
+    // moves on — and the subscriber is told, by name. (The writer lives under
+    // the same credit of four: it renews as it goes.)
+    for _ in 0..40 {
+        b.settle();
+        node_of(&b.create("project", None));
+    }
+    a.conn.send(
+        FrameType::WindowUpdate,
+        &tlv(&[(REQUEST_ID, u64le(0)), (CREDIT, u32le(64))]),
+    );
     let mut frames = Vec::new();
     while let Some(f) = a.conn.recv_within(Duration::from_millis(300)) {
         frames.push(f);
     }
-    let told = frames
+    eprintln!(
+        "DEBUG phase3 frames={} closed={} kinds={:?}",
+        frames.len(),
+        a.conn.closes_within(Duration::from_millis(100)),
+        frames
+            .iter()
+            .map(|f| f.frame_type)
+            .take(6)
+            .collect::<Vec<_>>()
+    );
+    let error = frames
         .iter()
         .find(|f| f.frame_type == FrameType::Error)
-        .unwrap_or_else(|| panic!("the subscriber is told: {frames:?}"));
-    let (code, _, detail) = error_of(told);
+        .unwrap_or_else(|| panic!("the subscriber is told: {} frames", frames.len()));
+    let (code, _, detail) = error_of(error);
     assert_eq!(code, codes::RESUME_EXPIRED, "{detail}");
-    assert!(
-        detail.contains("credit"),
-        "the message names the cause: {detail}"
+    assert_eq!(
+        decode(error).get_u64(WATCH_ID),
+        Some(stall),
+        "the refusal names the watch"
     );
-    // The watches are gone: a later unit brings no event.
+    // The events that came before the notice are whole units, in order.
+    let epochs: Vec<u64> = frames
+        .iter()
+        .filter(|f| f.frame_type == FrameType::Event)
+        .filter_map(|f| decode(f).get_u64(EVENT_EPOCH))
+        .collect();
+    assert!(
+        epochs.windows(2).all(|w| w[0] <= w[1]),
+        "epoch order up to the notice: {epochs:?}"
+    );
+    // The lost watch is gone; a new one works; and a min_epoch the cache
+    // no longer holds is refused by name.
     node_of(&b.create("project", None));
     assert_eq!(a.ping().frame_type, FrameType::Pong);
-    assert!(drain_events(&mut a.conn).is_empty(), "no watch is left");
+    assert!(
+        a.drain().iter().all(|e| e.get_u64(WATCH_ID) != Some(stall)),
+        "the lost watch delivers nothing"
+    );
+    let refused = a.request(FrameType::WatchSub, tlv(&[(MIN_EPOCH, u64le(1))]));
+    let (code, _, detail) = error_of(&refused);
+    assert_eq!(code, codes::RESUME_EXPIRED, "{detail}");
+    assert!(detail.contains("retained"), "{detail}");
+    let sub = decode(&a.request(FrameType::WatchSub, TlvMap::new()));
+    let fresh = sub.get_u64(WATCH_ID).expect("watch id");
+    node_of(&b.create("project", None));
+    assert_eq!(unit_events(&mut a, fresh).len(), 1);
     handle.shutdown().expect("kernel back");
 }
 
@@ -1068,7 +1236,7 @@ fn a_subscriber_that_falls_behind_its_credit_is_told_and_loses_its_watches() {
 fn transactions_over_the_wire_commit_as_one_lsn_range_or_roll_back() {
     let fx = database("txn");
     let tune = Tune::default();
-    let handle = start(&fx, tune, uds_peer_engine(), false);
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let mut a = Session::connect_uds(&fx, &tune, 1);
     let mut b = Session::connect_uds(&fx, &tune, 2);
     assert_eq!(
@@ -1094,12 +1262,12 @@ fn transactions_over_the_wire_commit_as_one_lsn_range_or_roll_back() {
     assert!(first < last, "a txn is a range: {first}..{last}");
     let sub = decode(&a.request(FrameType::WatchSub, TlvMap::new()));
     assert_eq!(
-        sub.get_u64(EPOCH),
+        sub.get_u64(CURRENT_EPOCH),
         Some(last),
         "the commit moved the epoch to the range's end"
     );
     let (code, _, detail) = error_of(&a.request(FrameType::TxnCommit, TlvMap::new()));
-    assert_eq!(code, codes::INVALID_KEY, "no open txn: {detail}");
+    assert_eq!(code, codes::NO_OPEN_TXN, "no open txn: {detail}");
 
     assert_eq!(
         b.request(FrameType::TxnBegin, TlvMap::new()).frame_type,
@@ -1136,7 +1304,7 @@ fn the_session_cap_refuses_the_extra_session_and_keeps_the_rest() {
         session_cap: 2,
         ..Tune::default()
     };
-    let handle = start(&fx, tune, uds_peer_engine(), false);
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let mut a = Session::connect_uds(&fx, &tune, 1);
     let b = Session::connect_uds(&fx, &tune, 2);
     let mut c = Conn::uds(&fx.sock);
@@ -1162,7 +1330,7 @@ fn the_session_cap_refuses_the_extra_session_and_keeps_the_rest() {
 fn shutdown_rolls_back_the_open_txn_and_returns_the_kernel() {
     let fx = database("shutdown");
     let tune = Tune::default();
-    let handle = start(&fx, tune, uds_peer_engine(), false);
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let mut a = Session::connect_uds(&fx, &tune, 1);
     assert_eq!(node_of(&a.create("project", None)), 0);
     assert_eq!(
@@ -1313,7 +1481,7 @@ fn scram_happy_path_ends_in_ready() {
     let tune = Tune::default();
     let handle = start(
         &fx,
-        tune,
+        tune.clone(),
         scram_engine(&[("alice", "s3cret")], TlsState::Any),
         false,
     );
@@ -1351,7 +1519,7 @@ fn scram_wrong_passwords_then_cooldown_refuses_without_an_exchange() {
     let tune = Tune::default();
     let handle = start(
         &fx,
-        tune,
+        tune.clone(),
         scram_engine(&[("alice", "correct")], TlsState::Any),
         false,
     );
@@ -1388,7 +1556,7 @@ fn a_grant_then_a_revoke_over_the_wire_change_what_a_subject_may_do() {
     let tune = Tune::default();
     let handle = start(
         &fx,
-        tune,
+        tune.clone(),
         scram_engine(&[("alice", "a"), ("bob", "b")], TlsState::Any),
         false,
     );
@@ -1428,7 +1596,7 @@ fn a_grant_then_a_revoke_over_the_wire_change_what_a_subject_may_do() {
 fn trust_is_refused_on_the_wire() {
     let fx = database("no-trust");
     let tune = Tune::default();
-    let handle = start(&fx, tune, uds_peer_engine(), false);
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     for method in ["trust", "client_cert", "scram_sha_256_plus"] {
         let mut conn = Conn::uds(&fx.sock);
         hello(&mut conn, PIPELINE, 64 * 1024);
@@ -1449,7 +1617,7 @@ fn a_tls_requiring_rule_refuses_a_plaintext_tcp_connection() {
     let tune = Tune::default();
     let handle = start(
         &fx,
-        tune,
+        tune.clone(),
         scram_engine(&[("alice", "a")], TlsState::Require),
         true,
     );
@@ -1491,7 +1659,7 @@ fn a_tls_requiring_rule_refuses_a_plaintext_tcp_connection() {
     // exactly what it admits, and the exchange completes over TCP.
     let handle = start(
         &fx,
-        tune,
+        tune.clone(),
         scram_engine(&[("alice", "a")], TlsState::None),
         true,
     );
@@ -1514,7 +1682,7 @@ fn a_tls_requiring_rule_refuses_a_plaintext_tcp_connection() {
 fn a_watch_with_min_epoch_redelivers_from_the_cache_or_is_refused() {
     let fx = database("min-epoch");
     let tune = Tune::default();
-    let handle = start(&fx, tune, uds_peer_engine(), false);
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let mut a = Session::connect_uds(&fx, &tune, 1);
     let mut b = Session::connect_uds(&fx, &tune, 2);
     let sub = decode(&a.request(FrameType::WatchSub, TlvMap::new()));
@@ -1523,27 +1691,30 @@ fn a_watch_with_min_epoch_redelivers_from_the_cache_or_is_refused() {
         node_of(&b.create("project", None));
     }
     assert_eq!(a.ping().frame_type, FrameType::Pong);
-    let events = drain_events(&mut a.conn);
-    let mut units: Vec<u64> = events.iter().filter_map(|e| e.get_u64(EPOCH)).collect();
+    let events = a.drain();
+    let mut units: Vec<u64> = events
+        .iter()
+        .filter_map(|e| e.get_u64(EVENT_EPOCH))
+        .collect();
     units.dedup();
     assert_eq!(units.len(), 3, "three units, three epochs: {units:?}");
     let [e1, e2, e3] = [units[0], units[1], units[2]];
 
     // `min_epoch` is what the client has seen: everything strictly after it
     // is delivered again, from the cache.
-    let sub = decode(&a.request(FrameType::WatchSub, tlv(&[(EPOCH, u64le(e1))])));
+    let sub = decode(&a.request(FrameType::WatchSub, tlv(&[(MIN_EPOCH, u64le(e1))])));
     let again = sub.get_u64(WATCH_ID).expect("watch id");
     assert_eq!(
-        sub.get_u64(EPOCH),
+        sub.get_u64(CURRENT_EPOCH),
         Some(e3),
         "the ACK names the current epoch"
     );
-    // The backlog follows the ACK at once.
-    let redelivered = drain_events(&mut a.conn);
+    // The backlog follows the ACK at once — before any renewal.
+    let redelivered = raw_events(&mut a.conn);
     let mut again_units: Vec<u64> = redelivered
         .iter()
         .filter(|e| e.get_u64(WATCH_ID) == Some(again))
-        .filter_map(|e| e.get_u64(EPOCH))
+        .filter_map(|e| e.get_u64(EVENT_EPOCH))
         .collect();
     again_units.sort();
     again_units.dedup();
@@ -1554,12 +1725,8 @@ fn a_watch_with_min_epoch_redelivers_from_the_cache_or_is_refused() {
     );
     let _ = live;
 
-    // An epoch the cache no longer holds is refused by name.
-    let stale = e1.saturating_sub(2);
-    let refused = a.request(FrameType::WatchSub, tlv(&[(EPOCH, u64le(stale))]));
-    let (code, _, detail) = error_of(&refused);
-    assert_eq!(code, codes::RESUME_EXPIRED, "{detail}");
-    assert!(detail.contains("retained"), "{detail}");
+    // (An epoch the cache no longer holds is refused by name — with a full
+    // cache nothing is unheld; `a_subscriber_stalls_...` covers the refusal.)
     handle.shutdown().expect("kernel back");
 }
 
@@ -1571,7 +1738,7 @@ fn a_watch_with_min_epoch_redelivers_from_the_cache_or_is_refused() {
 fn what_is_not_carried_is_refused_by_name_and_malformed_commands_by_field() {
     let fx = database("refusals");
     let tune = Tune::default();
-    let handle = start(&fx, tune, uds_peer_engine(), false);
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let mut s = Session::connect_uds(&fx, &tune, 1);
     for ft in [
         FrameType::Snapshot,
@@ -1657,4 +1824,537 @@ fn what_is_not_carried_is_refused_by_name_and_malformed_commands_by_field() {
         vec![(0, Value::str("t").expect("value"))]
     );
     assert_eq!(nodes(&kernel), 2, "the refused create made no node");
+}
+
+// -- resume (SPEC-02 §5, §12.23) ---------------------------------------------------
+
+/// What a reconnect got: the reattached session, or `RESUME_EXPIRED` and
+/// the fresh session that follows it.
+enum Reconnect {
+    Attached(Session),
+    Expired { error: Frame, fresh: Session },
+}
+
+/// HELLO → RESUME{token} → AUTH (`uds_peer`) → READY | ERROR + READY.
+fn reconnect(fx: &Fixture, token: &[u8], expected_id: u64) -> Reconnect {
+    let mut conn = Conn::uds(&fx.sock);
+    let caps = PIPELINE | WATCH | RESUME_CAP;
+    let params = hello(&mut conn, caps, 64 * 1024);
+    assert_eq!(
+        params.get_u64(CAPABILITIES),
+        Some(caps),
+        "the host carries RESUME"
+    );
+    conn.send(
+        FrameType::Resume,
+        &tlv(&[(REQUEST_ID, u64le(2)), (RESUME_TOKEN, token.to_vec())]),
+    );
+    auth(&mut conn, "uds_peer", 1, "");
+    finish_reconnect(conn, expected_id)
+}
+
+fn finish_reconnect(mut conn: Conn, expected_id: u64) -> Reconnect {
+    let first = conn.recv().expect("READY, or RESUME_EXPIRED then READY");
+    if first.frame_type == FrameType::Ready {
+        return Reconnect::Attached(Session::from_ready(conn, &decode(&first), expected_id));
+    }
+    let (code, hint, _) = error_of(&first);
+    assert_eq!(code, codes::RESUME_EXPIRED, "{hint}");
+    let ready = conn.recv().expect("a fresh READY follows RESUME_EXPIRED");
+    assert_eq!(ready.frame_type, FrameType::Ready);
+    Reconnect::Expired {
+        error: first,
+        fresh: Session::from_ready(conn, &decode(&ready), expected_id),
+    }
+}
+
+/// The same over SCRAM, on either transport, with a token offered or not.
+fn scram_connect(
+    conn: Conn,
+    user: &str,
+    password: &str,
+    caps: u64,
+    offered: Option<&[u8]>,
+    expected_id: u64,
+) -> Reconnect {
+    let mut conn = conn;
+    let params = hello(&mut conn, caps, 64 * 1024);
+    assert_eq!(params.get_u64(CAPABILITIES), Some(caps));
+    if let Some(token) = offered {
+        conn.send(
+            FrameType::Resume,
+            &tlv(&[(REQUEST_ID, u64le(2)), (RESUME_TOKEN, token.to_vec())]),
+        );
+    }
+    let mut client = ScramClient::new(user, password);
+    let mut frames = scram(&mut conn, &mut client);
+    let last = frames.pop().expect("READY or ERROR");
+    match last.frame_type {
+        FrameType::Ready => {
+            Reconnect::Attached(Session::from_ready(conn, &decode(&last), expected_id))
+        }
+        FrameType::Error => {
+            let ready = conn.recv().expect("a fresh READY follows RESUME_EXPIRED");
+            assert_eq!(ready.frame_type, FrameType::Ready);
+            Reconnect::Expired {
+                error: last,
+                fresh: Session::from_ready(conn, &decode(&ready), expected_id),
+            }
+        }
+        other => panic!("after AUTH: {other:?}"),
+    }
+}
+
+/// Every EVENT of one watch on the connection, grouped by unit: the unit's
+/// epoch and its events `(kind, node, transition)`, sorted.
+/// One event as the tests compare them: kind, node, transition.
+type Event = (u8, u32, Option<String>);
+/// Units by epoch: the epoch and its events, sorted.
+type Units = Vec<(u64, Vec<Event>)>;
+
+fn unit_events(session: &mut Session, watch: u64) -> Units {
+    units_of(session.drain(), watch)
+}
+
+/// The units of one watch among events, by epoch.
+fn units_of(events: Vec<TlvMap>, watch: u64) -> Units {
+    let mut units: BTreeMap<u64, Vec<Event>> = BTreeMap::new();
+    for e in events {
+        if e.get_u64(WATCH_ID) != Some(watch) {
+            continue;
+        }
+        let epoch = e.get_u64(EVENT_EPOCH).expect("epoch");
+        let event = (
+            e.get(EVENT_KIND)
+                .and_then(|b| b.first().copied())
+                .expect("kind"),
+            get_u32(&e, EVENT_NODE).expect("node"),
+            e.get_str(EVENT_TRANSITION).map(str::to_string),
+        );
+        units.entry(epoch).or_default().push(event);
+    }
+    units
+        .into_iter()
+        .map(|(epoch, mut events)| {
+            events.sort();
+            (epoch, events)
+        })
+        .collect()
+}
+
+/// A crashed connection must be seen ending by the server before anyone
+/// acts on its session.
+fn settle() {
+    std::thread::sleep(Duration::from_millis(50));
+}
+
+/// WPT-5.3: a subscriber crashes, 20 units accrue, the reconnect offers its
+/// token — exactly those 20 units arrive, in epoch order, each complete as
+/// a live subscriber sees it; the session is the same one, the token a
+/// fresh one, and the old token is spent.
+#[test]
+fn a_reconnect_with_its_token_reattaches_the_session_and_delivers_exactly_what_was_missed() {
+    let fx = database("resume-continuity");
+    let tune = Tune::default();
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
+    let caps = PIPELINE | WATCH | RESUME_CAP;
+    let mut a = Session::connect_cap(&fx, &tune, 1, caps);
+    assert!(
+        !a.token.is_empty(),
+        "READY issues a token to a RESUME client"
+    );
+    let sub = decode(&a.request(FrameType::WatchSub, TlvMap::new()));
+    let watch = sub.get_u64(WATCH_ID).expect("watch id");
+    let mut b = Session::connect_uds(&fx, &tune, 2);
+    // A reference subscriber stays connected: what it sees per unit is what
+    // the reconnect must see.
+    let mut c = Session::connect_uds(&fx, &tune, 3);
+    let sub = decode(&c.request(FrameType::WatchSub, TlvMap::new()));
+    let reference = sub.get_u64(WATCH_ID).expect("watch id");
+
+    for _ in 0..2 {
+        node_of(&b.create("project", None));
+    }
+    assert_eq!(a.ping().frame_type, FrameType::Pong);
+    let seen = unit_events(&mut a, watch);
+    assert_eq!(seen.len(), 2, "two units before the crash");
+    assert_eq!(c.ping().frame_type, FrameType::Pong);
+    let _ = unit_events(&mut c, reference);
+
+    // The crash: no BYE.
+    let old_secret = a.secret.clone();
+    let token = a.crash();
+    settle();
+    for _ in 0..20 {
+        node_of(&b.create("project", None));
+    }
+
+    let mut a2 = match reconnect(&fx, &token, 1) {
+        Reconnect::Attached(session) => session,
+        Reconnect::Expired { error, .. } => panic!("the token was fresh: {}", describe(&error)),
+    };
+    assert_eq!(a2.session_id, 1, "the same session");
+    assert_ne!(a2.token, token, "a fresh token");
+    assert_ne!(a2.secret, old_secret, "a fresh secret");
+    let missed = units_of(raw_events(&mut a2.conn), watch);
+    // The backlog spent nearly all of READY's credit: renew, settled.
+    a2.settle();
+    assert_eq!(c.ping().frame_type, FrameType::Pong);
+    let expected = unit_events(&mut c, reference);
+    assert_eq!(missed.len(), 20, "exactly the 20 missed units");
+    assert_eq!(missed, expected, "unit for unit and event for event");
+    let epochs: Vec<u64> = missed.iter().map(|(e, _)| *e).collect();
+    assert!(epochs.windows(2).all(|w| w[0] < w[1]), "epoch order");
+    assert!(
+        seen.iter().all(|(e, _)| !epochs.contains(e)),
+        "nothing from before the crash comes twice"
+    );
+    // The watch is live again.
+    node_of(&b.create("project", None));
+    assert_eq!(a2.ping().frame_type, FrameType::Pong);
+    assert_eq!(unit_events(&mut a2, watch).len(), 1);
+
+    // The token rotated at the resume: after this connection dies too, the
+    // first token is spent and only the READY's new one brings the session back.
+    let token2 = a2.crash();
+    settle();
+    match reconnect(&fx, &token, 4) {
+        Reconnect::Expired { error, fresh } => {
+            assert_eq!(error_of(&error).0, codes::RESUME_EXPIRED);
+            assert_eq!(fresh.session_id, 4, "the session restarts fresh");
+        }
+        Reconnect::Attached(_) => panic!("a token is single-use"),
+    }
+    let a3 = match reconnect(&fx, &token2, 1) {
+        Reconnect::Attached(session) => session,
+        Reconnect::Expired { error, .. } => panic!("the READY's token: {}", describe(&error)),
+    };
+    assert_eq!(a3.session_id, 1, "the same session, a third time");
+    a3.bye();
+    handle.shutdown().expect("kernel back");
+}
+
+/// §5 with §6: a connection that dies with events HELD for credit leaves
+/// them undelivered — the resume redelivers from the last unit the client
+/// actually received, whole units, never a cut one and never a gap.
+#[test]
+fn a_resume_redelivers_what_was_held_for_credit_when_the_connection_died() {
+    let fx = database("resume-held");
+    let tune = Tune {
+        credit_frames: 4,
+        ..Tune::default()
+    };
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
+    let caps = PIPELINE | WATCH | RESUME_CAP;
+    let mut a = Session::connect_cap(&fx, &tune, 1, caps);
+    let sub = decode(&a.request(FrameType::WatchSub, TlvMap::new()));
+    let watch = sub.get_u64(WATCH_ID).expect("watch id");
+    let mut b = Session::connect_uds(&fx, &tune, 2);
+    for _ in 0..2 {
+        node_of(&b.create("project", None));
+    }
+    // READY granted 4 frames: the ACK and the PONG spent two; two events go
+    // out — both of the first unit — and the rest waits for credit.
+    assert_eq!(a.ping().frame_type, FrameType::Pong);
+    let got = raw_events(&mut a.conn);
+    assert_eq!(got.len(), 2, "credit stops the rest: {}", got.len());
+    let first_unit = got[0].get_u64(EVENT_EPOCH).expect("epoch");
+    assert_eq!(
+        got[1].get_u64(EVENT_EPOCH),
+        Some(first_unit),
+        "one unit, whole"
+    );
+    let token = a.crash();
+    settle();
+
+    let mut a2 = match reconnect(&fx, &token, 1) {
+        Reconnect::Attached(session) => session,
+        Reconnect::Expired { error, .. } => panic!("{}", describe(&error)),
+    };
+    let again = unit_events(&mut a2, watch);
+    assert_eq!(
+        again.len(),
+        2,
+        "both units again — the cut one whole, the held one delivered: {again:?}"
+    );
+    assert_eq!(again[0].0, first_unit, "from the unit that was cut");
+    assert_eq!(
+        again[0].1.len(),
+        3,
+        "the first unit arrives whole: {:?}",
+        again[0]
+    );
+    assert!(
+        again.iter().all(|(_, events)| events.len() == 3),
+        "units are never cut: {again:?}"
+    );
+    handle.shutdown().expect("kernel back");
+}
+
+/// §5: an explicit txn open at the crash is reattached by the token — it
+/// still holds the database's one txn — and commits as one LSN range.
+#[test]
+fn an_open_txn_is_reattached_by_a_resume() {
+    let fx = database("resume-txn");
+    let tune = Tune::default();
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
+    let caps = PIPELINE | WATCH | RESUME_CAP;
+    let mut a = Session::connect_cap(&fx, &tune, 1, caps);
+    assert_eq!(
+        a.request(FrameType::TxnBegin, TlvMap::new()).frame_type,
+        FrameType::Ack
+    );
+    let planned = node_of(&a.create("project", None));
+    let token = a.crash();
+    settle();
+    let mut b = Session::connect_uds(&fx, &tune, 2);
+    let (code, _, detail) = error_of(&b.request(FrameType::TxnBegin, TlvMap::new()));
+    assert_eq!(
+        code,
+        codes::LIMIT_EXCEEDED,
+        "the crashed session still holds the txn: {detail}"
+    );
+
+    let mut a2 = match reconnect(&fx, &token, 1) {
+        Reconnect::Attached(session) => session,
+        Reconnect::Expired { error, .. } => panic!("{}", describe(&error)),
+    };
+    let second = node_of(&a2.create("project", None));
+    assert_eq!(second, planned + 1, "the txn's scratch is where it was");
+    let commit = decode(&a2.request(FrameType::TxnCommit, TlvMap::new()));
+    let (first, last) = (
+        commit.get_u64(FIRST_LSN).expect("first"),
+        commit.get_u64(LAST_LSN).expect("last"),
+    );
+    assert!(first < last);
+    let kernel = handle.shutdown().expect("kernel back");
+    assert_eq!(state_of(&kernel, planned), "open");
+    assert_eq!(state_of(&kernel, second), "open");
+    assert_eq!(kernel.last_lsn(), last);
+}
+
+/// WPT-5.4: a token past its TTL is `RESUME_EXPIRED`; the session restarts
+/// fresh; the expired session's txn rolled back and its place under the
+/// cap is free.
+#[test]
+fn a_token_past_its_ttl_expires_and_frees_the_session() {
+    let fx = database("resume-expiry");
+    let tune = Tune {
+        session_cap: 1,
+        resume_ttl_s: 1,
+        ..Tune::default()
+    };
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
+    let caps = PIPELINE | WATCH | RESUME_CAP;
+    let mut a = Session::connect_cap(&fx, &tune, 1, caps);
+    assert_eq!(
+        a.request(FrameType::TxnBegin, TlvMap::new()).frame_type,
+        FrameType::Ack
+    );
+    let rolled = node_of(&a.create("project", None));
+    let token = a.crash();
+    settle();
+    // Inside the TTL the slot stays taken: the session may still come back.
+    let mut refused = Conn::uds(&fx.sock);
+    hello(&mut refused, PIPELINE | WATCH, 64 * 1024);
+    auth(&mut refused, "uds_peer", 1, "");
+    let err = refused.recv().expect("LIMIT_EXCEEDED instead of READY");
+    assert_eq!(error_of(&err).0, codes::LIMIT_EXCEEDED);
+
+    // Two TTLs later (the listener's clock is the test's).
+    tune.clock
+        .store(1_000 + 2_000_000, std::sync::atomic::Ordering::Relaxed);
+    match reconnect(&fx, &token, 2) {
+        Reconnect::Expired { error, fresh } => {
+            let (code, hint, _) = error_of(&error);
+            assert_eq!(code, codes::RESUME_EXPIRED);
+            assert_eq!(hint, "RESUME", "the refusal names the frame");
+            assert_eq!(fresh.session_id, 2, "admitted: the expired slot was freed");
+            assert!(fresh.token != token, "a fresh token");
+        }
+        Reconnect::Attached(_) => panic!("the token expired"),
+    }
+    let kernel = handle.shutdown().expect("kernel back");
+    assert!(
+        kernel
+            .state()
+            .machine()
+            .state_key_of(NodeId(rolled))
+            .is_err(),
+        "the expired session's txn rolled back"
+    );
+    assert!(!kernel.in_txn(1), "nothing is held for the dead session");
+}
+
+/// §5 "the same transport class", and the token belongs to its subject:
+/// another subject's connection, or the right subject over another
+/// transport, gets the generic `RESUME_EXPIRED` — and the rightful
+/// connection still resumes.
+#[test]
+fn a_token_belongs_to_its_subject_and_its_transport() {
+    let fx = database("resume-owner");
+    let tune = Tune::default();
+    let handle = start(
+        &fx,
+        tune.clone(),
+        scram_engine(&[("alice", "a"), ("bob", "b")], TlsState::Any),
+        true,
+    );
+    let tcp = handle.tcp.expect("a tcp listener");
+    let caps = PIPELINE | WATCH | RESUME_CAP;
+    let alice = match scram_connect(Conn::uds(&fx.sock), "alice", "a", caps, None, 1) {
+        Reconnect::Attached(session) => session,
+        Reconnect::Expired { error, .. } => panic!("{}", describe(&error)),
+    };
+    assert!(!alice.token.is_empty());
+    let token = alice.crash();
+    settle();
+
+    let mut forged = vec![0u8; 32];
+    forged[0] = 1;
+    // No oracle: every refusal — another subject, another transport, an
+    // unknown token — is the same ERROR, byte for byte.
+    let refused = |r: Reconnect, why: &str| -> (Frame, Session) {
+        match r {
+            Reconnect::Expired { error, fresh } => (error, fresh),
+            Reconnect::Attached(_) => panic!("{why}"),
+        }
+    };
+    let (as_bob, bob) = refused(
+        scram_connect(Conn::uds(&fx.sock), "bob", "b", caps, Some(&token), 2),
+        "bob resumed alice's session",
+    );
+    assert_eq!(bob.session_id, 2, "bob gets a session of his own");
+    let (over_tcp, _) = refused(
+        scram_connect(Conn::tcp(tcp), "alice", "a", caps, Some(&token), 3),
+        "a UDS token resumed over TCP",
+    );
+    let (unknown, _) = refused(
+        scram_connect(Conn::uds(&fx.sock), "alice", "a", caps, Some(&forged), 4),
+        "an unknown token resumed a session",
+    );
+    for (what, error) in [("bob", &as_bob), ("tcp", &over_tcp), ("unknown", &unknown)] {
+        assert_eq!(error_of(error).0, codes::RESUME_EXPIRED, "{what}");
+        assert_eq!(error.payload, unknown.payload, "{what}: {error:?}");
+    }
+    let mut back = match scram_connect(Conn::uds(&fx.sock), "alice", "a", caps, Some(&token), 1) {
+        Reconnect::Attached(session) => session,
+        Reconnect::Expired { error, .. } => {
+            panic!(
+                "the rightful connection still resumes: {}",
+                describe(&error)
+            )
+        }
+    };
+    assert_eq!(back.session_id, 1);
+    assert_eq!(
+        node_of(&back.create("project", None)),
+        0,
+        "alice's grants came back with it"
+    );
+    handle.shutdown().expect("kernel back");
+}
+
+/// §5: BYE ends the session — its token is dead, its place under the cap
+/// free at once.
+#[test]
+fn a_bye_ends_the_session_and_its_token() {
+    let fx = database("resume-bye");
+    let tune = Tune {
+        session_cap: 1,
+        ..Tune::default()
+    };
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
+    let caps = PIPELINE | WATCH | RESUME_CAP;
+    let a = Session::connect_cap(&fx, &tune, 1, caps);
+    let token = a.token.clone();
+    a.bye();
+    settle();
+    match reconnect(&fx, &token, 2) {
+        Reconnect::Expired { error, fresh } => {
+            assert_eq!(error_of(&error).0, codes::RESUME_EXPIRED);
+            assert_eq!(
+                fresh.session_id, 2,
+                "the cap's one place was freed by the BYE"
+            );
+        }
+        Reconnect::Attached(_) => panic!("a BYE'd session resumed"),
+    }
+    handle.shutdown().expect("kernel back");
+}
+
+/// §3: a client that negotiated no RESUME gets no token, and a RESUME frame
+/// without the capability is refused.
+#[test]
+fn resume_needs_the_capability() {
+    let fx = database("resume-cap");
+    let tune = Tune::default();
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
+    let a = Session::connect_uds(&fx, &tune, 1);
+    assert!(a.token.is_empty(), "no RESUME capability, no token");
+    a.bye();
+    let mut conn = Conn::uds(&fx.sock);
+    hello(&mut conn, PIPELINE | WATCH, 64 * 1024);
+    conn.send(
+        FrameType::Resume,
+        &tlv(&[(REQUEST_ID, u64le(2)), (RESUME_TOKEN, vec![0u8; 32])]),
+    );
+    let err = conn.recv().expect("refused");
+    let (code, _, _) = error_of(&err);
+    assert_eq!(code, codes::CAPABILITY_MISMATCH);
+    assert!(conn.closes_within(Duration::from_secs(2)));
+    // And a token is 32 bytes, or nothing.
+    let mut conn = Conn::uds(&fx.sock);
+    hello(&mut conn, PIPELINE | WATCH | RESUME_CAP, 64 * 1024);
+    conn.send(
+        FrameType::Resume,
+        &tlv(&[(REQUEST_ID, u64le(2)), (RESUME_TOKEN, vec![1u8; 7])]),
+    );
+    let err = conn.recv().expect("refused");
+    assert_eq!(error_of(&err).0, codes::INVALID_KEY);
+    handle.shutdown().expect("kernel back");
+}
+
+/// §12.21 at a resume: a watch the kernel's cache can no longer continue is
+/// dropped and named — never silently gapped — while the session resumes.
+#[test]
+fn a_watch_the_cache_no_longer_holds_is_told_so_on_resume() {
+    let mut options = options();
+    options.limits.watch_buffer_events = 4;
+    let fx = database_with("resume-lost", options);
+    let tune = Tune::default();
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
+    let caps = PIPELINE | WATCH | RESUME_CAP;
+    let mut a = Session::connect_cap(&fx, &tune, 1, caps);
+    let sub = decode(&a.request(FrameType::WatchSub, TlvMap::new()));
+    let watch = sub.get_u64(WATCH_ID).expect("watch id");
+    let token = a.crash();
+    settle();
+    let mut b = Session::connect_uds(&fx, &tune, 2);
+    // More events than the cache keeps: the watch's epoch is gone.
+    for _ in 0..3 {
+        node_of(&b.create("project", None));
+    }
+    let mut a2 = match reconnect(&fx, &token, 1) {
+        Reconnect::Attached(session) => session,
+        Reconnect::Expired { error, .. } => panic!("{}", describe(&error)),
+    };
+    let told = a2.conn.recv().expect("the watch is named");
+    let (code, _, detail) = error_of(&told);
+    assert_eq!(code, codes::RESUME_EXPIRED, "{detail}");
+    assert_eq!(
+        decode(&told).get_u64(WATCH_ID),
+        Some(watch),
+        "the refusal names the watch"
+    );
+    node_of(&b.create("project", None));
+    assert_eq!(a2.ping().frame_type, FrameType::Pong);
+    assert!(a2.drain().is_empty(), "the lost watch is gone");
+    // The session itself works, and a new watch delivers.
+    let sub = decode(&a2.request(FrameType::WatchSub, TlvMap::new()));
+    let again = sub.get_u64(WATCH_ID).expect("watch id");
+    node_of(&b.create("project", None));
+    assert_eq!(a2.ping().frame_type, FrameType::Pong);
+    assert_eq!(unit_events(&mut a2, again).len(), 1);
+    handle.shutdown().expect("kernel back");
 }
