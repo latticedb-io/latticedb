@@ -165,3 +165,57 @@ fn superseded_snapshots_go_once_past_the_reader_grace() {
         "nothing left to remove"
     );
 }
+
+/// SPEC-03 §3 with P8: a zero reader grace keeps nothing — a superseded
+/// snapshot goes at once, whether it was written a millisecond or a minute
+/// ago. (2026-12-01, CI: the age was truncated to whole seconds, so on a slow
+/// runner a previous snapshot survived one run of a log and not the other —
+/// the oracle's D4.)
+#[test]
+fn a_zero_grace_removes_at_once_whatever_the_clock_says() {
+    let dir = test_dir("gc_snapshots_zero_grace");
+    std::fs::create_dir_all(&dir).unwrap();
+    let touch = |id: u64, age: Duration| {
+        let path = dir.join(format!("snapshot.v{id}"));
+        std::fs::write(&path, b"snapshot").unwrap();
+        if age.is_zero() {
+            return;
+        }
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - age)
+            .expect("set mtime");
+    };
+    touch(1, Duration::from_millis(500));
+    touch(2, Duration::ZERO);
+    touch(3, Duration::from_millis(500));
+    assert_eq!(
+        gc_snapshots(&dir, 2, 0).unwrap(),
+        vec![1, 3],
+        "both superseded snapshots go now"
+    );
+    assert!(dir.join("snapshot.v2").is_file(), "the live one stays");
+}
+
+/// A timed grace is read in full, not truncated to whole seconds: a file
+/// 1.5 s old is past a grace of 1 s (the truncated age said 1 — not past).
+#[test]
+fn a_timed_grace_is_read_in_full_not_truncated_to_seconds() {
+    let dir = test_dir("gc_snapshots_timed_grace");
+    std::fs::create_dir_all(&dir).unwrap();
+    let touch = |id: u64, age: Duration| {
+        let path = dir.join(format!("snapshot.v{id}"));
+        std::fs::write(&path, b"snapshot").unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - age)
+            .expect("set mtime");
+    };
+    touch(1, Duration::from_millis(1_500));
+    touch(2, Duration::ZERO);
+    touch(3, Duration::from_millis(900));
+    assert_eq!(
+        gc_snapshots(&dir, 2, 1).unwrap(),
+        vec![1],
+        "past a second in full, not in the truncated reading"
+    );
+    assert!(dir.join("snapshot.v3").is_file(), "not past it yet");
+}

@@ -27,6 +27,7 @@ use lattice_schema::key::Key;
 use lattice_schema::txn::SchemaOp;
 use lattice_tx::{Command, Kernel, KernelError, Reply, Row, Subject};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The number of logs the spec row names. `LATTICEDB_ORACLE_LOGS` overrides
 /// it — for a quick local run, or for a longer nightly one.
@@ -674,6 +675,60 @@ fn sft_1_1_across_1000_randomized_logs_the_kernel_is_deterministic() {
     // would pass trivially. These floors say the logs really exercise the
     // kernel — a drop below one is a generator regression, not a kernel one.
     coverage.assert_exercised();
+}
+
+/// D4 against the clock (CI, 2026-12-01): the files a log leaves must not
+/// depend on how long the log took. The reader grace here is zero, so the
+/// superseded snapshot goes at once — in a run that took a moment and in one
+/// that crossed a second boundary between its two checkpoints alike.
+#[test]
+fn the_files_a_log_leaves_do_not_depend_on_how_long_it_took() {
+    fn run(dir: &Path, pause: Option<Duration>) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut kernel = Kernel::create(dir, 1, options()).expect("create database");
+        kernel
+            .execute(
+                TXN_SESSION,
+                &Subject::trusted("oracle"),
+                &Command::SchemaTxn {
+                    ops: oracle_schema(),
+                },
+            )
+            .expect("schema");
+        kernel
+            .execute(
+                TXN_SESSION,
+                &Subject::trusted("oracle"),
+                &Command::CreateNode {
+                    graph: key_of("pm"),
+                    node_type: key_of("project"),
+                    parent: None,
+                    attrs: Vec::new(),
+                },
+            )
+            .expect("create");
+        // The first snapshot was written at creation; a slow runner gets a
+        // second boundary in before the next checkpoint.
+        if let Some(pause) = pause {
+            std::thread::sleep(pause);
+        }
+        kernel.checkpoint().expect("checkpoint");
+        kernel.close().expect("close");
+        tree_bytes(dir)
+    }
+    let quick = scratch("clock-quick");
+    let slow = scratch("clock-slow");
+    let files_quick = run(&quick, None);
+    let files_slow = run(&slow, Some(Duration::from_millis(1_200)));
+    assert_eq!(files_quick, files_slow, "one reality, whatever the clock");
+    assert!(
+        files_quick
+            .iter()
+            .all(|(path, _)| path != Path::new("snapshot.v1")),
+        "the superseded snapshot is gone in both: {:?}",
+        files_quick.iter().map(|(p, _)| p).collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&quick);
+    let _ = std::fs::remove_dir_all(&slow);
 }
 
 /// The one log a failure names, rerun alone — the oracle's own tool.

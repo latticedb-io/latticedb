@@ -22,6 +22,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const MANIFEST_NAME: &str = "MANIFEST";
 pub const ARCHIVE_SUBDIR: &str = "archive";
@@ -368,8 +369,7 @@ pub fn open_db_dir(
             if listed.contains(&name) {
                 continue;
             }
-            let age = mtime_age_secs(&entry.path())?;
-            if age > grace_secs {
+            if past_grace(&entry.path(), grace_secs)? {
                 fs::remove_file(entry.path())?;
                 orphans_removed += 1;
             }
@@ -378,15 +378,31 @@ pub fn open_db_dir(
     Ok((manifest, tmps_removed, orphans_removed))
 }
 
-fn mtime_age_secs(path: &Path) -> Result<u64, ManifestError> {
+/// How long ago a file was last written.
+fn mtime_age(path: &Path) -> Result<Duration, ManifestError> {
     let meta = fs::metadata(path)?;
     let modified = meta.modified().map_err(ManifestError::Io)?;
-    let age = std::time::SystemTime::now()
+    std::time::SystemTime::now()
         .duration_since(modified)
         .map_err(|_| ManifestError::Invalid {
             reason: "mtime in the future".into(),
-        })?;
-    Ok(age.as_secs())
+        })
+}
+
+/// Is a superseded file past the reader-grace window (SPEC-03 §3, §7)?
+///
+/// A **zero grace keeps nothing**: the file goes at once, whatever the clock
+/// says. With no window, nothing on disk may depend on wall-clock time (P8)
+/// — the first reading truncated the age to whole seconds, so a previous
+/// snapshot survived one run of a log and not another whenever a slow runner
+/// crossed a second boundary between two checkpoints (the oracle's D4, CI
+/// 2026-12-01). A **timed grace is wall-clock by design**: it exists for
+/// readers that may still hold the old file.
+fn past_grace(path: &Path, grace_secs: u64) -> Result<bool, ManifestError> {
+    if grace_secs == 0 {
+        return Ok(true);
+    }
+    Ok(mtime_age(path)? > Duration::from_secs(grace_secs))
 }
 
 const SNAPSHOT_PREFIX: &str = "snapshot.v";
@@ -413,7 +429,7 @@ pub fn gc_snapshots(db_dir: &Path, keep: u64, grace_secs: u64) -> Result<Vec<u64
         if id == keep {
             continue;
         }
-        if mtime_age_secs(&entry.path())? > grace_secs {
+        if past_grace(&entry.path(), grace_secs)? {
             fs::remove_file(entry.path())?;
             removed.push(id);
         }

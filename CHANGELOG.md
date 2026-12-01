@@ -142,6 +142,11 @@ and, where a contract decision is involved, its DEC.
   `tls = none` rule never admitted plaintext. The engine now takes the state
   (found by T-319; a `require` rule refuses plaintext at step 1).
 - `uds_peer` failures count toward the source's cooldown, like SCRAM's (§4).
+- **The files a database left behind depended on the clock** (found by CI,
+  2026-12-01): the reader-grace GC read a superseded snapshot's age in whole
+  seconds, so with a grace of zero the previous snapshot survived a fast run
+  and not a slow one — the determinism oracle's D4 failed on a slow runner
+  (seed 462). A zero grace now removes at once; a timed one is read in full.
 - **The CI workflow did not parse** — since the release check landed (2026-11-30):
   the tag job's command was a single-quoted YAML scalar holding single quotes of
   its own, so every CI run failed before starting. The job now runs
