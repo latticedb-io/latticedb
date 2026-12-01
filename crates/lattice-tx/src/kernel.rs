@@ -133,6 +133,77 @@ pub struct OpenReport {
     pub last_lsn: u64,
     /// Bytes of a torn tail dropped from the active segment.
     pub torn_tail_dropped: u64,
+    /// Parts whose bytes did not verify and were rebuilt from the journal
+    /// (SPEC-03 §8) — empty when nothing was damaged.
+    pub parts_rebuilt: Vec<u64>,
+    /// Where the MANIFEST was read from: not `Current` when it was damaged
+    /// and a fallback was used (SPEC-03 §8).
+    pub manifest_source: Option<manifest::ManifestSource>,
+}
+
+/// What [`Kernel::open_rebuild_from_snapshot`] did (SPEC-03 §8): the operator's
+/// override when the journal is corrupt — the state is the last good
+/// snapshot's, everything after it is lost, and nothing is deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebuildReport {
+    pub snapshot_id: u64,
+    /// The last LSN the snapshot holds: nothing at or before it is lost.
+    pub kept_through_lsn: u64,
+    /// The first LSN lost.
+    pub lost_from_lsn: u64,
+    /// The last intact LSN found after the checkpoint — the loss runs at
+    /// least to here; `None` when nothing intact followed it.
+    pub lost_through_lsn: Option<u64>,
+    /// The damaged frame the journal refused to start on.
+    pub corruption: Option<String>,
+    /// The journal segments moved to `journal/quarantine/`, intact.
+    pub quarantined: Vec<std::path::PathBuf>,
+}
+
+/// Does a sealed segment — before the rotation's — fail to verify? The
+/// journal prefix before the last snapshot; the operator's rebuild refuses
+/// when it is damaged (ED-15, ED-16).
+fn journal_prefix_damaged(dir: &Path, rotation: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    let mut sealed: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().is_some_and(|x| x == "log")
+                && p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .is_some_and(|n| n < rotation)
+        })
+        .collect();
+    sealed.sort();
+    // Replay only the sealed segments: copy them aside, as it were, by
+    // asking `recover` over a directory of hard links.
+    let scratch = std::env::temp_dir().join(format!(
+        "latticedb-prefix-check-{}-{}",
+        std::process::id(),
+        rotation
+    ));
+    let _ = std::fs::remove_dir_all(&scratch);
+    if std::fs::create_dir_all(&scratch).is_err() {
+        return true;
+    }
+    let mut linked = true;
+    for path in &sealed {
+        linked &=
+            std::fs::hard_link(path, scratch.join(path.file_name().unwrap_or_default())).is_ok();
+    }
+    // `recover` treats the last segment as active: a torn tail there is not
+    // damage. Damage is a refusal.
+    let verdict = if linked {
+        journal::recover(&scratch, |_| {}).is_err()
+    } else {
+        true
+    };
+    let _ = std::fs::remove_dir_all(&scratch);
+    verdict
 }
 
 struct OpenTxn {
@@ -332,13 +403,19 @@ struct Loaded {
     /// IndexDef view rebuilds while loading: at open, plus one for every
     /// replayed schema txn before the checkpoint.
     index_rebuilds: u64,
+    /// Which file the MANIFEST came from (SPEC-03 §8's fallback).
+    manifest_source: manifest::ManifestSource,
+    /// Parts whose bytes did not verify. The writer heals them (SPEC-03
+    /// §8: a part is derived, the journal is the authority); a reader
+    /// refuses instead — `load` only collects them for the writer.
+    damaged_parts: Vec<u64>,
 }
 
 /// MANIFEST → snapshot → parts → journal replay (ARCHITECTURE §5.3). With
 /// `upto_lsn` the replay stops at that LSN — a time-travel view. Read-only:
 /// no writer is opened and nothing on disk is changed.
 fn load(dir: &Path, upto_lsn: Option<u64>) -> Result<Loaded, TxError> {
-    let manifest = manifest::read_manifest(dir)?;
+    let (manifest, manifest_source) = manifest::read_manifest_from(dir)?;
     let snap = snapshot::read_snapshot(&snapshot_path(dir, manifest.snapshot_id))?;
     if snap.schema_epoch != manifest.schema_epoch {
         return Err(invariant(format!(
@@ -351,7 +428,7 @@ fn load(dir: &Path, upto_lsn: Option<u64>) -> Result<Loaded, TxError> {
         .map_err(|e| storage(format!("snapshot structure: {e}")))?;
     arrays.assert_invariants();
     let mut state = EngineState::restore(schema, arrays)?;
-    let parts = load_parts(dir, &manifest, &mut state)?;
+    let (parts, damaged_parts) = load_parts(dir, &manifest, &mut state, upto_lsn.is_some())?;
     // Every cell is loaded: the IndexDef views are rebuilt from it, never
     // trusted from anywhere (SPEC-01 §12 — rebuild source = journal).
     state.rebuild_indices()?;
@@ -407,7 +484,40 @@ fn load(dir: &Path, upto_lsn: Option<u64>) -> Result<Loaded, TxError> {
         txns_replayed: recovery.txns_replayed,
         torn_tail_dropped: info.torn_tail_dropped,
         index_rebuilds,
+        manifest_source,
+        damaged_parts,
     })
+}
+
+/// Rebuild the whole state from the journal alone — a fresh state and every
+/// committed txn from LSN 1 through the live apply. SPEC-03 §8: a part (and
+/// the snapshot) are derived; the journal is the authority. Possible while
+/// the journal is complete from its first LSN (BACKLOG ED-16).
+fn rebuild_from_journal(dir: &Path) -> Result<EngineState, TxError> {
+    let mut state = EngineState::fresh(SchemaState::new(Catalog::fresh()))?;
+    let mut recovery = Recovery {
+        created_lsn: 0,
+        guards: BTreeMap::new(),
+        txns_replayed: 0,
+        epoch: 0,
+        times: Vec::new(),
+    };
+    let mut failure: Option<TxError> = None;
+    journal::recover(&journal_dir(dir), |txn| {
+        if failure.is_none()
+            && let Err(e) = recovery.on_txn(txn, &mut state, None)
+        {
+            failure = Some(e);
+        }
+    })?;
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    // Everything was applied, GUARD params and journal time included; only
+    // the derived views are rebuilt.
+    state.rebuild_indices()?;
+    state.warm_enabled_index()?;
+    Ok(state)
 }
 
 impl Kernel {
@@ -477,7 +587,35 @@ impl Kernel {
         // Before anything is read for writing or truncated: the writer lock
         // (a torn tail is cut by the one process that owns the journal).
         let writer_lock = lock_writer(dir)?;
-        let loaded = load(dir, None)?;
+        let mut loaded = load(dir, None)?;
+        // SPEC-03 §8: a part is derived and the journal is the authority — a
+        // part whose bytes did not verify is rebuilt from the journal,
+        // transparently, and the heal is logged per part.
+        let parts_rebuilt = std::mem::take(&mut loaded.damaged_parts);
+        let manifest_source = (loaded.manifest_source != manifest::ManifestSource::Current)
+            .then_some(loaded.manifest_source);
+        if !parts_rebuilt.is_empty() {
+            loaded.state = rebuild_from_journal(dir)?;
+            // Nothing of the damaged generation seeds the read cache: the
+            // checkpoint below writes every part afresh.
+            loaded.parts.clear();
+            for id in &parts_rebuilt {
+                tracing::warn!(
+                    target: "latticedb::storage",
+                    event = "storage.part_rebuilt",
+                    part = id,
+                    database_id = loaded.database_id
+                );
+            }
+        }
+        if let Some(source) = manifest_source {
+            tracing::warn!(
+                target: "latticedb::storage",
+                event = "storage.manifest_fallback",
+                source = ?source,
+                database_id = loaded.database_id
+            );
+        }
         // The writer truncates a torn tail before anyone appends (SFT-6.4);
         // superseded files go here, once, by the one writer.
         let max_record = options.limits.journal_max_record_bytes;
@@ -495,6 +633,8 @@ impl Kernel {
             txns_replayed: loaded.txns_replayed,
             last_lsn: journal.next_lsn() - 1,
             torn_tail_dropped: loaded.torn_tail_dropped,
+            parts_rebuilt: parts_rebuilt.clone(),
+            manifest_source,
         };
         let mut kernel = Self {
             dir: dir.to_path_buf(),
@@ -520,6 +660,11 @@ impl Kernel {
             checkpoint_failures: 0,
         };
         kernel.seed_columns(loaded.parts)?;
+        // A healed database gets a fresh generation at once: the damaged
+        // parts are gone from disk before the first command.
+        if !parts_rebuilt.is_empty() {
+            kernel.checkpoint()?;
+        }
         // The journal a previous checkpoint left behind is the trigger's
         // starting measure: everything from its segment on.
         kernel.journal_since_checkpoint =
@@ -542,6 +687,85 @@ impl Kernel {
             txns_replayed = report.txns_replayed,
             torn_tail_dropped = report.torn_tail_dropped,
             index_rebuilds = loaded.index_rebuilds
+        );
+        Ok((kernel, report))
+    }
+
+    /// The operator's override when the journal is corrupt (SPEC-03 §8,
+    /// SFT-8.2): refuse to start is the rule; this is the explicit, logged
+    /// exception. The state is the last good snapshot's with its parts —
+    /// everything committed after the checkpoint is LOST. Nothing is
+    /// deleted: the journal segments from the checkpoint's rotation on are
+    /// moved intact to `journal/quarantine/`, an empty segment takes the
+    /// rotation's place, and the database opens again. The report names the
+    /// lost LSN range.
+    ///
+    /// Two things are refused rather than guessed: a snapshot whose own
+    /// parts are damaged (nothing is left to rebuild from), and damage
+    /// BEFORE the snapshot — the prefix carries the machine-local facts
+    /// (BACKLOG ED-15) and the journal cannot start above LSN 1 (ED-16);
+    /// that case is the owner's to decide (BACKLOG SQ-63).
+    pub fn open_rebuild_from_snapshot(
+        dir: &Path,
+        options: KernelOptions,
+    ) -> Result<(Self, RebuildReport), TxError> {
+        // Before anything is read or moved: the writer lock.
+        let writer_lock = lock_writer(dir)?;
+        let (manifest, manifest_source) = manifest::read_manifest_from(dir)?;
+        if let Some(source) =
+            (manifest_source != manifest::ManifestSource::Current).then_some(manifest_source)
+        {
+            tracing::warn!(
+                target: "latticedb::storage",
+                event = "storage.manifest_fallback",
+                source = ?source
+            );
+        }
+        // The snapshot and its parts must be whole: they are all there is.
+        snapshot::read_snapshot(&snapshot_path(dir, manifest.snapshot_id))?;
+        for id in &manifest.parts {
+            let bytes = std::fs::read(part_path(dir, *id))
+                .map_err(|e| storage(format!("part {id}: {e}")))?;
+            Part::from_bytes(&bytes).map_err(|e| {
+                storage(format!(
+                    "the snapshot's own part {id} is damaged ({e}): the database cannot be rebuilt from it"
+                ))
+            })?;
+        }
+        // What the journal holds after the checkpoint — how far the loss runs
+        // — and where it was refused.
+        let mut last_intact: Option<u64> = None;
+        let refused = journal::recover(&journal_dir(dir), |txn| last_intact = Some(txn.last_lsn))
+            .err()
+            .map(|e| e.to_string());
+        if let Some(error) = &refused
+            && journal_prefix_damaged(&journal_dir(dir), manifest.journal_segment)
+        {
+            return Err(storage(format!(
+                "{error}: the damage is BEFORE the last snapshot — the prefix carries the \
+                 machine-local facts (ED-15) and the journal cannot start above LSN 1 (ED-16); \
+                 this case is not decided (BACKLOG SQ-63)"
+            )));
+        }
+        let quarantined = journal::quarantine_from(&journal_dir(dir), manifest.journal_segment)?;
+        drop(writer_lock);
+        let (kernel, _) = Self::open(dir, options)?;
+        let report = RebuildReport {
+            snapshot_id: manifest.snapshot_id,
+            kept_through_lsn: manifest.created_lsn,
+            lost_from_lsn: manifest.created_lsn + 1,
+            lost_through_lsn: last_intact.filter(|lsn| *lsn > manifest.created_lsn),
+            corruption: refused,
+            quarantined,
+        };
+        tracing::warn!(
+            target: "latticedb::storage",
+            event = "storage.rebuild_from_snapshot",
+            snapshot_id = report.snapshot_id,
+            kept_through_lsn = report.kept_through_lsn,
+            lost_from_lsn = report.lost_from_lsn,
+            lost_through_lsn = report.lost_through_lsn.map(Some),
+            quarantined = report.quarantined.len()
         );
         Ok((kernel, report))
     }
@@ -1893,16 +2117,47 @@ fn schema_from_snapshot(snap: &SnapshotData) -> Result<SchemaState, TxError> {
 
 /// Parts → cells. Parts store Timestamp / Duration / NodeRef columns as
 /// `I64`: the attribute definition restores the logical type.
+/// The MANIFEST's parts, parsed, and — for the writer — the ids of those
+/// whose bytes did not verify (SPEC-03 §8: the writer rebuilds them from the
+/// journal; a reader, `strict`, refuses).
+#[allow(clippy::type_complexity)]
 fn load_parts(
     dir: &Path,
     manifest: &Manifest,
     state: &mut EngineState,
-) -> Result<Vec<(u64, Part)>, TxError> {
+    strict: bool,
+) -> Result<(Vec<(u64, Part)>, Vec<u64>), TxError> {
     let mut parsed = Vec::with_capacity(manifest.parts.len());
+    let mut damaged = Vec::new();
     for id in &manifest.parts {
-        let bytes =
-            std::fs::read(part_path(dir, *id)).map_err(|e| storage(format!("part {id}: {e}")))?;
-        let part = Part::from_bytes(&bytes)?;
+        let bytes = match std::fs::read(part_path(dir, *id)) {
+            Ok(bytes) => bytes,
+            Err(e) if !strict => {
+                tracing::warn!(
+                    target: "latticedb::storage",
+                    event = "storage.part_damaged",
+                    part = id,
+                    reason = %e
+                );
+                damaged.push(*id);
+                continue;
+            }
+            Err(e) => return Err(storage(format!("part {id}: {e}"))),
+        };
+        let part = match Part::from_bytes(&bytes) {
+            Ok(part) => part,
+            Err(e) if !strict => {
+                tracing::warn!(
+                    target: "latticedb::storage",
+                    event = "storage.part_damaged",
+                    part = id,
+                    reason = %e
+                );
+                damaged.push(*id);
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         let attr_key = attr_key_of(state, part.attr).ok_or_else(|| {
             invariant(format!(
                 "part {id} names attr id {}, not in this epoch",
@@ -1939,7 +2194,7 @@ fn load_parts(
         }
         parsed.push((*id, part));
     }
-    Ok(parsed)
+    Ok((parsed, damaged))
 }
 
 fn attr_key_of(state: &EngineState, attr: AttrId) -> Option<Key> {

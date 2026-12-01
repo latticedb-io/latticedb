@@ -403,3 +403,223 @@ fn concurrent_cli_processes_each_create_a_database() {
     ids.sort_unstable();
     assert_eq!(ids, (1..=N).collect::<Vec<u64>>(), "no gap, no repeat");
 }
+
+/// T-506 / SPEC-03 §8, SFT-8.2 through the binary: a corrupt journal refuses
+/// to open; the operator's `database rebuild-from-snapshot` — explicit, it
+/// insists on `--yes` — recovers the last good snapshot, reports the LSNs it
+/// lost, keeps the damaged segment under quarantine, and the database opens
+/// again.
+#[test]
+fn rebuild_from_snapshot_through_the_binary() {
+    let host = test_host("rebuild");
+    let host = host.to_str().expect("utf8 temp path");
+    ok(&[
+        "--host",
+        host,
+        "--profile",
+        "dev",
+        "database",
+        "create",
+        "pm",
+    ]);
+    let work =
+        std::env::temp_dir().join(format!("latticedb-cli-rebuild-work-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).expect("work dir");
+    let schema = work.join("schema.txt");
+    std::fs::write(
+        &schema,
+        "graph create g \"G\"\nkey-type create ordinal dense ordinal\nattr create title string\nset create meta scalar title\nmodel create m finalizing --initial open open running done@success failed@failure\ntransition add go --model m --from open --to running\ntransition add finish --model m --from running --to done\ntransition add abort --model m --from running --to failed\nnode-type create project \"Project\" --model m --key-type ordinal --set meta\n",
+    )
+    .expect("schema file");
+    let schema = schema.to_str().expect("utf8");
+    ok(&[
+        "--host",
+        host,
+        "--profile",
+        "dev",
+        "--db",
+        "pm",
+        "schema",
+        "apply",
+        schema,
+    ]);
+    ok(&[
+        "--host",
+        host,
+        "--profile",
+        "dev",
+        "--db",
+        "pm",
+        "create-node",
+        "--graph",
+        "g",
+        "--type",
+        "project",
+        "title=kept",
+    ]);
+    let checkpoint = ok(&[
+        "--host",
+        host,
+        "--profile",
+        "dev",
+        "--format",
+        "json",
+        "--db",
+        "pm",
+        "checkpoint",
+    ]);
+    let checkpoint: Vec<Value> = json_lines(&checkpoint);
+    let kept_through = by(&checkpoint[0], "created_lsn")
+        .as_u64()
+        .expect("created_lsn");
+    // Units after the snapshot — lost by the rebuild.
+    for title in ["lost-1", "lost-2", "lost-3"] {
+        ok(&[
+            "--host",
+            host,
+            "--profile",
+            "dev",
+            "--db",
+            "pm",
+            "create-node",
+            "--graph",
+            "g",
+            "--type",
+            "project",
+            &format!("title={title}"),
+        ]);
+    }
+    let last = ok(&[
+        "--host",
+        host,
+        "--profile",
+        "dev",
+        "--format",
+        "json",
+        "--db",
+        "pm",
+        "status",
+    ]);
+    let last_lsn = by(&json_lines(&last)[0], "last_lsn")
+        .as_u64()
+        .expect("last_lsn");
+    assert!(last_lsn > kept_through);
+
+    // Corrupt the second unit after the checkpoint: intact frames follow.
+    let path = latticedb::host::Host::open(std::path::Path::new(host))
+        .expect("the host")
+        .resolve("pm")
+        .expect("registered")
+        .1;
+    let mut segments: Vec<PathBuf> = std::fs::read_dir(path.join("journal"))
+        .expect("journal")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "lpart" || x == "log"))
+        .collect();
+    segments.sort();
+    let segment = segments.pop().expect("the active segment");
+    let mut bytes = std::fs::read(&segment).expect("segment");
+    let first_len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    bytes[8 + first_len + 8 + 17] ^= 0xFF;
+    std::fs::write(&segment, &bytes).expect("the damaged segment");
+
+    // The database refuses to open — the journal is sacred.
+    let stderr = fails(
+        1,
+        &[
+            "--host",
+            host,
+            "--profile",
+            "dev",
+            "--db",
+            "pm",
+            "read-node",
+            "1",
+        ],
+    );
+    assert!(
+        stderr.contains("journal corrupt") && stderr.contains("crc mismatch"),
+        "{stderr}"
+    );
+    // The override insists on being asked for.
+    let stderr = fails(
+        2,
+        &[
+            "--host",
+            host,
+            "--profile",
+            "dev",
+            "database",
+            "rebuild-from-snapshot",
+            "pm",
+        ],
+    );
+    assert!(
+        stderr.contains("LOSES") && stderr.contains("--yes"),
+        "{stderr}"
+    );
+    let report = ok(&[
+        "--host",
+        host,
+        "--profile",
+        "dev",
+        "--format",
+        "json",
+        "database",
+        "rebuild-from-snapshot",
+        "pm",
+        "--yes",
+    ]);
+    let report = &json_lines(&report)[0];
+    assert_eq!(by(report, "kept_through_lsn").as_u64(), Some(kept_through));
+    assert_eq!(by(report, "lost_from_lsn").as_u64(), Some(kept_through + 1));
+    assert_eq!(by(report, "quarantined_segments").as_u64(), Some(1));
+    assert_eq!(by(report, "rebuilt"), &Value::Bool(true));
+    assert!(path.join("journal/quarantine").is_dir(), "nothing deleted");
+
+    // The snapshot's data is there; the rest is gone; the database opens.
+    let kept = ok(&[
+        "--host",
+        host,
+        "--profile",
+        "dev",
+        "--format",
+        "json",
+        "--db",
+        "pm",
+        "read-node",
+        "0",
+    ]);
+    assert!(kept.contains("kept"), "{kept}");
+    fails(
+        1,
+        &[
+            "--host",
+            host,
+            "--profile",
+            "dev",
+            "--db",
+            "pm",
+            "read-node",
+            "3",
+        ],
+    );
+    let status = ok(&[
+        "--host",
+        host,
+        "--profile",
+        "dev",
+        "--format",
+        "json",
+        "--db",
+        "pm",
+        "status",
+    ]);
+    assert_eq!(
+        by(&json_lines(&status)[0], "last_lsn").as_u64(),
+        Some(kept_through)
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}

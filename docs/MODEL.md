@@ -359,6 +359,21 @@ checkpoint makes a stream seek again.
 - Commands auto-commit by default; `TXN_BEGIN … TXN_COMMIT` joins commands into one
   journal txn (one LSN range); `TXN_ROLLBACK` discards queued commands — "the server
   never holds unvalidated state"; nested begin → `TXN_NESTED` (SPEC-02 §5).
+- **Corruption (SPEC-03 §8; T-506). [S] The journal is sacred; derived structures are
+  healed.** A part whose bytes do not verify is rebuilt from the journal at open —
+  the whole state from LSN 1, a fresh generation at once, `storage.part_rebuilt` per
+  part — and every read is correct. A MANIFEST that does not parse falls back to the
+  newest complete `MANIFEST.tmp.*`, then to `MANIFEST.prev` (kept at every swap), each
+  trusted only when the files it lists exist. **[D] A crash truncates; corruption does
+  not:** in the active segment a bad frame with an intact frame behind it refuses to
+  start (before T-506 it was silently dropped as a tail); a bad frame with nothing
+  intact behind it is a crash tail and is dropped. **[D] The operator's override**
+  (`Kernel::open_rebuild_from_snapshot`, `database rebuild-from-snapshot --yes`): the
+  state is the last good snapshot's, everything after it is lost, the journal segments
+  from the rotation on are quarantined under `journal/quarantine/` — nothing deleted —
+  and the report names the lost LSN range. **[O] Damage BEFORE the snapshot is
+  refused, not guessed** (SQ-63): the prefix carries the machine-local facts (ED-15)
+  and the journal cannot start above LSN 1 (ED-16).
 
 ## 9. Words with exactly one meaning
 

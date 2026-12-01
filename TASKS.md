@@ -139,7 +139,7 @@ database-wide identity; SQ-07 is decided with shard groups in mind.
 | T-503 | Audit export complete | SPEC-02 §11 | archive/reimport cycle green | T-407 | pending |
 | T-504 | Index-module seam validation | ARCH §13 M5 | seam contract tests (ANN/BM25 stubs) | T-308 | pending |
 | T-505 | Supervisor regression gate: full acceptance run | all specs | every SGT/WPT/SFT/MCT ID green, signed by Supervisor | all | pending |
-| T-506 | Kernel completion: corruption detection and self-healing | SPEC-03 §8 | SFT-8.1–8.3 | T-313, T-314 | pending |
+| T-506 | Kernel completion: corruption detection and self-healing | SPEC-03 §8 | SFT-8.1–8.3 | T-313, T-314 | review (Supervisor) — ran early (2026-11-30; depends only on T-313, T-314). SPEC-03 §8 as written: SFT-8.1 a damaged part is rebuilt from the journal at open (a fresh generation at once, `storage.part_rebuilt` per part, every read correct); SFT-8.2 a corrupt frame with intact frames behind it refuses to start — in the active segment too (found: before, any bad frame there was silently dropped as a crash tail) — while a crash tail is still dropped; `Kernel::open_rebuild_from_snapshot` + `latticedb-cli database rebuild-from-snapshot --yes` recover the last good snapshot, quarantine the journal from the rotation on (nothing deleted) and report the lost LSN range; SFT-8.3 a damaged MANIFEST falls back to `MANIFEST.tmp.*` then `MANIFEST.prev` (kept at every swap), each trusted only when its files exist. Refused, not guessed: a damaged prefix (SQ-63). Tests: `lattice-tx` corruption_sft8 (6), `latticedb-cli` database_cli (5); eight mutations killed |
 
 ---
 

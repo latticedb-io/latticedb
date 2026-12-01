@@ -102,6 +102,18 @@ and, where a contract decision is involved, its DEC.
 - **Reading a node with many cells was quadratic** (ED-43): the column reader merged
   a node's staged cells with a linear search per cell. One node with 70 000 staged
   cells took 12.6 s to load; it now takes milliseconds.
+- **Corruption and self-healing** (SPEC-03 §8, T-506). A part whose bytes do not
+  verify is rebuilt from the journal when the database opens — transparently, logged
+  as `storage.part_rebuilt`, every read correct. A damaged MANIFEST falls back to the
+  previous generation. `latticedb-cli database rebuild-from-snapshot <key> --yes` is
+  the operator's override when the journal is corrupt: it recovers the last good
+  snapshot, keeps the damaged journal segments under `journal/quarantine/`, and
+  reports the LSNs it lost.
+- **A corrupt frame inside committed transactions no longer opens silently.** In the
+  active journal segment any bad frame used to be treated as a crash tail and
+  dropped — committed transactions after it were lost without a word. Now a bad
+  frame with intact frames behind it refuses to start; only a real crash tail (nothing
+  intact behind it) is still dropped.
 - **A guard on a transition that carries a lag poisoned the database (ED-39, DEC-12).**
   The link failed with "kernel invariant broken" and nothing could re-evaluate the
   guard when the lag elapsed. Now the guard is armed and waits, `BLOCKERS` reports

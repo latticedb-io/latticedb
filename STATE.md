@@ -144,13 +144,19 @@ entry + the owning spec + `docs/MODEL.md`.
   `lattice-tx` kernel_oracle, 1000 seeded logs through the assembled kernel, twice
   each — transcripts, digests (live + reopened) and every file on disk identical;
   self-checked coverage; two mutations killed. ~27 s.
+- **T-506 corruption and self-healing — `review`** (2026-11-30; SPEC-03 §8): part
+  self-heal at open (full rebuild from the journal), active-segment corruption
+  refuses (was silently truncated), `open_rebuild_from_snapshot` + CLI verb with
+  quarantine and a lost-LSN report, MANIFEST fallback (`MANIFEST.prev` kept at
+  swap). Refused, not guessed: a damaged prefix (SQ-63). Tests: corruption_sft8 6,
+  database_cli 5; eight mutations killed.
 - **Stopped here (2026-11-30)**: everything that waits on no owner decision is done
   — T-317 (review), T-318's first half, T-321, T-323's paper, T-324, T-325, the
-  release check, T-502. Waiting on the owner: `docs/ACCESS-CONTROL.md` §9 (D1–D9) for
-  T-318's authorization half; SQ-04/05/30/32 for T-319's listeners; ED-15's durable
-  home. 471 workspace tests green. Also lands there: the
-   override NAME validated at schema commit (today: refused when a part is written —
-   ED-09).
+  release check, T-502, T-506. Waiting on the owner: `docs/ACCESS-CONTROL.md` §9
+  (D1–D9) for T-318's authorization half; SQ-04/05/30/32 for T-319's listeners;
+  SQ-63 / ED-15 / ED-16 (one decision). 480 workspace tests green. Also pending
+  (T-318): the override NAME validated at schema commit (today: refused when a
+  part is written — ED-09).
    Then **T-323 access-control research** (owner request 2026-11-30; BACKLOG SQ-57 has
    the questions and a first-pass recommendation; paper in `docs/ACCESS-CONTROL.md`;
    the owner's decisions become DECs for SPEC-01 §14) BEFORE T-318's authorization half.

@@ -214,15 +214,85 @@ fn manifest_path(db_dir: &Path) -> PathBuf {
 }
 
 /// Read + parse the current MANIFEST.
+/// Which file a manifest was read from (SPEC-03 §8: "fall back to
+/// `MANIFEST.tmp` scan or previous generation file if present; else refuse").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestSource {
+    Current,
+    /// A swap's `MANIFEST.tmp.<generation>` that crashed before its rename —
+    /// a complete NEWER generation.
+    Tmp(u64),
+    /// `MANIFEST.prev`, the generation before the current one.
+    Previous,
+}
+
 pub fn read_manifest(db_dir: &Path) -> Result<Manifest, ManifestError> {
+    read_manifest_from(db_dir).map(|(manifest, _)| manifest)
+}
+
+/// The manifest, and where it came from. `MANIFEST` first; when it does not
+/// parse, the newest `MANIFEST.tmp.*` that names files that exist, then
+/// `MANIFEST.prev`; a fallback is only trusted when every file it lists is
+/// there. Without one, the original error.
+pub fn read_manifest_from(db_dir: &Path) -> Result<(Manifest, ManifestSource), ManifestError> {
     let path = manifest_path(db_dir);
     if !path.exists() {
         return Err(ManifestError::Missing);
     }
+    let primary = read_toml(&path);
+    match primary {
+        Ok(manifest) => Ok((manifest, ManifestSource::Current)),
+        Err(primary) => {
+            let mut tmps: Vec<(u64, PathBuf)> = std::fs::read_dir(db_dir)?
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let generation = name.strip_prefix("MANIFEST.tmp.")?;
+                    let generation: u64 = generation.parse().ok()?;
+                    Some((generation, entry.path()))
+                })
+                .collect();
+            tmps.sort_unstable_by_key(|(generation, _)| std::cmp::Reverse(*generation));
+            for (generation, path) in tmps {
+                if let Ok(manifest) = read_toml(&path)
+                    && names_existing_files(db_dir, &manifest)
+                {
+                    return Ok((manifest, ManifestSource::Tmp(generation)));
+                }
+            }
+            let previous = db_dir.join("MANIFEST.prev");
+            if previous.exists()
+                && let Ok(manifest) = read_toml(&previous)
+                && names_existing_files(db_dir, &manifest)
+            {
+                return Ok((manifest, ManifestSource::Previous));
+            }
+            Err(primary)
+        }
+    }
+}
+
+fn read_toml(path: &Path) -> Result<Manifest, ManifestError> {
     let mut text = String::new();
-    File::open(&path)?.read_to_string(&mut text)?;
+    File::open(path)?.read_to_string(&mut text)?;
     Manifest::from_toml(&text)
 }
+
+/// Does the manifest's snapshot and every part it lists exist?
+fn names_existing_files(db_dir: &Path, manifest: &Manifest) -> bool {
+    if !db_dir
+        .join(format!("{SNAPSHOT_PREFIX}{}", manifest.snapshot_id))
+        .exists()
+    {
+        return false;
+    }
+    manifest
+        .parts
+        .iter()
+        .all(|p| db_dir.join("parts").join(format!("{p:012}.lpart")).exists())
+}
+
+const PREVIOUS_MANIFEST: &str = "MANIFEST.prev";
 
 /// Swap protocol (SPEC-03 §2): tmp → fsync file → fsync dir → atomic rename
 /// → fsync dir. `crash_before_rename` simulates a kill between the tmp write
@@ -241,7 +311,15 @@ pub fn swap_manifest(
     if crash_before_rename {
         return Ok(()); // crash: tmp stays, MANIFEST untouched
     }
-    fs::rename(&tmp, manifest_path(db_dir))?;
+    // The generation being replaced is kept as `MANIFEST.prev` — the
+    // fallback of SPEC-03 §8 when the new file is found damaged.
+    let current = manifest_path(db_dir);
+    if current.exists() {
+        let previous = db_dir.join(PREVIOUS_MANIFEST);
+        fs::copy(&current, &previous)?;
+        File::open(&previous)?.sync_all()?;
+    }
+    fs::rename(&tmp, current)?;
     sync_dir(db_dir)?;
     Ok(())
 }

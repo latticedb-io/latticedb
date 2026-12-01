@@ -394,7 +394,7 @@ fn n(value: u64) -> Value {
 }
 
 fn database(global: &Global, words: &[String], o: &mut Out) -> Result<(), CliError> {
-    const SUBS: &str = "database takes: create <key> | list | drop <key> | status <key>";
+    const SUBS: &str = "database takes: create <key> | list | drop <key> | status <key> | rebuild-from-snapshot <key> --yes";
     let Some((sub, rest)) = words.split_first() else {
         return Err(CliError::Usage(SUBS.into()));
     };
@@ -441,6 +441,43 @@ fn database(global: &Global, words: &[String], o: &mut Out) -> Result<(), CliErr
                 ("key", s(dropped.key)),
                 ("database_id", n(u64::from(dropped.database_id))),
                 ("dropped", Value::Bool(true)),
+            ]);
+        }
+        // SPEC-03 §8, SFT-8.2: the operator's override when the journal is
+        // corrupt. Everything committed after the last good snapshot is
+        // LOST; the verb says how much, and refuses without `--yes`.
+        "rebuild-from-snapshot" => {
+            let args =
+                Args::parse(rest, &[], &["yes"]).map_err(|e| CliError::Usage(e.to_string()))?;
+            let key = args
+                .one_positional("database key")
+                .map_err(|e| CliError::Usage(e.to_string()))?;
+            if !args.has("yes") {
+                return Err(CliError::Usage(
+                    "rebuild-from-snapshot LOSES every txn committed after the last good snapshot — repeat with --yes"
+                        .into(),
+                ));
+            }
+            let config = global.config()?;
+            let host = Host::open(global.host()?)?;
+            let (database_id, path) = host.resolve(key)?;
+            let (kernel, report) = lattice_tx::Kernel::open_rebuild_from_snapshot(
+                &path,
+                kernel_options(&config, monotonic_clock()),
+            )?;
+            kernel.close()?;
+            o.record(&[
+                ("key", s(key)),
+                ("database_id", n(u64::from(database_id))),
+                ("snapshot_id", n(report.snapshot_id)),
+                ("kept_through_lsn", n(report.kept_through_lsn)),
+                ("lost_from_lsn", n(report.lost_from_lsn)),
+                (
+                    "lost_through_lsn",
+                    report.lost_through_lsn.map_or(Value::Null, n),
+                ),
+                ("quarantined_segments", n(report.quarantined.len() as u64)),
+                ("rebuilt", Value::Bool(true)),
             ]);
         }
         "status" => {

@@ -236,6 +236,34 @@ pub struct RecoveryInfo {
     pub highest_segment: u32,
 }
 
+/// Is there an intact frame at or after `from` — a frame whose CRC holds,
+/// whose kind is known and whose LSN lies at or after the damaged position?
+/// A crash writes a prefix and garbage after it; corruption leaves the frames
+/// behind it untouched. Only the corruption path calls it.
+fn intact_frame_follows(data: &[u8], from: usize, next_lsn: u64) -> bool {
+    if from >= data.len() {
+        return false;
+    }
+    (from..data.len().saturating_sub(7)).any(|off| {
+        let len = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+        if !(17..=64 * 1024 * 1024).contains(&len) || off + 8 + len as usize > data.len() {
+            return false;
+        }
+        let crc = u32::from_le_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]]);
+        if crc32c_of(&data[off + 8..off + 8 + len as usize]) != crc {
+            return false;
+        }
+        if RecordKind::from_u8(data[off + 8]).is_none() {
+            return false;
+        }
+        let body = &data[off + 9..off + 17];
+        let lsn = u64::from_le_bytes([
+            body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
+        ]);
+        lsn >= next_lsn
+    })
+}
+
 struct TxnBuilder {
     first_lsn: u64,
     records: Vec<JournalRecord>,
@@ -244,9 +272,12 @@ struct TxnBuilder {
 /// Replay a journal directory in order, invoking `on_txn` per committed txn.
 ///
 /// Sealed-segment corruption refuses (`Corrupt`); the active segment's torn
-/// tail is dropped (bytes reported in `torn_tail_dropped`). No file is
-/// modified — `JournalWriter::open` truncates the tail before continuing
-/// (SFT-6.4).
+/// tail is dropped (bytes reported in `torn_tail_dropped`). A crash
+/// truncates — nothing intact follows the torn frame; corruption does not
+/// (SPEC-03 §8: the journal is sacred). So in the active segment a bad frame
+/// with an INTACT frame behind it is corruption and refuses to start, while a
+/// bad frame at the tail is a crash and is dropped. No file is modified —
+/// `JournalWriter::open` truncates the tail before continuing (SFT-6.4).
 pub fn recover(
     dir: &Path,
     mut on_txn: impl FnMut(&JournalTxn),
@@ -277,7 +308,10 @@ pub fn recover(
             let over_cap = len > 64 * 1024 * 1024;
             let truncated = off + 8 + len as usize > data.len();
             if over_cap || truncated {
-                if seg == active {
+                if seg == active
+                    && !(truncated && off + 8 >= data.len())
+                    && !intact_frame_follows(&data, off + 1, next_lsn)
+                {
                     torn = true;
                     break 'segments;
                 }
@@ -295,7 +329,7 @@ pub fn recover(
             let crc =
                 u32::from_le_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]]);
             if crc32c_of(body) != crc {
-                if seg == active {
+                if seg == active && !intact_frame_follows(&data, off + 8, next_lsn) {
                     torn = true;
                     break 'segments;
                 }
@@ -308,7 +342,7 @@ pub fn recover(
             let kind = match RecordKind::from_u8(body[0]) {
                 Some(k) => k,
                 None => {
-                    if seg == active {
+                    if seg == active && !intact_frame_follows(&data, off + 8, next_lsn) {
                         torn = true;
                         break 'segments;
                     }
@@ -697,4 +731,30 @@ pub struct TxnLsns {
     pub last: u64,
     /// LSN of each data record, in write order.
     pub records: Vec<u64>,
+}
+
+/// The operator's rebuild from the last good snapshot (SPEC-03 §8): every
+/// segment from `from_segment` on — the checkpoint's rotation and anything
+/// written after it — is moved intact into `quarantine/` under the journal
+/// directory (forensics; nothing is deleted), and an empty segment takes
+/// the rotation's place, so the journal continues at the snapshot's LSN.
+/// Returns the quarantined paths.
+pub fn quarantine_from(
+    dir: &Path,
+    from_segment: u32,
+) -> Result<Vec<std::path::PathBuf>, JournalError> {
+    let quarantine = dir.join("quarantine");
+    fs::create_dir_all(&quarantine)?;
+    let mut moved = Vec::new();
+    for seg in list_segments(dir)? {
+        if seg < from_segment {
+            continue;
+        }
+        let from = segment_path(dir, seg);
+        let to = quarantine.join(from.file_name().unwrap_or_default());
+        fs::rename(&from, &to)?;
+        moved.push(to);
+    }
+    File::create(segment_path(dir, from_segment))?;
+    Ok(moved)
 }
