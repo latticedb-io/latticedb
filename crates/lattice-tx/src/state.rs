@@ -1359,6 +1359,11 @@ impl EngineState {
     fn dispatch_err(&self, e: DispatchError) -> KernelError {
         use DispatchError::*;
         match &e {
+            UnknownNode { node } => KernelError::new(
+                codes::NOT_FOUND,
+                "",
+                format!("node {} does not exist", node.0),
+            ),
             UnknownTransition { key } => KernelError::new(
                 codes::NOT_FOUND,
                 KernelError::name_hint(

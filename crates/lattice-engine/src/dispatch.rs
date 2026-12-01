@@ -137,6 +137,11 @@ pub enum DispatchError {
     UnknownRule {
         key: Key,
     },
+    /// A node id nothing ever applied (a rolled-back txn's, a forged one):
+    /// an answer, never a panic.
+    UnknownNode {
+        node: NodeId,
+    },
     /// Node's current state ≠ the transition's `from` (ORDER_CONFLICT family).
     StateMismatch {
         expected_from: Key,
@@ -176,6 +181,7 @@ impl fmt::Display for DispatchError {
             DispatchError::UnknownTransition { key } => write!(f, "unknown transition `{key}`"),
             DispatchError::UnknownNodeType { key } => write!(f, "unknown node type `{key}`"),
             DispatchError::UnknownRule { key } => write!(f, "unknown rule `{key}`"),
+            DispatchError::UnknownNode { node } => write!(f, "unknown node {}", node.0),
             DispatchError::StateMismatch {
                 expected_from,
                 actual,
@@ -1316,6 +1322,9 @@ impl Machine {
 
     /// A node's current state KEY (SoA u8 → model declaration order).
     pub fn state_key_of(&self, node: NodeId) -> Result<Key, DispatchError> {
+        if !self.arrays.is_alive(node) {
+            return Err(DispatchError::UnknownNode { node });
+        }
         let type_code = self.arrays.type_of(node);
         let ntk = self
             .node_type_key(type_code)

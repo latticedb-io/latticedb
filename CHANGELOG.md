@@ -86,6 +86,21 @@ and, where a contract decision is involved, its DEC.
   `latticedb-cli --version`; `status` reports the binary version;
   `docs/VERSIONING.md` §2a says what X, Y and Z mean and when each moves.
 
+- **T-319, the listener's first slice (SPEC-02 §1–§6, §9; §12.19–12.21).**
+  `latticedb::serve` listens on a UDS socket and, when asked, TCP, and hands
+  the kernel to one thread: HELLO → PARAMS → AUTH → READY; `uds_peer` (the
+  kernel's `SO_PEERCRED`) and `scram_sha_256` over AUTH frames; `trust` is
+  library mode only. Sessions are capped per subject, reclaimed after the
+  keepalive misses, and end cleanly — an open txn rolls back at BYE, at a
+  drop and at shutdown. Writes run as the AUTH'd, grant-checked subject;
+  replies wait for the client's credit and resume on WINDOW_UPDATE. Watches
+  deliver other sessions' events in epoch order through per-subscriber queues
+  bounded by credit; `min_epoch` redelivers from the kernel's cache; a
+  subscriber that falls behind is told `RESUME_EXPIRED`, never truncated.
+  Reads over the wire, RESUME, ROW_APPEND and CELLS_APPEND are refused by name
+  until their slices. Tests: `latticedb` serve, 20 over real sockets; 21
+  mutations killed.
+
 ### Changed
 
 - `schema dump` prints `required` and `deprecated` as JSON booleans.
@@ -98,6 +113,13 @@ and, where a contract decision is involved, its DEC.
 
 ### Fixed
 
+- **The SCRAM path ignored the connection's TLS state**: the policy was matched
+  with `any`, so a `tls = require` rule never admitted a TLS connection and a
+  `tls = none` rule never admitted plaintext. The engine now takes the state
+  (found by T-319; a `require` rule refuses plaintext at step 1).
+- `uds_peer` failures count toward the source's cooldown, like SCRAM's (§4).
+- **`Machine::state_key_of` of a node nothing ever applied panicked** (a
+  rolled-back txn's id): `DispatchError::UnknownNode`, `NOT_FOUND` on the wire.
 - A script that failed midway lost the output of the lines that had run.
 - String cells inside a `--rows` list kept their quotes.
 - **The engine's timer path (ED-38)**, hidden until journal time moved:

@@ -29,6 +29,8 @@ pub mod tags {
     pub const DST: u16 = 0x0031;
     pub const KIND: u16 = 0x0032;
     pub const EDGE_ID: u16 = 0x0033;
+    /// `LINK`'s auxiliary parameter (per-kind params carried in `aux`).
+    pub const AUX: u16 = 0x0034;
     pub const ATTR: u16 = 0x0040;
     pub const K: u16 = 0x0041;
     pub const VALUE: u16 = 0x0042;

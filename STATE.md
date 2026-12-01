@@ -169,6 +169,15 @@ entry + the owning spec + `docs/MODEL.md`.
   Next: T-319 (its contract is decided). 493 workspace tests green. Also
   pending (T-318 follow-up): the override NAME validated at schema commit (today:
   refused when a part is written — ED-09).
+- **T-319 listener, first slice (2026-12-01)**: `crates/latticedb/src/serve.rs`
+  (`latticedb::serve`), tests `latticedb` serve 20 over real sockets, 21
+  mutations killed; the kernel thread owns the database, one thread per
+  connection; `SO_PEERCRED` (libc) for `uds_peer`. Engine fix: the SCRAM policy
+  match takes the connection's TLS state (`authenticate_scram`/`complete_scram`
+  gained a `tls` argument). New owner questions: SQ-64 (unpinned control TLVs,
+  RESUME's place, `NO_OPEN_TXN`), SQ-65 (threads vs async session tasks);
+  ED-44–ED-47 recorded. Next: the Host `serve` command + clock loop, then
+  T-402. 520 workspace tests green.
    Then **T-323 access-control research** (owner request 2026-11-30; BACKLOG SQ-57 has
    the questions and a first-pass recommendation; paper in `docs/ACCESS-CONTROL.md`;
    the owner's decisions become DECs for SPEC-01 §14) BEFORE T-318's authorization half.

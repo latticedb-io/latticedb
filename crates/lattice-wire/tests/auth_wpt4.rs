@@ -128,11 +128,25 @@ fn wpt_4_1_scram_happy_path_no_password_on_wire() {
     let mut client = TestClient::new("alice", "s3cret-password");
     let wire_first = client.client_first();
     let (server_first, server) = engine
-        .authenticate_scram("tcp", "db", "10.0.0.1:5", &wire_first.clone(), None)
+        .authenticate_scram(
+            "tcp",
+            "db",
+            "10.0.0.1:5",
+            TlsState::Any,
+            &wire_first.clone(),
+            None,
+        )
         .expect("step 1");
     let client_final = client.client_final(&server_first);
     let (server_final, decision) = engine
-        .complete_scram("tcp", "db", "10.0.0.1:5", &server, &client_final)
+        .complete_scram(
+            "tcp",
+            "db",
+            "10.0.0.1:5",
+            TlsState::Any,
+            &server,
+            &client_final,
+        )
         .expect("step 2");
 
     assert_eq!(decision.subject, "alice");
@@ -177,13 +191,21 @@ fn wpt_4_2_failure_cooldown() {
     for i in 0..5 {
         let mut client = TestClient::new("alice", &format!("wrong-{i}"));
         let (server_first, server) = engine
-            .authenticate_scram("tcp", "db", source, &client.client_first(), None)
+            .authenticate_scram(
+                "tcp",
+                "db",
+                source,
+                TlsState::Any,
+                &client.client_first(),
+                None,
+            )
             .expect("step 1 succeeds (authn failure only at proof)");
         let err = engine
             .complete_scram(
                 "tcp",
                 "db",
                 source,
+                TlsState::Any,
                 &server,
                 &client.client_final(&server_first),
             )
@@ -194,20 +216,35 @@ fn wpt_4_2_failure_cooldown() {
     // 6th attempt: cooldown, refused without SCRAM exchange.
     let mut client = TestClient::new("alice", "correct");
     let err = engine
-        .authenticate_scram("tcp", "db", source, &client.client_first(), None)
+        .authenticate_scram(
+            "tcp",
+            "db",
+            source,
+            TlsState::Any,
+            &client.client_first(),
+            None,
+        )
         .expect_err("cooldown");
     assert!(matches!(err, AuthError::CooldownActive), "got {err:?}");
 
     // Different source: unaffected.
     let mut client2 = TestClient::new("alice", "correct");
     let (sf, server) = engine
-        .authenticate_scram("tcp", "db", "10.1.1.1:5", &client2.client_first(), None)
+        .authenticate_scram(
+            "tcp",
+            "db",
+            "10.1.1.1:5",
+            TlsState::Any,
+            &client2.client_first(),
+            None,
+        )
         .expect("other source unaffected");
     let (_, decision) = engine
         .complete_scram(
             "tcp",
             "db",
             "10.1.1.1:5",
+            TlsState::Any,
             &server,
             &client2.client_final(&sf),
         )
@@ -285,18 +322,46 @@ fn wpt_4_5_no_user_oracle() {
     // Wrong password on a KNOWN user.
     let mut c1 = TestClient::new("alice", "wrong");
     let (sf1, s1) = engine
-        .authenticate_scram("tcp", "db", "10.3.3.1:5", &c1.client_first(), None)
+        .authenticate_scram(
+            "tcp",
+            "db",
+            "10.3.3.1:5",
+            TlsState::Any,
+            &c1.client_first(),
+            None,
+        )
         .expect("step 1");
     let e1 = engine
-        .complete_scram("tcp", "db", "10.3.3.1:5", &s1, &c1.client_final(&sf1))
+        .complete_scram(
+            "tcp",
+            "db",
+            "10.3.3.1:5",
+            TlsState::Any,
+            &s1,
+            &c1.client_final(&sf1),
+        )
         .expect_err("wrong pw");
     // Unknown user.
     let mut c2 = TestClient::new("ghost", "whatever");
     let (sf2, s2) = engine
-        .authenticate_scram("tcp", "db", "10.3.3.2:5", &c2.client_first(), None)
+        .authenticate_scram(
+            "tcp",
+            "db",
+            "10.3.3.2:5",
+            TlsState::Any,
+            &c2.client_first(),
+            None,
+        )
         .expect("step 1 (dummy verifier path)");
     let e2 = engine
-        .complete_scram("tcp", "db", "10.3.3.2:5", &s2, &c2.client_final(&sf2))
+        .complete_scram(
+            "tcp",
+            "db",
+            "10.3.3.2:5",
+            TlsState::Any,
+            &s2,
+            &c2.client_final(&sf2),
+        )
         .expect_err("unknown user");
 
     // IDENTICAL error variants (the no-user-oracle law).
@@ -387,4 +452,71 @@ scope = ["read_subtree", "write_attribute"]
     let unknown_method = good.replace("scram_sha_256", "magic_md5");
     let err = PolicyTable::from_toml(&unknown_method).expect_err("unknown method");
     assert!(err.contains("magic_md5"));
+}
+
+/// The connection's TLS state is part of the policy match (SPEC-02 §4): a
+/// `require` rule admits no plaintext SCRAM exchange and a `none` rule
+/// admits plaintext — at step 1, before any exchange.
+#[test]
+fn scram_policy_matches_the_connections_tls_state() {
+    let engine = |tls_rule: TlsState| {
+        let mut engine = AuthEngine::new(PolicyTable {
+            rules: vec![PolicyRule {
+                listener: "tcp".into(),
+                database: "any".into(),
+                subject_pattern: "*".into(),
+                source: "any".into(),
+                tls_state: tls_rule,
+                method: AuthMethod::ScramSha256,
+                scope_bound: vec!["read_subtree".into()],
+            }],
+        });
+        engine.set_verifier("alice", "pw");
+        engine.nonce_fn = test_nonce;
+        engine
+    };
+    let mut client = TestClient::new("alice", "pw");
+    let first = client.client_first();
+
+    let mut require = engine(TlsState::Require);
+    let err = require
+        .authenticate_scram("tcp", "db", "10.0.0.1:5", TlsState::None, &first, None)
+        .expect_err("a require rule admits no plaintext connection");
+    assert!(
+        matches!(err, AuthError::NoMatchingRule),
+        "refused before any exchange: {err:?}"
+    );
+    let (require_first, server) = require
+        .authenticate_scram("tcp", "db", "10.0.0.1:5", TlsState::Require, &first, None)
+        .expect("the same rule admits a TLS connection");
+
+    // Step 2 checks the same state: a step-1 state obtained under TLS does
+    // not let a plaintext connection finish.
+    let final_msg = client.client_final(&require_first);
+    let err = require
+        .complete_scram(
+            "tcp",
+            "db",
+            "10.0.0.1:5",
+            TlsState::None,
+            &server,
+            &final_msg,
+        )
+        .expect_err("no plaintext completion under a require rule");
+    assert!(matches!(err, AuthError::NoMatchingRule), "{err:?}");
+    let (_, decision) = require
+        .complete_scram(
+            "tcp",
+            "db",
+            "10.0.0.1:5",
+            TlsState::Require,
+            &server,
+            &final_msg,
+        )
+        .expect("the TLS connection completes");
+    assert_eq!(decision.subject, "alice");
+
+    let mut none = engine(TlsState::None);
+    none.authenticate_scram("tcp", "db", "10.0.0.1:5", TlsState::None, &first, None)
+        .expect("a none rule admits plaintext");
 }

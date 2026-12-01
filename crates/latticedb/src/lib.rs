@@ -15,4 +15,6 @@ pub mod kernel_options;
 pub mod logging;
 /// The release check (`docs/VERSIONING.md` §9): the version is derived, never chosen.
 pub mod release;
+/// The Host listener (SPEC-02 §1–§6, §12.19–21): UDS + TCP data planes over the kernel.
+pub mod serve;
 pub mod smoke;

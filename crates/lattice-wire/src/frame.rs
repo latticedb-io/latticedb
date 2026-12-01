@@ -25,6 +25,8 @@ pub enum FrameType {
     Bye,
     Error,
     Resume,
+    /// Credit renewal (SPEC-02 §12.19): adds to the receiver's allowance.
+    WindowUpdate,
     // transaction 0x10–0x1F
     TxnBegin,
     TxnCommit,
@@ -72,6 +74,7 @@ impl FrameType {
             FrameType::Bye => 0x09,
             FrameType::Error => 0x0A,
             FrameType::Resume => 0x0B,
+            FrameType::WindowUpdate => 0x0C,
             FrameType::TxnBegin => 0x10,
             FrameType::TxnCommit => 0x11,
             FrameType::TxnRollback => 0x12,
@@ -114,6 +117,7 @@ impl FrameType {
             0x09 => FrameType::Bye,
             0x0A => FrameType::Error,
             0x0B => FrameType::Resume,
+            0x0C => FrameType::WindowUpdate,
             0x10 => FrameType::TxnBegin,
             0x11 => FrameType::TxnCommit,
             0x12 => FrameType::TxnRollback,
@@ -149,7 +153,8 @@ impl FrameType {
 /// Default negotiated max frame (16 MiB); absolute cap 256 MiB (§2).
 pub const DEFAULT_MAX_FRAME: u64 = 16 * 1024 * 1024;
 pub const ABSOLUTE_MAX_FRAME: u64 = 256 * 1024 * 1024;
-const HEADER_LEN: usize = 5;
+/// `[u8 type][u32 len LE]`.
+pub const HEADER_LEN: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameError {

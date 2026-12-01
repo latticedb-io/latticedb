@@ -566,6 +566,7 @@ dependencies = [
 name = "latticedb"
 version = "0.1.0-alpha.2"
 dependencies = [
+ "getrandom",
  "lattice-admin",
  "lattice-core",
  "lattice-engine",
@@ -574,6 +575,7 @@ dependencies = [
  "lattice-tx",
  "lattice-validate",
  "lattice-wire",
+ "libc",
  "semver",
  "serde",
  "toml",

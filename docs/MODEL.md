@@ -413,6 +413,45 @@ checkpoint makes a stream seek again.
   guessed** — the prefix is then all there is for the machine-local facts (ED-15,
   ED-16).
 
+## 8a. The wire session — the listener's first slice (T-319) [S]
+
+- **[S] `trust` never crosses a wire** (SPEC-02 §4): the UDS method is `uds_peer`
+  — the kernel's credentials for the peer (`SO_PEERCRED` on Linux: the
+  `(pid, uid, gid)` the spec names as SCM_CREDENTIALS), mapped by the host's
+  `uid:pid → subject` table. A rule's `tls_state` is matched against the
+  connection's own state: a `require` rule refuses a plaintext connection
+  before any exchange.
+- **[D] The policy table's `source`** is the UDS socket's path for a local
+  connection and the peer's IP (no port) for TCP — the address a rule can name;
+  the cooldown is per source.
+- **[D] The frame bound is checked on the header**: an over-bound frame is
+  refused `FRAME_TOO_LARGE` without reading its body; a truncated body ends the
+  connection, and the journal keeps exactly what was committed before.
+- **[S] Credit (§6, §12.19, §12.21)**: READY grants `{credit (u32),
+  credit_bytes}`; every frame the server sends — replies, events, its own
+  PINGs — consumes it; a reply that does not fit waits in order and the command
+  behind it is committed all the same; WINDOW_UPDATE adds to it.
+- **[S] CANCEL** with another session's secret is ignored and logged on the
+  security channel (no reply, no secret in the log); with the right secret it is
+  acknowledged — nothing of this slice is in flight beyond the frame being
+  answered.
+- **[D] Watches (§9, §12.21)**: the kernel thread fills each subscriber's own
+  queue after every committed unit; the queue's room is the subscriber's
+  credit; a subscriber that outgrows it is told `RESUME_EXPIRED` and loses its
+  watches. `WATCH_SUB` without `min_epoch` starts at the current epoch (history
+  is not news); with `min_epoch = e` it redelivers everything strictly after
+  `e` from the kernel's cache, at once — an `e` the cache no longer holds is
+  refused. `kinds` is a u64 bitmask (`1 << kind`, 0 = every kind); the events of
+  one unit share its epoch. `EVENT` carries `{watch_id, epoch, kind, node,
+  transition?, enabled?}` — no `delta` until T-406 (ED-46).
+- **[D] A node reference on the wire is `u32` LE**, the width the wire crate's
+  command layer reads; `LINK`'s kind is one byte; an edge id is `u64`.
+- **[O] RESUME across connections** is not advertised — its place in the
+  handshake is SQ-64; so are the control TLVs §12.19 leaves unpinned.
+- **[D] Session tasks are threads** in this slice (no async runtime in the
+  workspace) — SQ-65; an idle connection's events arrive at its next request or
+  keepalive tick.
+
 ## 9. Words with exactly one meaning
 
 key axis (= KeyType axis, the node's single `k`) · cell · aligned cells (several vectors
@@ -467,3 +506,8 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-205 wheel | one index slot per (node, transition) — a transition with BOTH a lag and a deadline could not arm the second | SPEC-01 §9: `timing: {lag_ms?, deadline_ms?, on_deadline?}` — both may be present | fixed in T-317: `TimerClass` in the index; test `a_transition_may_carry_both_a_lag_and_a_deadline`; ED-38 |
 | T-204/T-205 engine | an engine-fired transition executes no effects — state motion only | never written down: SPEC-01 §9 defines effects on the transition, not on who fires it | DEC-11: effects apply to every firing; fixed in T-324 (`fire_engine` = the invocation's check minus the actor gate + the same apply); tests `dec_11_*` |
 | T-315 propagation | a guard on a τ whose lag had not elapsed was raised as a propagation error — a kernel invariant, so the link poisoned the database | DEC-10: an armed guard blocked at arming waits; the lag is one more block, and its elapsing is an evaluation point | fixed in T-317 (DEC-12, ED-39); test `a_guard_fired_transition_respects_its_lag_and_fires_when_the_lag_elapses` |
+| T-319 listener | `trust` as the UDS method — "the host vouches for its subject" | SPEC-02 §4: `trust` is library mode only; UDS is `uds_peer` | fixed before the slice landed; `SO_PEERCRED` → the host map |
+| T-319 listener | a CANCEL with a wrong secret answered `AUTH_FAILED` | §5: another session's secret is ignored + security log | fixed; `security.cancel_secret_mismatch`, no reply |
+| T-319 listener | node ids read as `u64`; `min_epoch = 0` read as "from the journal's start"; "strictly epoch-ordered" read as strictly increasing LSNs | the wire crate reads `u32`; absent means now; a unit's events share its epoch | fixed; one test pins each |
+| T-319 listener | a watch registered behind the current epoch got its backlog at the next commit | §12.21: the cache serves `min_epoch` at subscription | fixed; fan-out runs at subscribe |
+| T-303 engine | the SCRAM path matched the policy with `TlsState::Any` | §4: `tls_state` is part of the rule | fixed in T-319: the engine takes the connection's state |

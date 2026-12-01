@@ -101,6 +101,11 @@ pub enum AuthError {
         required: AuthMethod,
         attempted: AuthMethod,
     },
+    /// The client named a method this listener does not carry — `trust`
+    /// on a wire listener, or a method of a later slice (TLS-bound ones).
+    UnsupportedMethod {
+        method: String,
+    },
     Scram(ScramError),
 }
 
@@ -118,6 +123,9 @@ impl fmt::Display for AuthError {
                     f,
                     "method mismatch: policy requires {required:?}, client attempted {attempted:?}"
                 )
+            }
+            AuthError::UnsupportedMethod { method } => {
+                write!(f, "method `{method}` is not offered on this listener")
             }
             AuthError::Scram(e) => write!(f, "{e}"),
         }
@@ -336,12 +344,15 @@ impl AuthEngine {
 
     /// SCRAM-SHA-256 step 1: process client-first, return (server-first
     /// message, server state). The caller relays the message and collects
-    /// the client-final, then calls [`AuthEngine::complete_scram`].
+    /// the client-final, then calls [`AuthEngine::complete_scram`]. `tls` is
+    /// the connection's own TLS state — part of the policy match (§4), so a
+    /// `require` rule admits no plaintext connection.
     pub fn authenticate_scram(
         &mut self,
         listener: &str,
         database: &str,
         source: &str,
+        tls: TlsState,
         client_first: &str,
         nonce_fn: Option<crate::scram::NonceFn>,
     ) -> Result<(String, ScramServer), AuthError> {
@@ -361,7 +372,7 @@ impl AuthEngine {
             .unwrap_or_default();
         let (rule, _scopes) = self
             .policy
-            .resolve_scopes(listener, database, &subject, source, TlsState::Any)
+            .resolve_scopes(listener, database, &subject, source, tls)
             .ok_or(AuthError::NoMatchingRule)?;
         if rule.method != AuthMethod::ScramSha256 && rule.method != AuthMethod::ScramSha256Plus {
             return Err(AuthError::MethodMismatch {
@@ -385,6 +396,7 @@ impl AuthEngine {
         listener: &str,
         database: &str,
         source: &str,
+        tls: TlsState,
         server: &ScramServer,
         client_final: &str,
     ) -> Result<(String, AuthDecision), AuthError> {
@@ -394,7 +406,7 @@ impl AuthEngine {
                 let subject = server.username().to_string();
                 let (_, scopes) = self
                     .policy
-                    .resolve_scopes(listener, database, &subject, source, TlsState::Any)
+                    .resolve_scopes(listener, database, &subject, source, tls)
                     .ok_or(AuthError::NoMatchingRule)?;
                 self.record_success(source);
                 Ok((
@@ -466,6 +478,14 @@ impl AuthEngine {
         uid: u32,
         pid: u32,
     ) -> Result<AuthDecision, AuthError> {
+        if self.cooldown_active(source) {
+            tracing::warn!(
+                target: "latticedb::security",
+                event = "security.auth_refused_cooldown",
+                source
+            );
+            return Err(AuthError::CooldownActive);
+        }
         let peer_key = format!("{uid}:{pid}");
         // (uid,pid) → subject via the UDS map, THEN policy lookup.
         let Some(subject) = self.uds_map.get(&peer_key).cloned() else {

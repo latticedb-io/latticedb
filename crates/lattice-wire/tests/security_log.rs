@@ -63,13 +63,21 @@ fn auth_failures_and_cooldown_are_audited_without_secrets() {
     let log = capture(|| {
         for i in 0..5 {
             let (_, server) = engine
-                .authenticate_scram("tcp", "db", source, &format!("n,,n=alice,r=c{i}"), None)
+                .authenticate_scram(
+                    "tcp",
+                    "db",
+                    source,
+                    TlsState::Any,
+                    &format!("n,,n=alice,r=c{i}"),
+                    None,
+                )
                 .expect("step 1");
             let err = engine
                 .complete_scram(
                     "tcp",
                     "db",
                     source,
+                    TlsState::Any,
                     &server,
                     &format!("c=biws,r=c{i},p={proof}"),
                 )
@@ -81,7 +89,7 @@ fn auth_failures_and_cooldown_are_audited_without_secrets() {
             );
         }
         let refused = engine
-            .authenticate_scram("tcp", "db", source, "n,,n=alice,r=c9", None)
+            .authenticate_scram("tcp", "db", source, TlsState::Any, "n,,n=alice,r=c9", None)
             .expect_err("cooldown");
         assert_eq!(refused, lattice_wire::auth::AuthError::CooldownActive);
     });
