@@ -140,9 +140,13 @@ entry + the owning spec + `docs/MODEL.md`.
   CI job `release-tag` on every `v…` tag; VERSIONING §9 in force. Tests:
   `latticedb` release_check 11; nine mutations killed. The listeners themselves wait
   on SQ-04 / SQ-05 / SQ-30 / SQ-32 (owner decisions).
+- **T-502 full oracle — `review`** (2026-11-30, ran early; depends only on T-208):
+  `lattice-tx` kernel_oracle, 1000 seeded logs through the assembled kernel, twice
+  each — transcripts, digests (live + reopened) and every file on disk identical;
+  self-checked coverage; two mutations killed. ~27 s.
 - **Stopped here (2026-11-30)**: everything that waits on no owner decision is done
   — T-317 (review), T-318's first half, T-321, T-323's paper, T-324, T-325, the
-  release check. Waiting on the owner: `docs/ACCESS-CONTROL.md` §9 (D1–D9) for
+  release check, T-502. Waiting on the owner: `docs/ACCESS-CONTROL.md` §9 (D1–D9) for
   T-318's authorization half; SQ-04/05/30/32 for T-319's listeners; ED-15's durable
   home. 471 workspace tests green. Also lands there: the
    override NAME validated at schema commit (today: refused when a part is written —

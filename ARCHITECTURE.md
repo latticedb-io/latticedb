@@ -110,7 +110,8 @@ latticedb/                    (github.com/latticedb-io/latticedb)
 │   │                                                              depends: wire
 │   └── latticedb/            the Host binary: assembly + config.  depends: all
 ├── cli/                      latticedb-cli
-├── fuzz/                     determinism oracle + replay fuzz (M5, seeded in M2)
+├── fuzz/                     determinism oracle + replay fuzz (M5, seeded in M2; the
+│                             oracles themselves are workspace tests — fuzz/README.md)
 └── tests/                    property tests (algebra confluence, replay identity)
 ```
 

@@ -135,7 +135,7 @@ database-wide identity; SQ-07 is decided with shard groups in mind.
 | ID | Task | Spec refs | Acceptance | Deps | Status |
 |---|---|---|---|---|---|
 | T-501 | Compaction under load | SPEC-03 §7 | SFT-7.1–7.4 under sustained parallel write load | M3 | pending |
-| T-502 | Fuzz expansion: full oracle | SPEC-03 §1 | SFT-1.1 across 1000 randomized logs | T-208 | pending |
+| T-502 | Fuzz expansion: full oracle | SPEC-03 §1 | SFT-1.1 across 1000 randomized logs | T-208 | review (Supervisor) — ran early (2026-11-30; it depends only on T-208): the kernel-level oracle `lattice-tx` kernel_oracle — 1000 seeded logs × 40 commands over the whole command surface, each run twice in fresh databases: identical transcripts (every reply and refusal), identical state digests live and after a reopen (D2), every file on disk byte-identical (D4; the snapshot and parts after a checkpoint — D3); the oracle asserts its own coverage (≈ 4 850 nodes, 820 actions, 1 240 deadline firings, 36 spawns, 550 txn commits, 880 ORDER_CONFLICT commits, 11 refusal codes per 1000 logs); two mutations killed (a random value in `written_us`; a reopen losing journal time). ~27 s; `LATTICEDB_ORACLE_LOGS` overrides the count |
 | T-503 | Audit export complete | SPEC-02 §11 | archive/reimport cycle green | T-407 | pending |
 | T-504 | Index-module seam validation | ARCH §13 M5 | seam contract tests (ANN/BM25 stubs) | T-308 | pending |
 | T-505 | Supervisor regression gate: full acceptance run | all specs | every SGT/WPT/SFT/MCT ID green, signed by Supervisor | all | pending |
