@@ -367,7 +367,18 @@ checkpoint makes a stream seek again.
   journal is never truncated (ED-15/ED-16) — and a restored cell's `written_us` is the
   time of the last `ADVANCE_TIME` before its LSN. `epoch_gte`, lag gates and deadlines
   therefore read the same time after a restart. The wheel itself is still empty at open
-  (ED-15: timers armed before a restart are lost).
+  (ED-15: timers armed before a restart are lost — only when the snapshot has no
+  sidecar; see below).
+- **[S] The machine-local facts have a durable home (SPEC-03 §9.12b):** every
+  checkpoint writes `machine.v<N>` beside the snapshot — journal time, the
+  `ADVANCE_TIME` table, every GUARD edge's params and arming moment, the timer
+  wheel. A reopen reads it back and reads the journal only from the
+  checkpoint's rotation on: timers and arming moments survive a restart exactly,
+  and a damaged journal prefix is never read. Derived state: recomputable from
+  the journal, the same work gives the same bytes, no digest sees it. A snapshot
+  without a sidecar (older) falls back to the full-journal scan and the rules
+  above. The journal stays the authority from LSN 1 (ED-16 is M5's, on the
+  compaction evidence).
 - **[D] A deleted node's timers die with it**: a timer lives from entering a state, and
   a dead node is in no state. `DEL_VERTEX` cancels them; a timer found on a dead node is
   an invariant violation, never fired and never skipped.
@@ -397,9 +408,10 @@ checkpoint makes a stream seek again.
   (`Kernel::open_rebuild_from_snapshot`, `database rebuild-from-snapshot --yes`): the
   state is the last good snapshot's, everything after it is lost, the journal segments
   from the rotation on are quarantined under `journal/quarantine/` — nothing deleted —
-  and the report names the lost LSN range. **[O] Damage BEFORE the snapshot is
-  refused, not guessed** (SQ-63): the prefix carries the machine-local facts (ED-15)
-  and the journal cannot start above LSN 1 (ED-16).
+  and the report names the lost LSN range. **[S] Damage BEFORE the snapshot is not
+  read when the snapshot has its sidecar (§9.12b); without one it is refused, not
+  guessed** — the prefix is then all there is for the machine-local facts (ED-15,
+  ED-16).
 
 ## 9. Words with exactly one meaning
 

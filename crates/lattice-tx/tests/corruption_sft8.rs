@@ -456,31 +456,51 @@ fn the_journal_tells_a_crash_tail_from_corruption() {
     assert!(info.torn_tail_dropped > 0);
 }
 
-/// The damaged segment is BEFORE the checkpoint — a sealed one. The
-/// rebuild refuses rather than guessing: the prefix carries the
-/// machine-local facts (BACKLOG ED-15) and the journal cannot start above
-/// LSN 1 (ED-16). Nothing is moved; the refusal names the open question.
+/// The damaged segment is BEFORE the checkpoint — a sealed one. With the
+/// snapshot's sidecar (SPEC-03 §9.12b) the prefix is never read: the open
+/// succeeds and nothing is lost — the machine facts come from the sidecar.
+/// A snapshot WITHOUT a sidecar (written before §9.12b) has only the prefix
+/// for those facts: then the rebuild refuses, naming it — never guessed.
 #[test]
-fn a_damaged_prefix_is_refused_not_guessed() {
-    let (dir, _cells, _d) = populated("sft-8-2-prefix");
+fn a_damaged_prefix_is_unread_with_a_sidecar_and_refused_without_one() {
+    let (dir, cells, _d) = populated("sft-8-2-prefix");
     let (mut kernel, _) = Kernel::open(&dir, options()).expect("open");
-    create(&mut kernel, "project", None, "between");
+    let between = create(&mut kernel, "project", None, "between");
     kernel.checkpoint().expect("checkpoint");
     create(&mut kernel, "project", None, "after");
+    let before = digest(kernel.state());
     kernel.close().expect("close");
     let sealed = dir.join("journal/000000000001.log");
-    let mut bytes = std::fs::read(&sealed).expect("segment 1");
+    let intact = std::fs::read(&sealed).expect("segment 1");
+    let mut bytes = intact.clone();
     bytes[8 + 17] ^= 0xFF;
     std::fs::write(&sealed, &bytes).expect("the damaged sealed segment");
+
+    // With the sidecar: an ordinary open — nothing lost, the prefix unread.
+    assert!(
+        dir.join("machine.v3").exists(),
+        "the checkpoint wrote the sidecar"
+    );
+    let (mut kernel, report) = Kernel::open(&dir, options()).expect("the prefix is not read");
+    assert_eq!(report.torn_tail_dropped, 0);
+    assert_eq!(
+        digest(kernel.state()),
+        before,
+        "every unit, before and after the checkpoint"
+    );
+    assert_eq!(log_cells(&mut kernel), expected(&cells));
+    kernel.close().expect("close");
+
+    // Without the sidecar: the prefix is all there is — refused by name.
+    std::fs::remove_file(dir.join("machine.v3")).expect("no sidecar");
     assert!(
         Kernel::open(&dir, options()).is_err(),
         "a sealed segment's corruption refuses"
     );
-
     let err = match Kernel::open_rebuild_from_snapshot(&dir, options()) {
         Ok((kernel, _)) => {
             kernel.close().expect("close");
-            panic!("a damaged prefix is not the snapshot's to heal")
+            panic!("a damaged prefix is not the snapshot's to heal without a sidecar")
         }
         Err(err) => err,
     };
@@ -489,10 +509,13 @@ fn a_damaged_prefix_is_refused_not_guessed() {
         text.contains("BEFORE the last snapshot") && text.contains("SQ-63"),
         "{text}"
     );
-    // Nothing was moved: the journal is as it was.
-    assert!(!dir.join("journal/quarantine").exists());
+    assert!(
+        !dir.join("journal/quarantine").exists(),
+        "nothing was moved"
+    );
     assert_eq!(
         std::fs::read(&sealed).expect("segment 1").len(),
         bytes.len()
     );
+    let _ = between;
 }

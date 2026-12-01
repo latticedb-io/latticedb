@@ -685,10 +685,9 @@ fn dec_13_the_edge_lag_counts_from_arming_in_both_orders() {
     );
 }
 
-/// Replay reproduces the arming moment: a restart WITHOUT a checkpoint
-/// (the whole journal replays) fires at the same time. After a checkpoint the
-/// moment is machine-local state the snapshot does not carry (ED-15): the lag
-/// then counts from the open — the side that never fires early.
+/// Replay reproduces the arming moment: a restart without a checkpoint (the
+/// whole journal replays) and with one (the checkpoint's sidecar carries the
+/// moment — SPEC-03 §9.12b) both fire at the same time as live.
 #[test]
 fn dec_13_the_arming_moment_is_replayed_and_after_a_checkpoint_counts_from_the_open() {
     const LAG: u64 = 3 * DAY_MS;
@@ -721,7 +720,8 @@ fn dec_13_the_arming_moment_is_replayed_and_after_a_checkpoint_counts_from_the_o
         "the same day as live"
     );
 
-    // After a checkpoint, reopened while the lag runs.
+    // After a checkpoint, reopened while the lag runs: the sidecar carries
+    // the arming moment — the same day as live, not a day later.
     let (mut kernel, dir) = open("guard-lag-checkpoint");
     let contract = node(&mut kernel, "contract", vec![]);
     let project = node(&mut kernel, "project", vec![]);
@@ -737,15 +737,13 @@ fn dec_13_the_arming_moment_is_replayed_and_after_a_checkpoint_counts_from_the_o
     kernel.checkpoint().expect("checkpoint");
     kernel.close().expect("close");
     let mut reopened = Kernel::open(&dir, options()).expect("reopen").0;
-    // Live it would fire at day 13; the restored edge counts from the open
-    // (day 12) — day 15. Never earlier than the truth.
-    advance(&mut reopened, days(13));
+    advance(&mut reopened, days(13) - 1);
     assert_eq!(state_of(&reopened, project), "planned", "not early");
-    advance(&mut reopened, days(15));
+    advance(&mut reopened, days(13));
     assert_eq!(
         state_of(&reopened, project),
         "running",
-        "three days after the open"
+        "the arming moment survived the checkpoint: the same day as live"
     );
     reopened.close().expect("close");
 }

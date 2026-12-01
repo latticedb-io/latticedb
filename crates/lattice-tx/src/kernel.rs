@@ -57,6 +57,7 @@ use lattice_storage::codecs::{
     CodecChain, ColumnKind, FramePolicy, codec_by_name, default_chain, default_has_frame,
 };
 use lattice_storage::journal::{self, JournalTxn, JournalWriter, RecordKind, TxnLsns};
+use lattice_storage::machine::{self, MachineFacts};
 use lattice_storage::manifest::{self, Manifest};
 use lattice_storage::part::{Part, PartBuilder, PartCell, PartImage, PartValueType};
 use lattice_storage::snapshot::{self, SnapshotData};
@@ -325,6 +326,9 @@ pub struct Kernel {
     /// Checkpoints the trigger ran since open, and the ones it failed to.
     auto_checkpoints: u64,
     checkpoint_failures: u64,
+    /// Every `ADVANCE_TIME` as `(lsn, to_us)` since the database was made —
+    /// the sidecar's table (SPEC-03 §9.12b).
+    advance_times: Vec<(u64, u64)>,
 }
 
 fn journal_dir(dir: &Path) -> PathBuf {
@@ -409,6 +413,11 @@ struct Loaded {
     /// §8: a part is derived, the journal is the authority); a reader
     /// refuses instead — `load` only collects them for the writer.
     damaged_parts: Vec<u64>,
+    /// Every `ADVANCE_TIME` as `(lsn, to_us)` — the table the next
+    /// checkpoint's sidecar carries (SPEC-03 §9.12b).
+    times: Vec<(u64, u64)>,
+    /// The snapshot had a sidecar: the journal was read from the rotation on.
+    times_from_sidecar: bool,
 }
 
 /// MANIFEST → snapshot → parts → journal replay (ARCHITECTURE §5.3). With
@@ -432,6 +441,11 @@ fn load(dir: &Path, upto_lsn: Option<u64>) -> Result<Loaded, TxError> {
     // Every cell is loaded: the IndexDef views are rebuilt from it, never
     // trusted from anywhere (SPEC-01 §12 — rebuild source = journal).
     state.rebuild_indices()?;
+    // The machine-local facts (SPEC-03 §9.12b): from the snapshot's sidecar
+    // when it has one — the journal is then read only from the checkpoint's
+    // rotation on — else from a scan of the whole journal from LSN 1.
+    let sidecar = machine::read_machine(dir, manifest.snapshot_id)
+        .map_err(|e| storage(format!("machine.v{}: {e}", manifest.snapshot_id)))?;
     let mut recovery = Recovery {
         created_lsn: manifest.created_lsn,
         guards: BTreeMap::new(),
@@ -440,38 +454,63 @@ fn load(dir: &Path, upto_lsn: Option<u64>) -> Result<Loaded, TxError> {
         times: Vec::new(),
     };
     let mut failure: Option<TxError> = None;
-    let info = journal::recover(&journal_dir(dir), |txn| {
-        if failure.is_none()
-            && let Err(e) = recovery.on_txn(txn, &mut state, upto_lsn)
-        {
-            failure = Some(e);
+    let mut on_txn =
+        |txn: &journal::JournalTxn, recovery: &mut Recovery, state: &mut EngineState| {
+            if failure.is_none()
+                && let Err(e) = recovery.on_txn(txn, state, upto_lsn)
+            {
+                failure = Some(e);
+            }
+        };
+    let info = match &sidecar {
+        Some(facts) => {
+            recovery.times = facts.times.clone();
+            // Post-checkpoint txns only: the prefix is not read, damaged or not.
+            journal::recover_from(
+                &journal_dir(dir),
+                Some(manifest.journal_segment),
+                Some(manifest.created_lsn + 1),
+                |txn| on_txn(txn, &mut recovery, &mut state),
+            )?
         }
-    })?;
+        None => journal::recover(&journal_dir(dir), |txn| {
+            on_txn(txn, &mut recovery, &mut state)
+        })?,
+    };
     if let Some(e) = failure {
         return Err(e);
     }
     let index_rebuilds = state.indices().rebuilds();
-    // GUARD params are outside the snapshot format (BACKLOG ED-15): the
-    // pre-checkpoint journal rebuilds them for every edge still alive.
-    for (edge, params) in std::mem::take(&mut recovery.guards) {
-        if let Some((eid, aux)) = live_edge_aux(&state, edge) {
-            state.restore_guard_param(eid, aux, params);
+    match &sidecar {
+        Some(facts) => {
+            restore_machine_facts(&mut state, facts, upto_lsn.is_some())?;
+        }
+        None => {
+            // GUARD params are outside the snapshot format: the pre-checkpoint
+            // journal rebuilds them for every edge still alive (BACKLOG ED-15's
+            // fallback, for a snapshot written before §9.12b).
+            for (edge, params) in std::mem::take(&mut recovery.guards) {
+                if let Some((eid, aux)) = live_edge_aux(&state, edge) {
+                    state.restore_guard_param(eid, aux, params);
+                }
+            }
+            // Journal time and every cell's place on it are journal facts
+            // (SPEC-03 §9.12): the last `ADVANCE_TIME` is now, and a cell's
+            // `written_us` is the time of the last `ADVANCE_TIME` before its
+            // LSN.
+            if let Some(&(_, to_us)) = recovery.times.last() {
+                state.restore_logical_us(to_us);
+            }
+            let times = &recovery.times;
+            state.restore_written_us(&|lsn| {
+                let at = times.partition_point(|(record_lsn, _)| *record_lsn < lsn);
+                at.checked_sub(1).map_or(0, |i| times[i].1)
+            });
+            // A restored GUARD edge with a lag counts it from now (the
+            // fallback's rule — never early).
+            state.settle_restored_guards()?;
         }
     }
-    // Journal time and every cell's place on it are journal facts
-    // (SPEC-03 §9.12): the last `ADVANCE_TIME` is now, and a cell's
-    // `written_us` is the time of the last `ADVANCE_TIME` before its LSN.
-    if let Some(&(_, to_us)) = recovery.times.last() {
-        state.restore_logical_us(to_us);
-    }
-    let times = &recovery.times;
-    state.restore_written_us(&|lsn| {
-        let at = times.partition_point(|(record_lsn, _)| *record_lsn < lsn);
-        at.checked_sub(1).map_or(0, |i| times[i].1)
-    });
-    // A restored GUARD edge with a lag counts it from now (ED-15's interim
-    // rule — never early).
-    state.settle_restored_guards()?;
     // The enabled-action index is derived state too: filled for every live
     // node at open, so the first unit announces only real flips.
     state.warm_enabled_index()?;
@@ -486,6 +525,136 @@ fn load(dir: &Path, upto_lsn: Option<u64>) -> Result<Loaded, TxError> {
         index_rebuilds,
         manifest_source,
         damaged_parts,
+        times: match &sidecar {
+            Some(facts) => facts.times.clone(),
+            None => recovery.times.clone(),
+        },
+        times_from_sidecar: sidecar.is_some(),
+    })
+}
+
+/// Put a snapshot's machine-local facts back (SPEC-03 §9.12b): journal time,
+/// every cell's place on it, every GUARD edge's params and arming moment,
+/// the timer wheel. A fact that names nothing alive is skipped — the edge
+/// is gone; a fact that does not decode is an invariant.
+fn restore_machine_facts(
+    state: &mut EngineState,
+    facts: &machine::MachineFacts,
+    _readonly: bool,
+) -> Result<(), TxError> {
+    state.restore_logical_us(facts.logical_us);
+    let times = &facts.times;
+    state.restore_written_us(&|lsn| {
+        let at = times.partition_point(|(record_lsn, _)| *record_lsn < lsn);
+        at.checked_sub(1).map_or(0, |i| times[i].1)
+    });
+    for g in &facts.guards {
+        let Some((eid, aux)) = live_edge_aux(state, g.edge) else {
+            continue;
+        };
+        if aux != g.aux {
+            return Err(invariant(format!(
+                "machine facts: edge {} has aux {aux}, the sidecar says {}",
+                g.edge, g.aux
+            )));
+        }
+        let params = decode_guard_params(&g.params)?;
+        state.restore_guard_param(eid, aux, params);
+        if let Some(armed) = g.armed_us {
+            state.arm_guard(aux, armed)?;
+        }
+    }
+    let wheel: Vec<lattice_engine::timer::TimerFact> = facts
+        .wheel
+        .iter()
+        .map(|t| {
+            let transition = std::str::from_utf8(&t.transition)
+                .ok()
+                .and_then(|s| Key::parse(s).ok())
+                .ok_or_else(|| invariant("machine facts: a timer's transition does not decode"))?;
+            Ok((
+                t.node,
+                transition,
+                t.kind,
+                t.extra.clone(),
+                t.armed_us,
+                t.ms,
+            ))
+        })
+        .collect::<Result<_, TxError>>()?;
+    state.restore_timers(&wheel)?;
+    Ok(())
+}
+
+/// A `GuardParams` as the sidecar carries it: sigma, tau, an optional lag
+/// (u64, `u64::MAX` = none), an optional predicate.
+fn encode_guard_params(p: &lattice_engine::algebra::GuardParams) -> Vec<u8> {
+    fn put(out: &mut Vec<u8>, text: &str) {
+        out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+    }
+    let mut out = Vec::new();
+    put(&mut out, p.sigma.as_str());
+    put(&mut out, p.tau.as_str());
+    out.extend_from_slice(&p.lag_ms.unwrap_or(u64::MAX).to_le_bytes());
+    match &p.predicate {
+        Some(rule) => {
+            out.push(1);
+            put(&mut out, rule.as_str());
+        }
+        None => out.push(0),
+    }
+    out
+}
+
+fn decode_guard_params(bytes: &[u8]) -> Result<lattice_engine::algebra::GuardParams, TxError> {
+    let bad = || invariant("machine facts: a GUARD's params do not decode");
+    let mut at = 0usize;
+    let text = |bytes: &[u8], at: &mut usize| -> Result<Key, TxError> {
+        let end = *at + 4;
+        if end > bytes.len() {
+            return Err(bad());
+        }
+        let n = u32::from_le_bytes(bytes[*at..end].try_into().map_err(|_| bad())?) as usize;
+        *at = end;
+        let stop = at
+            .checked_add(n)
+            .filter(|s| *s <= bytes.len())
+            .ok_or_else(bad)?;
+        let s = std::str::from_utf8(&bytes[*at..stop]).map_err(|_| bad())?;
+        *at = stop;
+        Key::parse(s).map_err(|_| bad())
+    };
+    let sigma = text(bytes, &mut at)?;
+    let tau = text(bytes, &mut at)?;
+    let lag = {
+        let end = at + 8;
+        if end > bytes.len() {
+            return Err(bad());
+        }
+        let v = u64::from_le_bytes(bytes[at..end].try_into().map_err(|_| bad())?);
+        at = end;
+        v
+    };
+    let predicate = match bytes.get(at) {
+        Some(1) => {
+            at += 1;
+            Some(text(bytes, &mut at)?)
+        }
+        Some(0) => {
+            at += 1;
+            None
+        }
+        _ => return Err(bad()),
+    };
+    if at != bytes.len() {
+        return Err(bad());
+    }
+    Ok(lattice_engine::algebra::GuardParams {
+        sigma,
+        tau,
+        lag_ms: (lag != u64::MAX).then_some(lag),
+        predicate,
     })
 }
 
@@ -569,6 +738,7 @@ impl Kernel {
             journal_since_checkpoint: 0,
             auto_checkpoints: 0,
             checkpoint_failures: 0,
+            advance_times: Vec::new(),
         };
         kernel.manifest.snapshot_id = 1;
         kernel.write_snapshot(1)?;
@@ -619,8 +789,18 @@ impl Kernel {
         // The writer truncates a torn tail before anyone appends (SFT-6.4);
         // superseded files go here, once, by the one writer.
         let max_record = options.limits.journal_max_record_bytes;
-        let (mut journal, _info) =
-            JournalWriter::open(&journal_dir(dir), options.limits.journal_max_segment_bytes)?;
+        let (mut journal, _info) = if loaded.times_from_sidecar {
+            // The sidecar carries the machine facts: the journal is read from
+            // the checkpoint's rotation on, its earlier segments never.
+            JournalWriter::open_from(
+                &journal_dir(dir),
+                options.limits.journal_max_segment_bytes,
+                Some(loaded.manifest.journal_segment),
+                Some(loaded.manifest.created_lsn + 1),
+            )?
+        } else {
+            JournalWriter::open(&journal_dir(dir), options.limits.journal_max_segment_bytes)?
+        };
         journal.limit_record_bytes(max_record)?;
         manifest::gc_snapshots(
             dir,
@@ -658,6 +838,7 @@ impl Kernel {
             journal_since_checkpoint: 0,
             auto_checkpoints: 0,
             checkpoint_failures: 0,
+            advance_times: loaded.times,
         };
         kernel.seed_columns(loaded.parts)?;
         // A healed database gets a fresh generation at once: the damaged
@@ -738,13 +919,20 @@ impl Kernel {
         let refused = journal::recover(&journal_dir(dir), |txn| last_intact = Some(txn.last_lsn))
             .err()
             .map(|e| e.to_string());
-        if let Some(error) = &refused
+        // A snapshot with its sidecar (SPEC-03 §9.12b) carries the
+        // machine-local facts itself: the prefix is never read, so its damage
+        // is not this override's to refuse. Without one, the prefix is all
+        // there is for those facts — refused, not guessed (SQ-63's first form).
+        let facts_on_disk = machine::read_machine(dir, manifest.snapshot_id)
+            .map_err(|e| storage(format!("machine.v{}: {e}", manifest.snapshot_id)))?;
+        if facts_on_disk.is_none()
+            && let Some(error) = &refused
             && journal_prefix_damaged(&journal_dir(dir), manifest.journal_segment)
         {
             return Err(storage(format!(
-                "{error}: the damage is BEFORE the last snapshot — the prefix carries the \
-                 machine-local facts (ED-15) and the journal cannot start above LSN 1 (ED-16); \
-                 this case is not decided (BACKLOG SQ-63)"
+                "{error}: the damage is BEFORE the last snapshot — it carries no machine facts, \
+                 the prefix does (ED-15), and the journal cannot start above LSN 1 (ED-16); \
+                 checkpoint once with this build to give it a sidecar (BACKLOG SQ-63)"
             )));
         }
         let quarantined = journal::quarantine_from(&journal_dir(dir), manifest.journal_segment)?;
@@ -857,6 +1045,11 @@ impl Kernel {
         }
         let snapshot_id = self.manifest.snapshot_id + 1;
         self.write_snapshot(snapshot_id)?;
+        // The machine-local facts beside it (SPEC-03 §9.12b), before the
+        // MANIFEST names the snapshot: a manifest never points at a snapshot
+        // without its sidecar.
+        machine::write_machine(&self.dir, snapshot_id, &self.machine_facts())
+            .map_err(|e| storage(format!("machine.v{snapshot_id}: {e}")))?;
         self.journal.rotate()?;
         let generation = self.manifest.generation + 1;
         self.manifest = Manifest {
@@ -887,6 +1080,8 @@ impl Kernel {
         // Superseded snapshots and parts go once no reader can hold them.
         let grace = self.options.limits.reader_grace_secs;
         manifest::gc_snapshots(&self.dir, snapshot_id, grace)?;
+        machine::gc_machine(&self.dir, snapshot_id)
+            .map_err(|e| storage(format!("machine facts gc: {e}")))?;
         manifest::open_db_dir(&self.dir, grace)?;
         Ok(CheckpointReport {
             generation,
@@ -895,6 +1090,57 @@ impl Kernel {
             cells,
             created_lsn: last_lsn,
         })
+    }
+
+    /// The machine-local facts as they stand (SPEC-03 §9.12b): journal time,
+    /// the `ADVANCE_TIME` table the cells' places are read from, every GUARD
+    /// edge with its params and arming moment, the timer wheel.
+    fn machine_facts(&self) -> MachineFacts {
+        let machine = self.state.machine();
+        let times: Vec<(u64, u64)> = self.advance_times.clone();
+        let arming: BTreeMap<u64, Option<u64>> = machine.guard_arming().into_iter().collect();
+        let mut guards = Vec::new();
+        for index in 0..self.state.arrays().edge_slots() {
+            let Some(index) = u32::try_from(index).ok() else {
+                continue;
+            };
+            let Some(rec) = self.state.arrays().edge(EdgeId(index)) else {
+                continue;
+            };
+            if !rec.alive || rec.kind != lattice_engine::dispatch::kinds::GUARD {
+                continue;
+            }
+            let aux = u64::from(rec.aux);
+            let Some(state) = machine.guard_state(aux) else {
+                continue;
+            };
+            guards.push(machine::GuardFact {
+                edge: u64::from(index),
+                aux: rec.aux,
+                params: encode_guard_params(&state.params),
+                armed_us: arming.get(&aux).copied().flatten(),
+            });
+        }
+        let wheel = machine
+            .timer_facts()
+            .into_iter()
+            .map(
+                |(node, transition, kind, extra, armed_us, ms)| machine::WheelFact {
+                    node,
+                    transition: transition.as_str().as_bytes().to_vec(),
+                    kind,
+                    extra,
+                    armed_us,
+                    ms,
+                },
+            )
+            .collect();
+        MachineFacts {
+            logical_us: machine.logical_us(),
+            times,
+            guards,
+            wheel,
+        }
     }
 
     fn write_snapshot(&self, id: u64) -> Result<(), TxError> {
@@ -1196,6 +1442,11 @@ impl Kernel {
         let applied = apply_unit(&mut self.state, &records, &lsns.records);
         if let Err(e) = applied {
             return Err(self.poison(e));
+        }
+        for (rec, lsn) in records.iter().zip(&lsns.records) {
+            if let RecordData::AdvanceTime { to_us } = &rec.data {
+                self.advance_times.push((*lsn, *to_us));
+            }
         }
         if self.state.indices().rebuilds() > rebuilds {
             self.log_index_rebuild("schema_txn");

@@ -281,11 +281,24 @@ struct TxnBuilder {
 /// with an INTACT frame behind it is corruption and refuses to start, while a
 /// bad frame at the tail is a crash and is dropped. No file is modified —
 /// `JournalWriter::open` truncates the tail before continuing (SFT-6.4).
-pub fn recover(
+pub fn recover(dir: &Path, on_txn: impl FnMut(&JournalTxn)) -> Result<RecoveryInfo, JournalError> {
+    recover_from(dir, None, None, on_txn)
+}
+
+/// [`recover`] over the segments from `from_segment` on, expecting the first
+/// frame at `first_lsn` — the journal after a checkpoint when the machine
+/// facts come from the sidecar (SPEC-03 §9.12b): the earlier segments are
+/// not read at all, damaged or not. `None` for either: the whole journal.
+pub fn recover_from(
     dir: &Path,
+    from_segment: Option<u32>,
+    first_lsn: Option<u64>,
     mut on_txn: impl FnMut(&JournalTxn),
 ) -> Result<RecoveryInfo, JournalError> {
     let mut segs = list_segments(dir)?;
+    if let Some(from) = from_segment {
+        segs.retain(|seg| *seg >= from);
+    }
     if segs.is_empty() {
         return Ok(RecoveryInfo::default());
     }
@@ -297,7 +310,7 @@ pub fn recover(
         segments: segs.len() as u32,
         ..Default::default()
     };
-    let mut next_lsn: u64 = 1;
+    let mut next_lsn: u64 = first_lsn.unwrap_or(1);
     let mut open: BTreeMap<u64, TxnBuilder> = BTreeMap::new();
     let mut torn = false;
     let mut valid_end_active: u64 = 0;
@@ -545,7 +558,20 @@ impl JournalWriter {
     /// active segment file), then continue appending with gap-free LSNs
     /// (SFT-6.4).
     pub fn open(dir: &Path, max_segment_bytes: u64) -> Result<(Self, RecoveryInfo), JournalError> {
-        let info = recover(dir, |_| {})?;
+        Self::open_from(dir, max_segment_bytes, None, None)
+    }
+
+    /// [`Self::open`] over the journal from `from_segment` on, the first
+    /// frame expected at `first_lsn` — after a checkpoint whose snapshot
+    /// carries the machine facts (SPEC-03 §9.12b): the earlier segments are
+    /// not read, damaged or not. `None` for either: the whole journal.
+    pub fn open_from(
+        dir: &Path,
+        max_segment_bytes: u64,
+        from_segment: Option<u32>,
+        first_lsn: Option<u64>,
+    ) -> Result<(Self, RecoveryInfo), JournalError> {
+        let info = recover_from(dir, from_segment, first_lsn, |_| {})?;
         let segment = if info.highest_segment == 0 {
             1
         } else {

@@ -113,6 +113,12 @@ and, where a contract decision is involved, its DEC.
   SQ-05): the parser read the header's length little-endian and refused every
   standard sender. Upstream byte order now; TLV extensions are skipped; `LOCAL`
   health-check connections are accepted.
+- **Timers survive a restart** (SPEC-03 §9.12b, T-507). Every checkpoint writes
+  the machine-local facts — journal time, each GUARD edge's arming moment, the
+  timer wheel — beside the snapshot; a reopen restores them and reads the
+  journal only from the checkpoint on. A deadline armed before a close fires at
+  its true time after the reopen; a damaged journal segment before the last
+  snapshot no longer stops the database from opening.
 - **Corruption and self-healing** (SPEC-03 §8, T-506). A part whose bytes do not
   verify is rebuilt from the journal when the database opens — transparently, logged
   as `storage.part_rebuilt`, every read correct. A damaged MANIFEST falls back to the

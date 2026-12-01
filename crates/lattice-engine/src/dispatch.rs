@@ -1197,6 +1197,34 @@ impl Machine {
         }
     }
 
+    /// The timer wheel's entries — the facts a reopen restores (SPEC-03
+    /// §9.12b).
+    pub fn timer_facts(&self) -> Vec<crate::timer::TimerFact> {
+        self.wheel.facts()
+    }
+
+    /// Restore the timer wheel from [`Self::timer_facts`]; a fact that does
+    /// not decode is an invariant, never skipped.
+    pub fn restore_timers(
+        &mut self,
+        facts: &[crate::timer::TimerFact],
+    ) -> Result<(), DispatchError> {
+        for (node, transition, kind, extra, armed_us, ms) in facts {
+            self.wheel
+                .restore(NodeId(*node), transition, *kind, extra, *armed_us, *ms)
+                .map_err(|e| DispatchError::Engine(EngineError::Timers(e)))?;
+        }
+        Ok(())
+    }
+
+    /// Every GUARD edge's `aux` and arming moment, in aux order.
+    pub fn guard_arming(&self) -> Vec<(u64, Option<JournalUs>)> {
+        self.guard_params
+            .iter()
+            .map(|(aux, g)| (*aux, g.armed_us))
+            .collect()
+    }
+
     /// The machine's view of one GUARD edge.
     pub fn guard_state(&self, aux: u64) -> Option<&GuardState> {
         self.guard_params.get(&aux)

@@ -939,6 +939,8 @@ never fires early (`EngineState::settle_restored_guards`). A durable home for th
 and the arming moments — a snapshot field or a journal record — is still the owner's
 decision.
 
+**DECIDED 2026-12-01 (SPEC-03 §9.12b) and IMPLEMENTED in T-507:** the durable home is a sidecar, `machine.v<N>` beside the snapshot — journal time, the `ADVANCE_TIME` table, GUARD params with their arming moments, the timer wheel. Open uses it and reads the journal from the rotation on; the full-journal scan stays as the fallback for a snapshot without one. Timers and arming moments now survive a restart. ED-16 (the horizon) is left for M5's compaction evidence, as the owner asked.
+
 **ED-16 · Journal horizon cannot advance · found T-313 · M5.** `recover()` starts at LSN 1
 and fails with `LsnGap` if early segments are missing, so the kernel never retires
 segments: checkpoints rotate and swap the MANIFEST but `audit_retain` is effectively always

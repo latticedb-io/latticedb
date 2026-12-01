@@ -44,6 +44,12 @@ struct TimerEntry {
     armed_us: u64,
 }
 
+fn bad(what: &str) -> TimerError {
+    TimerError::BadFact {
+        reason: format!("a restored timer's {what} does not decode"),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimerError {
     /// Armed twice for the same (node, transition) without cancellation.
@@ -51,6 +57,8 @@ pub enum TimerError {
     /// Cancellation for a (node, transition) that has no timer — benign in
     /// the state-exit path but surfaced for explicit tests.
     NotArmed { node: u32, transition: Key },
+    /// A fact from the sidecar that does not decode (SPEC-03 §9.12b).
+    BadFact { reason: String },
 }
 
 impl fmt::Display for TimerError {
@@ -68,6 +76,7 @@ impl fmt::Display for TimerError {
                     "no timer armed for node {node} transition `{transition}`"
                 )
             }
+            TimerError::BadFact { reason } => f.write_str(reason),
         }
     }
 }
@@ -82,6 +91,11 @@ pub struct Due {
     pub kind: TimerKind,
     pub armed_us: u64,
 }
+
+/// A timer as a fact a reopen restores (SPEC-03 §9.12b): `(node,
+/// transition, kind — 1 a lag, 2 a deadline, 3 a GUARD edge's lag — extra,
+/// the on_deadline key or the edge's aux as 4 bytes, armed_us, ms)`.
+pub type TimerFact = (u32, Key, u8, Vec<u8>, u64, u64);
 
 /// Which of a transition's two timers an entry is — a transition may
 /// declare BOTH a lag and a deadline, so they are indexed apart (ED-40).
@@ -323,6 +337,54 @@ impl TimerWheel {
             }
         }
         due
+    }
+
+    /// Every entry as a fact a reopen can restore: `(node, transition, kind
+    /// 1 lag / 2 deadline / 3 guard lag, extra — the on_deadline key or the
+    /// edge's aux as 4 bytes — armed_us, ms)`. Chronological.
+    pub fn facts(&self) -> Vec<TimerFact> {
+        self.heap
+            .iter()
+            .flat_map(|(fire_at, list)| {
+                list.iter().map(move |e| {
+                    let (kind, extra) = match &e.kind {
+                        TimerKind::Lag => (1, Vec::new()),
+                        TimerKind::Deadline { on_deadline } => {
+                            (2, on_deadline.as_str().as_bytes().to_vec())
+                        }
+                        TimerKind::GuardLag { aux } => (3, aux.to_le_bytes().to_vec()),
+                    };
+                    let ms = (fire_at.saturating_sub(e.armed_us)) / 1_000;
+                    (e.node.0, e.transition.clone(), kind, extra, e.armed_us, ms)
+                })
+            })
+            .collect()
+    }
+
+    /// Restore one fact from [`Self::facts`].
+    pub fn restore(
+        &mut self,
+        node: NodeId,
+        transition: &Key,
+        kind: u8,
+        extra: &[u8],
+        armed_us: u64,
+        ms: u64,
+    ) -> Result<(), TimerError> {
+        match kind {
+            1 => self.arm_lag(node, transition, ms, armed_us),
+            2 => {
+                let text = std::str::from_utf8(extra).map_err(|_| bad("on_deadline"))?;
+                let key = Key::parse(text).map_err(|_| bad("on_deadline"))?;
+                self.arm_deadline(node, transition, ms, &key, armed_us)
+            }
+            3 => {
+                let aux = u32::from_le_bytes(extra.try_into().map_err(|_| bad("aux"))?);
+                self.arm_guard_lag(node, transition, aux, ms, armed_us);
+                Ok(())
+            }
+            _ => Err(bad("kind")),
+        }
     }
 
     pub fn len(&self) -> usize {

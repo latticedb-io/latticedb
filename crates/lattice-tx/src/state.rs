@@ -2306,6 +2306,26 @@ impl EngineState {
         Ok(())
     }
 
+    /// Recovery (SPEC-03 §9.12b): a restored GUARD edge's arming moment.
+    pub fn arm_guard(&mut self, aux: u32, at_us: u64) -> Result<(), TxError> {
+        self.prop
+            .machine
+            .guard_waits_for_lag(u64::from(aux), at_us)
+            .map(|_| ())
+            .map_err(|e| invariant(format!("restored guard {aux}: {e}")))
+    }
+
+    /// Recovery (SPEC-03 §9.12b): the timer wheel as the sidecar held it.
+    pub fn restore_timers(
+        &mut self,
+        facts: &[lattice_engine::timer::TimerFact],
+    ) -> Result<(), TxError> {
+        self.prop
+            .machine
+            .restore_timers(facts)
+            .map_err(|e| invariant(format!("restored timers: {e}")))
+    }
+
     /// Recovery (SPEC-03 §9.12): journal time IS the last `ADVANCE_TIME`
     /// record — the kernel restores it from the journal at open.
     pub fn restore_logical_us(&mut self, to_us: u64) {
