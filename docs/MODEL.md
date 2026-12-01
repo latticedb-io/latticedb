@@ -293,6 +293,30 @@ checkpoint makes a stream seek again.
   §12.17): a state-locked write is `FORBIDDEN` + "state lock: …", never a
   near-synonym code.
 
+## 6a. Authorization [S]
+
+- **A grant covers everything below its target** (SPEC-01 §19 DEC-16): the target is
+  `Database`, `Graph(key)` or `Node(id)`; a node's grant covers the node and every
+  descendant, a graph's every node of the graph and the right to create roots there.
+- **Trusted and grant-checked subjects** (SPEC-02 §12.18): the library-mode host is
+  trusted — every scope, never checked against grants; a wire session is grant-checked:
+  allowed iff the scope is in its ceiling AND a grant covering the resource carries it.
+  Default deny; roles union; no explicit deny in v1 (DEC-18).
+- **What each scope allows** — on a covered node: `read_subtree` reads; `write_structure`
+  creates, deletes, links, unlinks; `write_attribute` writes cells; `invoke_action`
+  acts; `administer` — at the `Database` target only — changes the schema and grants
+  (DEC-17). An attribute's `write_scope` is a second scope on the same node.
+- **The boundaries** (`docs/ACCESS-CONTROL.md` §5.4, DEC-18): an edge is written at
+  both ends; derived effects and spawns are the engine's — authorized where they were
+  defined, never re-checked per firing; a cascade may take edges touching the outside,
+  never an outside node's own data; a revoke applies to the next sequenced command.
+- **Naming an uncovered node is `FORBIDDEN` + hint, never an empty answer**; cursors,
+  snapshots and watches are filtered to the covered nodes; time travel is authorized
+  with today's grants.
+- **Every decision is journaled** (SPEC-03 §9.12a): an `AUTHZ` record per authorized
+  command in its unit, a deny as a unit of one, none for a trusted subject; replay
+  skips it and the digest ignores it.
+
 ## 7. Time and epochs [S]
 
 - The **timer wheel is the only clock**; wall-clock never enters a predicate or a stored

@@ -1,10 +1,11 @@
 # Access control — the grant model
 
-> **Status: proposal for the architect pair (T-323, 2026-11-30).** Written on the
-> T-317 → T-318 re-read (BACKLOG SQ-57, SQ-21). §1–§2 are facts; §4–§8 are the
-> research; **§9 lists the decisions** — nothing in them is implemented until the
-> owner decides. Contract: SPEC-01 §11, §14; SPEC-02 §4, §7, §8, §9; MANIFEST P9;
-> ARCHITECTURE §9. When decided, the reading moves into `docs/MODEL.md`.
+> **Status: DECIDED 2026-12-01 (owner: "Approved" on D1–D9).** Written on the
+> T-317 → T-318 re-read (BACKLOG SQ-57, SQ-21) as a proposal; §9's nine decisions are
+> now SPEC-01 §19 DEC-16–18, SPEC-02 §12.18 and SPEC-03 §9.12a, and the reading is in
+> `docs/MODEL.md` §6a. §5 is the model as decided; §6 is its case table, every row a
+> test of T-318's authorization half. Contract: SPEC-01 §11, §14; SPEC-02 §4, §7, §8,
+> §9; MANIFEST P9; ARCHITECTURE §9.
 
 The owner's ask (2026-11-30): "something similar with grant on graph / subgraph (like
 grant on table) … it should be simple but care about every case", because the
@@ -307,9 +308,10 @@ the named resource. Every row is a test in T-318.
 - Mutation checks: drop the ancestor walk's "or below" (a child grant must stop
   covering grandchildren), drop one end of the `LINK` check, skip the ceiling.
 
-## 9. Decisions for the owner
+## 9. The decisions — approved 2026-12-01
 
-Each is a DEC in SPEC-01 §19 (D1, D2, D3, D5) or SPEC-03 §6 (D6) once decided.
+Each is now a DEC: SPEC-01 §19 DEC-16 (D1), DEC-17 (D2, D9), DEC-18 (D3, D5);
+SPEC-02 §12.18 (D4, D7, D8); SPEC-03 §9.12a (D6). The recommendations as approved:
 
 | # | Decision | Recommendation |
 |---|---|---|

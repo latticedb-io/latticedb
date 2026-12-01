@@ -85,7 +85,7 @@ plus a `.checkpoint` — from memory).
 | 21 | SQ-26 | T-316 | when checkpoints and merges run | DECIDED 2026-11-29 — SPEC-03 §9.13: explicit + `storage.checkpoint_journal_bytes`, synchronous; kernel limits = config in the six existing groups (T-316) |
 | 22 | SQ-25 | T-316 | zstd ON in spec, OFF in build | DECIDED 2026-11-29 — SPEC-03 §9.14: ON as the spec says, implemented INSIDE T-316 (owner) — size threshold, temporal chain, config level |
 | 23 | SQ-22 | T-316, T-319 | who creates subjects and verifiers | DECIDED 2026-11-29 — SPEC-02 §12.15: CLI `user …` writes a TOML secrets file; the PostgreSQL / RFC 5802 verifier string (T-316) |
-| 24 | SQ-21 | T-318 | logging facility DELIVERED (ARCH §12.1); allow/deny journal record still open | logging DELIVERED; AUTHZ record still open |
+| 24 | SQ-21 | T-318 | logging facility DELIVERED (ARCH §12.1); allow/deny journal record still open | DECIDED 2026-12-01 — SPEC-03 §9.12a: `AUTHZ` record kind 15; allow in the unit, deny as a unit, trusted subjects write none |
 | 25 | SQ-31 | T-316 | CLI command set and output | DECIDED 2026-11-29 — SPEC-02 §12.16: verbs = the §7–§10 registry + schema + bundles + ops; aligned text, `--format json`; a script mode with no control flow |
 | 26 | SQ-07 | T-316, T-319 | Host → Database has no task | DECIDED 2026-11-29 — MANIFEST §10 + ARCH §4: new task T-322 (Host database registry) BEFORE T-316; T-319 depends on it |
 | 27 | SQ-32 | T-319 | tag and record registries only in code | write into the specs by DEC |
@@ -110,7 +110,7 @@ plus a `.checkpoint` — from memory).
 | 46 | SQ-55 | T-316 | the CLI's textual grammar (value literals, rows, schema-op lines) has no definition | DECIDED 2026-11-29, with SQ-31 — type-directed literals resolved against the catalog; one code-owned parser, golden-tested (SPEC-02 §12.16) |
 | 49 | SQ-56 | T-316 review | `schema plan` numbers planned steps, a set is two — not file lines | RECORDED 2026-11-30 — recommendation (a): keep, documented in `docs/CLI.md` |
 | 50 | SQ-25 | T-316 review | the §9.14 readings — "temporal" = a Timestamp / Duration attribute; bool has no frame stage | CONFIRMED by the owner 2026-11-30 |
-| 51 | SQ-57 | T-318 | the grant model over the containment tree — graph, subtree, node — and its edge cases are not written down | PAPER WRITTEN 2026-11-30 — `docs/ACCESS-CONTROL.md`: subtree-covering grants recommended; decisions D1–D9 (§9) await the owner, then T-318's authorization half |
+| 51 | SQ-57 | T-318 | the grant model over the containment tree — graph, subtree, node — and its edge cases are not written down | DECIDED 2026-12-01 (owner: "Approved") — SPEC-01 DEC-16/17/18, SPEC-02 §12.18, SPEC-03 §9.12a; `docs/MODEL.md` §6a; implement in T-318's authorization half |
 | 52 | SQ-58 | T-317 review | no op edits a set's members, and no command deletes a cell — so an attribute that ever joined a set can never be removed | DECIDED 2026-11-30 — SPEC-01 §19 DEC-15: a schema update never deletes data; (a) for v1; v2 lifecycle ED-41 |
 | 53 | SQ-59 | T-317 review | SGT-13.1 names a code the §7 registry does not have (`NON_MONOTONE_PREDICATE`) | DECIDED 2026-11-30 — SPEC-01 §19 DEC-14; the row is corrected in place |
 | 47 | ED-36 | T-501 | the whole host config is parsed and read by nothing; three `storage` keys can have no effect in v1 | RECORDED 2026-11-29 — T-316 wires the kernel limits; the rest lands with its task |
