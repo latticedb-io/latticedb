@@ -129,6 +129,7 @@ plus a `.checkpoint` — from memory).
 | 65 | ED-45 | T-319 | watch fan-out resolves `readable_nodes` per session per unit | RECORDED 2026-12-01 — measure at T-320 (WPT-9.3) |
 | 66 | ED-46 | T-319 | `EVENT` carries no `delta` | RECORDED 2026-12-01 — `event_delta 0x0078` reserved by SPEC-02 §12.23; T-406 |
 | 67 | ED-47 | T-319 | `LINK`'s params: `AUX 0x0034` in the listener, a byte of `EDGE_ID` in the wire crate's decoder | FIXED in T-319 (SPEC-02 §12.22: `AUX 0x0034`, the decoder re-pointed) |
+| 68 | ED-48 | CI | the workflow file was never parsed by anything local — the tag job's YAML scalar was invalid for two days (found by the owner 2026-12-01) | FIXED — the job runs `cargo run … -- release --verify-tag`; `latticedb` ci_workflow parses the file and `sh -n`s every `run` |
 
 
 **SQ-01 · RemoveAttribute op missing from the §16 registry · found T-209 ·
@@ -1539,3 +1540,5 @@ project now reaches `running` on time).
 **BL-04 · Identity translation by a pooler token · v1.x · architect pair, 2026-12-01 (SQ-38 (c), the owner: "don't forget it").** The pooler authenticates upstream with a token that carries the client's identity, so it can pool connections across clients without holding anyone's credential. Needs a new auth method in §4's registry and a token format; until then the pooler is the churn absorber of SPEC-02 §12.28. Open when a second pooler consumer or a churn measurement asks for cross-client pooling.
 
 **BL-05 · A Kotlin DSL for the SDK · v1.x · architect pair, 2026-12-01 (SQ-40).** The SDK ships typed commands and suspend calls (T-311); a builder DSL on top of them is a later ergonomics layer, designed with the SDK's first users.
+
+**ED-48 · The CI workflow was never parsed by anything local · found by the owner 2026-12-01 (GitHub: "Invalid workflow file") · FIXED the same day.** The `release-tag` job (58fd7d4, 2026-11-30) ran the binary through `cargo metadata` in a single-quoted YAML `run:` scalar that held single quotes of its own (`['target_directory']`): the scalar ended early and the file has been invalid since — every push red before any job started. Nothing local parses the file: the release check's tests cover the library, not the workflow. Fixed twice: the job is now `cargo run --release -p latticedb -- release --verify-tag "${GITHUB_REF_NAME}"` (no path lookup, no quoting), and `latticedb` ci_workflow parses `.github/workflows/ci.yml` with `yaml-rust2` and runs `sh -n` over every `run` step — the testing law applies to the workflow as to any other code (MODEL §11).

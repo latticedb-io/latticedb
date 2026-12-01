@@ -42,6 +42,8 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p latticedb
+      # `cargo run` builds and runs the binary: no path to the target
+      # directory, no quoting to get wrong. (ci_workflow parses this file and
+      # checks every `run` with `sh -n`.)
       - name: latticedb release --verify-tag
-        run: '"$(cargo metadata --format-version 1 --no-deps | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")/release/latticedb" release --verify-tag "${GITHUB_REF_NAME}"'
+        run: cargo run --release -p latticedb -- release --verify-tag "${GITHUB_REF_NAME}"
