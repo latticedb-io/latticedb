@@ -109,6 +109,10 @@ and, where a contract decision is involved, its DEC.
 - **Reading a node with many cells was quadratic** (ED-43): the column reader merged
   a node's staged cells with a linear search per cell. One node with 70 000 staged
   cells took 12.6 s to load; it now takes milliseconds.
+- **PROXY v2 headers from a standard load balancer are accepted** (SPEC-02 §12.20,
+  SQ-05): the parser read the header's length little-endian and refused every
+  standard sender. Upstream byte order now; TLV extensions are skipped; `LOCAL`
+  health-check connections are accepted.
 - **Corruption and self-healing** (SPEC-03 §8, T-506). A part whose bytes do not
   verify is rebuilt from the journal when the database opens — transparently, logged
   as `storage.part_rebuilt`, every read correct. A damaged MANIFEST falls back to the

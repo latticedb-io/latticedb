@@ -77,7 +77,7 @@ plus a `.checkpoint` — from memory).
 | 13 | SQ-42 | T-313 review | lineage of codes / ids not in the specs | DECIDED — SPEC-03 §9.11 |
 | 14 | SQ-28 | T-313 review | cascade delete vs outside edges and refs | DECIDED — SPEC-02 §12.10 |
 | 15 | SQ-29 | T-319 | one explicit txn per database, optimistic commit | DECIDED — SPEC-02 §12.10 |
-| 16 | SQ-30 | T-319 | watch buffer drops oldest vs "never drops" | per-subscriber credit-bounded queues |
+| 16 | SQ-30 | T-319 | watch buffer drops oldest vs "never drops" | DECIDED 2026-12-01 — SPEC-02 §12.21: per-subscriber queues bounded by credit; the kernel buffer is the resume cache |
 | 17 | SQ-13 | T-315 | `shared_key` cursor parameters | DECIDED — SPEC-02 §12.12 |
 | 18 | SQ-33 | T-319, T-406 | Arrow schemas, `order`, `window` undefined | DECIDED — SPEC-02 §12.13: one `(node_id, k)` order, no `order` field in v1, `window` = largest page / `budget` = per-fetch allowance, Arrow field table |
 | 19 | SQ-12 | T-315, SQ-43 | engine holds every cell in memory | decided by SQ-43 targets |
@@ -89,10 +89,10 @@ plus a `.checkpoint` — from memory).
 | 25 | SQ-31 | T-316 | CLI command set and output | DECIDED 2026-11-29 — SPEC-02 §12.16: verbs = the §7–§10 registry + schema + bundles + ops; aligned text, `--format json`; a script mode with no control flow |
 | 26 | SQ-07 | T-316, T-319 | Host → Database has no task | DECIDED 2026-11-29 — MANIFEST §10 + ARCH §4: new task T-322 (Host database registry) BEFORE T-316; T-319 depends on it |
 | 27 | SQ-32 | T-319 | tag and record registries only in code | write into the specs by DEC |
-| 28 | SQ-04 | T-319 | control-frame wire contract unpinned | DEC in SPEC-02 §12 |
+| 28 | SQ-04 | T-319 | control-frame wire contract unpinned | DECIDED 2026-12-01 — SPEC-02 §12.19: the frame-type and control TLV registry, WINDOW_UPDATE, READY's session_secret, ERROR with a code for every refusal, TXN_BEGIN answered, TLV ping, HELLO's database |
 | 29 | SQ-10 | T-317 | no code for a state-locked write | DECIDED 2026-11-30 — SPEC-02 §12.17: `FORBIDDEN` + hint, no new code; one code per kind of failure |
 | 30 | SQ-11 | T-319 | `CURSOR_EXPIRED` has no code | DECIDED — SPEC-02 §12.11 |
-| 31 | SQ-05 | T-319 | PROXY v2 length read little-endian | upstream network order |
+| 31 | SQ-05 | T-319 | PROXY v2 length read little-endian | DECIDED 2026-12-01 — SPEC-02 §12.20: upstream byte order; FIXED in the parser (TLV tail skipped, LOCAL accepted) |
 | 32 | SQ-34 | T-402 | TLS design | rustls, pin frame + config |
 | 33 | SQ-35 | T-401 | admin gRPC has no proto | design together |
 | 34 | SQ-36 | T-312 | `schema_read` has no source | wire `SCHEMA_READ` |
@@ -118,7 +118,7 @@ plus a `.checkpoint` — from memory).
 | 54 | SQ-60 | T-324 | engine-fired transitions execute no effects — state motion only | DECIDED 2026-11-30 — SPEC-01 §19 DEC-11; IMPLEMENTED in T-324 the same day |
 | 55 | SQ-61 | T-318 | a GUARD edge's `lag_ms` / `deadline_ms` / `predicate` have no kernel surface | DECIDED 2026-11-30 — SPEC-01 §19 DEC-13; IMPLEMENTED in T-325 the same day |
 | 56 | ED-38 | T-317 review | three defects on the engine's timer path, hidden while journal time never moved | FIXED in T-317 |
-| 61 | SQ-63 | T-506 follow-up | damage in the journal BEFORE the last snapshot: the rebuild-from-snapshot cannot restore the prefix's machine-local facts, and the journal cannot start above LSN 1 | RECORDED 2026-11-30 — refused with a message naming it; the owner decides the horizon (ED-16) and the durable home (ED-15) |
+| 61 | SQ-63 | T-507 | damage in the journal BEFORE the last snapshot: the rebuild-from-snapshot cannot restore the prefix's machine-local facts, and the journal cannot start above LSN 1 | DECIDED 2026-12-01 — SPEC-03 §9.12b: a `machine.v<N>` sidecar at every checkpoint (option (b)); the horizon (ED-16) is re-studied on the M5 evidence; implement T-507 |
 | 60 | ED-42 | T-318 | `children_state` was never re-read; a parent's `Enabled` flips were never announced; a child was accepted in a foreign graph | FIXED in T-318 (2026-11-30) — the half that waits on nothing |
 | 57 | ED-39 | T-317 review | a guard on a τ with a lag poisoned the kernel; a lag elapsing was no evaluation point | FIXED in T-317 (SPEC-01 §19 DEC-12) |
 | 58 | ED-40 | T-318 | two GUARD edges with the same σ between one source and target — only the first is ever fired | FIXED in T-325 — every matching edge is evaluated, each with its own lag |

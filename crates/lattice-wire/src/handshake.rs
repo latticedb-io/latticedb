@@ -140,20 +140,35 @@ pub fn looks_like_proxy_v2(first_bytes: &[u8]) -> bool {
     first_bytes.len() >= 12 && &first_bytes[..12] == PROXY_V2_SIGNATURE
 }
 
-/// PROXY v2 header parse (minimal: v2 protocol, INET stream, 16-byte IPv4/36
-/// IPv6 address, no extensions). Returns the peer address string.
-/// `header` = the full header AFTER the 12-byte signature.
+/// PROXY v2 header parse (v2 protocol, INET / INET6 stream; TLVs after the
+/// address block are skipped; LOCAL health checks are accepted). Returns the
+/// peer address string — `local` for a LOCAL connection, which carries no
+/// address. `header` = the full header AFTER the 12-byte signature.
+///
+/// The header is an EXTERNAL protocol (haproxy.org `proxy-protocol.txt`):
+/// its 16-bit length is in NETWORK byte order — the one place on the socket
+/// where "little-endian everywhere" does not apply (SPEC-02 §12.20).
 pub fn parse_proxy_v2_header(header: &[u8]) -> Result<String, HandshakeError> {
     if header.len() < 4 {
         return Err(HandshakeError::ProxyV2Malformed {
             reason: "header truncated".into(),
         });
     }
-    // byte 0: version (high nibble) + command (low nibble); v2 PROXY = 0x21.
-    if header[0] != 0x21 {
-        return Err(HandshakeError::ProxyV2Malformed {
-            reason: format!("version/command byte {:#04x} (want 0x21)", header[0]),
-        });
+    // byte 0: version (high nibble) + command (low nibble); v2 PROXY = 0x21,
+    // v2 LOCAL = 0x20 (a health check: no addresses follow).
+    let local = match header[0] {
+        0x21 => false,
+        0x20 => true,
+        other => {
+            return Err(HandshakeError::ProxyV2Malformed {
+                reason: format!("version/command byte {other:#04x} (want 0x21 or 0x20)"),
+            });
+        }
+    };
+    if local {
+        // A health-check connection: no addresses follow; the declared
+        // length covers only TLVs, which are skipped with the header.
+        return Ok(String::from("local"));
     }
     // byte 1: address family + protocol; INET(0x1)/INET6(0x2) stream(0x1).
     let family = header[1] >> 4;
@@ -167,12 +182,14 @@ pub fn parse_proxy_v2_header(header: &[u8]) -> Result<String, HandshakeError> {
         }
     };
     // PROXY v2: length covers src_addr + dst_addr + src_port + dst_port.
-    let declared = u16::from_le_bytes(le_bytes(&header[2..4])) as usize;
+    // The length is network byte order (upstream §2.2), and it covers the
+    // address block AND any TLV extensions after it.
+    let declared = u16::from_be_bytes(le_bytes(&header[2..4])) as usize;
     let expected_len = addr_len * 2 + 4; // both families: two 2-byte ports
-    if declared != expected_len {
+    if declared < expected_len {
         return Err(HandshakeError::ProxyV2Malformed {
             reason: format!(
-                "address length {declared} wrong for family {family:#x} (want {expected_len})"
+                "address length {declared} too short for family {family:#x} (want at least {expected_len})"
             ),
         });
     }
@@ -186,7 +203,8 @@ pub fn parse_proxy_v2_header(header: &[u8]) -> Result<String, HandshakeError> {
     // addresses (bytes 8..10 for INET, 20..22 for INET6).
     let addr = &header[4..4 + addr_len];
     // Layout: src_addr(addr_len) + dst_addr(addr_len) + ports(4) — the
-    // peer port sits after BOTH addresses.
+    // peer port sits after BOTH addresses; TLVs, if any, follow and are
+    // skipped (consumed with the header).
     let port_off = 4 + addr_len * 2;
     let port = u16::from_be_bytes(le_bytes(&header[port_off..port_off + 2]));
     Ok(match family {
@@ -218,7 +236,8 @@ pub fn strip_proxy_v2(stream_head: &[u8]) -> Result<(String, usize), HandshakeEr
     }
     let peer = parse_proxy_v2_header(&stream_head[12..])?;
     // total consumed = signature(12) + 4 + declared length
-    let declared = u16::from_le_bytes(le_bytes(&stream_head[14..16])) as usize;
+    // Network byte order — the external protocol's (SPEC-02 §12.20).
+    let declared = u16::from_be_bytes(le_bytes(&stream_head[14..16])) as usize;
     Ok((peer, 12 + 4 + declared))
 }
 

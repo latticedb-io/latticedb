@@ -110,7 +110,7 @@ fn wpt_3_4_proxy_passthrough_semantics() {
     let mut stream: Vec<u8> = lattice_wire::handshake::PROXY_V2_SIGNATURE.to_vec();
     stream.push(0x21); // v2, PROXY command
     stream.push(0x11); // INET, stream
-    stream.extend_from_slice(&12u16.to_le_bytes()); // addr+ports length (4+4+2+2)
+    stream.extend_from_slice(&12u16.to_be_bytes()); // addr+ports length, NETWORK order
     stream.extend_from_slice(&[192, 168, 1, 42]); // source IPv4
     stream.extend_from_slice(&[10, 0, 0, 1]); // dest IPv4
     stream.extend_from_slice(&8443u16.to_be_bytes()); // src port
@@ -136,7 +136,7 @@ fn wpt_3_4_proxy_passthrough_semantics() {
     let mut v6: Vec<u8> = lattice_wire::handshake::PROXY_V2_SIGNATURE.to_vec();
     v6.push(0x21);
     v6.push(0x21); // INET6, stream
-    v6.extend_from_slice(&36u16.to_le_bytes());
+    v6.extend_from_slice(&36u16.to_be_bytes());
     for i in 0..16u8 {
         v6.push(i + 1); // source IPv6
     }
@@ -154,12 +154,68 @@ fn wpt_3_4_proxy_passthrough_semantics() {
 
     // Malformed: wrong version byte → ProxyV2Malformed.
     let mut bad = lattice_wire::handshake::PROXY_V2_SIGNATURE.to_vec();
-    bad.push(0x20); // v2 command 0 — invalid for this parse (want 0x21)
+    bad.push(0x31); // v3 — no such version (want 0x21 or 0x20)
     bad.push(0x11);
-    bad.extend_from_slice(&8u16.to_le_bytes());
+    bad.extend_from_slice(&8u16.to_be_bytes());
     bad.extend_from_slice(&[0u8; 8]);
     assert!(matches!(
         strip_proxy_v2(&bad),
+        Err(HandshakeError::ProxyV2Malformed { .. })
+    ));
+}
+
+/// SPEC-02 §12.20 (BACKLOG SQ-05): the PROXY header is an external protocol —
+/// its length is in network byte order. Before the decision the parser read it
+/// little-endian and refused every standard sender (`00 0C` read as 3072).
+#[test]
+fn the_proxy_header_follows_the_upstream_byte_order() {
+    let mut stream: Vec<u8> = lattice_wire::handshake::PROXY_V2_SIGNATURE.to_vec();
+    stream.push(0x21);
+    stream.push(0x11);
+    stream.extend_from_slice(&[0x00, 0x0C]); // 12 in network order, as a standard LB sends it
+    stream.extend_from_slice(&[203, 0, 113, 9]);
+    stream.extend_from_slice(&[10, 0, 0, 2]);
+    stream.extend_from_slice(&[0x20, 0xFB]); // 8443
+    stream.extend_from_slice(&[0x15, 0xB3]); // 5555
+    let (peer, consumed) = strip_proxy_v2(&stream).expect("a standard sender parses");
+    assert_eq!(peer, "203.0.113.9:8443");
+    assert_eq!(consumed, 12 + 4 + 12);
+
+    // TLV extensions after the address block are part of the declared length
+    // and are consumed with the header, never seen by the frame handlers.
+    let mut with_tlvs = stream.clone();
+    with_tlvs.truncate(12 + 4 + 12);
+    with_tlvs[14..16].copy_from_slice(&18u16.to_be_bytes()); // 12 + 6 bytes of TLVs
+    with_tlvs.extend_from_slice(&[0x01, 0x00, 0x00, 0x02, 0xAB, 0xCD]); // PP2_TYPE_ALPN-ish, skipped
+    with_tlvs.extend_from_slice(&[0xDE, 0xAD]);
+    let (peer, consumed) = strip_proxy_v2(&with_tlvs).expect("TLVs are skipped");
+    assert_eq!(peer, "203.0.113.9:8443");
+    assert_eq!(
+        consumed,
+        12 + 4 + 18,
+        "the TLV tail is consumed with the header"
+    );
+    assert_eq!(
+        &with_tlvs[consumed..],
+        &[0xDE, 0xAD],
+        "HELLO starts after it"
+    );
+
+    // A LOCAL health check (command 0x20) is accepted and reports no address.
+    let mut local: Vec<u8> = lattice_wire::handshake::PROXY_V2_SIGNATURE.to_vec();
+    local.push(0x20);
+    local.push(0x00);
+    local.extend_from_slice(&0u16.to_be_bytes());
+    let (peer, consumed) = strip_proxy_v2(&local).expect("LOCAL is accepted");
+    assert_eq!(peer, "local");
+    assert_eq!(consumed, 12 + 4);
+
+    // A length too short for the family is still refused.
+    let mut short = stream.clone();
+    short.truncate(12 + 4 + 12);
+    short[14..16].copy_from_slice(&8u16.to_be_bytes());
+    assert!(matches!(
+        strip_proxy_v2(&short),
         Err(HandshakeError::ProxyV2Malformed { .. })
     ));
 }

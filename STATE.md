@@ -157,8 +157,11 @@ entry + the owning spec + `docs/MODEL.md`.
   fifteen mutations killed.
 - **Stopped here (2026-12-01)**: everything decided is done — T-317, T-318, T-321,
   T-323, T-324, T-325, T-502, T-506 (all in review), T-319's release check.
-  Waiting on the owner: SQ-04 / SQ-05 / SQ-30 / SQ-32 for T-319's listeners (then
-  M4); SQ-63 / ED-15 / ED-16 (one decision). 493 workspace tests green. Also
+  DECIDED 2026-12-01: SQ-04 → SPEC-02 §12.19 (the control-plane contract),
+  SQ-05 → §12.20 (PROXY v2 upstream byte order — parser FIXED, `lattice-wire`
+  71 tests), SQ-30 → §12.21 (credit-bounded subscriber queues), SQ-63 → SPEC-03
+  §9.12b (a `machine.v<N>` sidecar — T-507, opened). Still the owner's: SQ-32.
+  Next: T-507, then T-319. 493 workspace tests green. Also
   pending (T-318 follow-up): the override NAME validated at schema commit (today:
   refused when a part is written — ED-09).
    Then **T-323 access-control research** (owner request 2026-11-30; BACKLOG SQ-57 has
