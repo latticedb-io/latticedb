@@ -423,7 +423,11 @@ checkpoint makes a stream seek again.
   before any exchange.
 - **[D] The policy table's `source`** is the UDS socket's path for a local
   connection and the peer's IP (no port) for TCP — the address a rule can name;
-  the cooldown is per source.
+  the cooldown is per source — and it ends: `auth.failure_cooldown_ms` after
+  `auth.failure_threshold` consecutive failures, then the source starts over.
+- **[S] The identity map** (SPEC-02 §12.29): `[uds]` keys are a uid (every
+  process of that user) or a `uid:pid` (that process; it wins), `[certs]`
+  keys a certificate's CN or SAN URI; values are subjects.
 - **[D] The frame bound is checked on the header**: an over-bound frame is
   refused `FRAME_TOO_LARGE` without reading its body; a truncated body ends the
   connection, and the journal keeps exactly what was committed before.

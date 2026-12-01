@@ -18,11 +18,13 @@ cursor_window_rows = 4194304
 cursor_window_bytes = 67108864
 listen_uds = "latticedb.sock"   # relative to the Host directory
 listen_tcp = ""                    # empty = no TCP listener
+kernel_queue_bound = 512        # requests waiting for one database's kernel thread
 session_target = 512              # SPEC-02 §12.26: above 4096 a runtime is needed
 
 [auth]
 policy_table_path = "policies.toml"
 verifier_path = "secrets.toml"
+failure_threshold = 5               # SPEC-02 §4
 failure_cooldown_ms = 10000
 identity_map_path = "identity.toml"
 

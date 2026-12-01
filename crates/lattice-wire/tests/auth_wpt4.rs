@@ -9,6 +9,7 @@
 
 use lattice_wire::auth::{AuthEngine, AuthError, AuthMethod, PolicyRule, PolicyTable, TlsState};
 use lattice_wire::scram::{DEFAULT_ITERATIONS, ScramVerifier};
+use std::sync::Arc;
 
 fn policy() -> PolicyTable {
     PolicyTable {
@@ -519,4 +520,110 @@ fn scram_policy_matches_the_connections_tls_state() {
     let mut none = engine(TlsState::None);
     none.authenticate_scram("tcp", "db", "10.0.0.1:5", TlsState::None, &first, None)
         .expect("a none rule admits plaintext");
+}
+
+/// ED-44: a cooldown lasts `failure_cooldown_ms` on the engine's clock and
+/// then ends — the source starts over, its failure count with it.
+#[test]
+fn a_cooldown_lasts_its_configured_time_and_then_the_source_starts_over() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let now = Arc::new(AtomicU64::new(1_000));
+    let mut engine = AuthEngine::new(policy());
+    engine.set_verifier("alice", "correct");
+    engine.nonce_fn = test_nonce;
+    engine.failure_cooldown_ms = 10_000;
+    let clock = {
+        let now = Arc::clone(&now);
+        Arc::new(move || now.load(Ordering::Relaxed))
+    };
+    engine.now_ms = clock;
+    let source = "10.8.8.8:5";
+    type Step = (String, lattice_wire::scram::ScramServer, TestClient);
+    fn step(engine: &mut AuthEngine, source: &str, password: &str) -> Result<Step, AuthError> {
+        let mut client = TestClient::new("alice", password);
+        engine
+            .authenticate_scram(
+                "tcp",
+                "db",
+                source,
+                TlsState::Any,
+                &client.client_first(),
+                None,
+            )
+            .map(|(server_first, server)| (server_first, server, client))
+    }
+    fn complete(engine: &mut AuthEngine, source: &str, step: Step) -> Result<(), AuthError> {
+        engine
+            .complete_scram(
+                "tcp",
+                "db",
+                source,
+                TlsState::Any,
+                &step.1,
+                &step.2.client_final(&step.0),
+            )
+            .map(|_| ())
+    }
+    fn wrong(engine: &mut AuthEngine, source: &str) {
+        let taken = step(engine, source, "wrong").expect("step 1 runs");
+        let outcome = complete(engine, source, taken);
+        assert!(matches!(outcome, Err(AuthError::AuthFailed)), "{outcome:?}");
+    }
+
+    // Five failures: the source cools down for exactly ten seconds.
+    for _ in 0..5 {
+        wrong(&mut engine, source);
+    }
+    assert!(matches!(
+        step(&mut engine, source, "correct").err(),
+        Some(AuthError::CooldownActive)
+    ));
+    now.store(1_000 + 9_999, Ordering::Relaxed);
+    assert!(matches!(
+        step(&mut engine, source, "correct").err(),
+        Some(AuthError::CooldownActive)
+    ));
+    now.store(1_000 + 10_000, Ordering::Relaxed);
+    // The source starts over: one failure — with no success in between to
+    // clear the count — does not cool it down again.
+    wrong(&mut engine, source);
+    let taken = step(&mut engine, source, "correct").expect("no new cooldown from one failure");
+    complete(&mut engine, source, taken).expect("and the right password is admitted");
+}
+
+/// The UDS map names a user's processes by uid alone, or the exact process
+/// by `uid:pid` — the exact entry wins.
+#[test]
+fn uds_entries_by_uid_name_every_process_of_that_user() {
+    let mut engine = AuthEngine::new(PolicyTable {
+        rules: vec![PolicyRule {
+            listener: "uds".into(),
+            database: "any".into(),
+            subject_pattern: "*".into(),
+            source: "any".into(),
+            tls_state: TlsState::Any,
+            method: AuthMethod::UdsPeer,
+            scope_bound: vec!["read_subtree".into()],
+        }],
+    });
+    engine.uds_map.insert("1000".into(), "alice".into());
+    engine.uds_map.insert("1000:4242".into(), "carol".into());
+    engine.uds_map.insert("1001:7".into(), "bob".into());
+    let mut subject = |uid: u32, pid: u32| {
+        engine
+            .authenticate_uds("uds", "db", "/run/latticedb.sock", uid, pid)
+            .map(|d| d.subject)
+    };
+    assert_eq!(subject(1000, 9999).as_deref(), Ok("alice"));
+    assert_eq!(
+        subject(1000, 4242).as_deref(),
+        Ok("carol"),
+        "the exact process wins"
+    );
+    assert_eq!(subject(1001, 7).as_deref(), Ok("bob"));
+    assert!(
+        subject(1001, 8).is_err(),
+        "another process of bob's is not bob"
+    );
+    assert!(subject(1002, 7).is_err(), "an unmapped user is refused");
 }

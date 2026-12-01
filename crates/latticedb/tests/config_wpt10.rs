@@ -13,9 +13,37 @@ use latticedb::config::{
 };
 use latticedb::logging::{LogDest, LogFormat as SinkFormat, Rotation};
 
+/// Every scalar parameter of the tree, as `section.key`, from the serialized
+/// config itself.
+fn toml_keys(config: &HostConfig) -> Vec<String> {
+    fn walk(value: &toml::Value, prefix: &str, out: &mut Vec<String>) {
+        let toml::Value::Table(table) = value else {
+            out.push(prefix.to_string());
+            return;
+        };
+        for (key, value) in table {
+            let path = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            walk(value, &path, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(
+        &toml::Value::try_from(config).expect("the config serializes"),
+        "",
+        &mut out,
+    );
+    out.sort();
+    out
+}
+
 /// The inventory: every scalar parameter of the tree, by section. The reload
-/// test asserts that hot ∪ restart covers exactly these.
-const INVENTORY: usize = 56;
+/// test asserts that hot ∪ restart covers exactly these — and that the count
+/// is the serialized tree's.
+const INVENTORY: usize = 58;
 
 /// Inventory: legal-extreme config, every field at its clamp minimum.
 /// MUST differ from [`extremes_max`] in every field (reload completeness).
@@ -36,11 +64,13 @@ fn extremes_min() -> HostConfig {
             listen_uds: "min.sock".into(),
             listen_tcp: String::new(),
             session_target: 1,
+            kernel_queue_bound: 1,
         },
         auth: latticedb::config::AuthConfig {
             policy_table_path: "min-policies.toml".into(),
             verifier_path: "min-secrets.toml".into(),
             failure_cooldown_ms: 0,
+            failure_threshold: 1,
             identity_map_path: "min-identity.toml".into(),
         },
         engine: latticedb::config::EngineConfig {
@@ -114,11 +144,13 @@ fn extremes_max() -> HostConfig {
             listen_uds: "max.sock".into(),
             listen_tcp: "127.0.0.1:65535".into(),
             session_target: 1_048_576,
+            kernel_queue_bound: 1_048_576,
         },
         auth: latticedb::config::AuthConfig {
             policy_table_path: "max-policies.toml".into(),
             verifier_path: "max-secrets.toml".into(),
             failure_cooldown_ms: 3_600_000,
+            failure_threshold: 1000,
             identity_map_path: "max-identity.toml".into(),
         },
         engine: latticedb::config::EngineConfig {
@@ -321,7 +353,7 @@ fn wpt_10_3_legal_extremes_roundtrip() {
 /// WPT-10.6 (config level): reload applies the documented safe class live
 /// (keepalive, cooldown, credit caps, metrics, log level, trace threshold);
 /// `max_frame` and everything else is restart-required and untouched until
-/// restart. Completeness: with all 56 parameters differing, every one is
+/// restart. Completeness: with all 58 parameters differing, every one is
 /// classified exactly once (hot ∪ restart = the full tree, no drift).
 #[test]
 fn wpt_10_6_hot_reload_classes() {
@@ -348,11 +380,6 @@ fn wpt_10_6_hot_reload_classes() {
         outcome.applied, applied_expected,
         "safe class applied, in field order"
     );
-    assert_eq!(
-        outcome.restart_required.len(),
-        INVENTORY - 8,
-        "all restart-required keys listed (everything but the 8 hot keys)"
-    );
 
     // Live config: hot fields now equal `next`; restart-required unchanged.
     assert_eq!(live.network.credit_frames, next.network.credit_frames);
@@ -376,16 +403,25 @@ fn wpt_10_6_hot_reload_classes() {
     );
 
     // Completeness / anti-drift: hot ∪ restart covers every parameter once
-    // (inventory: network 14 + auth 4 + engine 6 + storage 15 + resources 11 +
-    // observability 6 = 56).
+    // — against the tree itself, serialized: the inventory cannot drift from
+    // the struct (2026-12-01: two parameters were added and the hand-kept
+    // count had to be corrected twice in one afternoon).
     let mut all = outcome.applied.clone();
     all.extend(outcome.restart_required.iter().cloned());
     all.sort();
     all.dedup();
+    let tree = toml_keys(&next);
+    assert_eq!(tree.len(), INVENTORY, "the inventory is the tree");
     assert_eq!(
-        all.len(),
-        INVENTORY,
-        "every parameter classified exactly once"
+        all,
+        tree,
+        "every parameter classified exactly once: {:?}",
+        tree.iter().filter(|k| !all.contains(k)).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        outcome.restart_required.len(),
+        INVENTORY - 8,
+        "all restart-required keys listed (everything but the 8 hot keys)"
     );
     for key in [
         "network.cursor_window_rows",
@@ -393,6 +429,8 @@ fn wpt_10_6_hot_reload_classes() {
         "network.listen_uds",
         "network.listen_tcp",
         "network.session_target",
+        "network.kernel_queue_bound",
+        "auth.failure_threshold",
         "engine.watch_buffer_events",
         "engine.node_read_preview_cells",
         "storage.journal_max_segment_bytes",
@@ -587,5 +625,40 @@ fn listener_parameters_are_strict_and_the_profiles_carry_the_targets() {
         let cfg = load_profile(profile).expect("profile");
         assert_eq!(cfg.network.session_target, target, "{profile}");
         assert!(!cfg.network.listen_uds.is_empty(), "{profile}");
+    }
+}
+
+/// The identity map (SPEC-02 §4, the pg_ident pattern): strict — a `[uds]`
+/// key is a uid or a `uid:pid`, an empty subject is refused, an unknown
+/// table is refused; each refusal names the file.
+#[test]
+fn the_identity_map_is_strict() {
+    use latticedb::config::IdentityMap;
+    let ok = IdentityMap::parse(
+        "[uds]\n\"1000\" = \"alice\"\n\"1001:4242\" = \"bob\"\n[certs]\n\"alice\" = \"svc_alice\"\n",
+    )
+    .expect("a well-formed map");
+    assert_eq!(ok.uds.get("1000").map(String::as_str), Some("alice"));
+    assert_eq!(ok.uds.get("1001:4242").map(String::as_str), Some("bob"));
+    assert_eq!(ok.certs.get("alice").map(String::as_str), Some("svc_alice"));
+    assert_eq!(
+        IdentityMap::parse("").expect("an empty map"),
+        IdentityMap::default()
+    );
+
+    for (text, needle) in [
+        ("[uds]\n\"alice\" = \"svc\"\n", "uid"),
+        ("[uds]\n\"1000:\" = \"svc\"\n", "uid"),
+        ("[uds]\n\"1000:1:2\" = \"svc\"\n", "uid"),
+        ("[uds]\n\"1000\" = \"\"\n", "identity map"),
+        ("[certs]\n\"\" = \"svc\"\n", "certificate"),
+        ("[users]\n\"1000\" = \"svc\"\n", "identity map"),
+        (
+            "[uds]\n1000 = \"svc\"\n[certs]\n\"a\" = \"b\"\n[extra]\n",
+            "identity map",
+        ),
+    ] {
+        let e = IdentityMap::parse(text).expect_err("refused");
+        assert!(e.message.contains(needle), "{needle:?} in: {}", e.message);
     }
 }

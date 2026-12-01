@@ -105,6 +105,12 @@ pub fn plan_reload(live: &mut HostConfig, next: &HostConfig) -> ReloadOutcome {
     );
     f!(
         "network",
+        "kernel_queue_bound",
+        ln.kernel_queue_bound,
+        nn.kernel_queue_bound
+    );
+    f!(
+        "network",
         "listen_backlog",
         ln.listen_backlog,
         nn.listen_backlog
@@ -135,6 +141,12 @@ pub fn plan_reload(live: &mut HostConfig, next: &HostConfig) -> ReloadOutcome {
         "failure_cooldown_ms",
         la.failure_cooldown_ms,
         na.failure_cooldown_ms
+    );
+    f!(
+        "auth",
+        "failure_threshold",
+        la.failure_threshold,
+        na.failure_threshold
     );
     f!(
         "auth",

@@ -33,6 +33,7 @@ pub mod profiles;
 pub mod reload;
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -140,6 +141,9 @@ pub struct NetworkConfig {
     /// Sessions this profile targets on one Host — §12.24's trigger, read by
     /// the Host at start (SPEC-02 §12.26). Restart-required.
     pub session_target: u32,
+    /// Requests of one database waiting for its kernel thread at once.
+    /// Restart-required.
+    pub kernel_queue_bound: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,8 +153,10 @@ pub struct AuthConfig {
     pub policy_table_path: String,
     /// SCRAM verifier store, host-managed (the pg_authid pattern).
     pub verifier_path: String,
-    /// Cooldown after 5 consecutive failures for a source (hot-reloadable).
+    /// Cooldown after consecutive failures for a source (hot-reloadable).
     pub failure_cooldown_ms: u64,
+    /// Consecutive failures before the cooldown (§4: 5). Restart-required.
+    pub failure_threshold: u32,
     /// Identity map file: cert CN/SAN URI → subject; UDS (uid,pid) → subject.
     pub identity_map_path: String,
 }
@@ -465,6 +471,14 @@ impl HostConfig {
             1_048_576,
             "sessions",
         )?;
+        clamp_u32(
+            "network",
+            "kernel_queue_bound",
+            n.kernel_queue_bound,
+            1,
+            1_048_576,
+            "requests",
+        )?;
 
         non_empty("auth", "policy_table_path", &self.auth.policy_table_path)?;
         non_empty("auth", "verifier_path", &self.auth.verifier_path)?;
@@ -475,6 +489,14 @@ impl HostConfig {
             0,
             3_600_000,
             "ms",
+        )?;
+        clamp_u32(
+            "auth",
+            "failure_threshold",
+            self.auth.failure_threshold,
+            1,
+            1000,
+            "failures",
         )?;
         non_empty("auth", "identity_map_path", &self.auth.identity_map_path)?;
 
@@ -779,5 +801,58 @@ impl HostConfig {
             format,
             dest,
         })
+    }
+}
+
+/// Who a credential names (SPEC-02 §4: the pg_ident pattern) — the host's
+/// identity map file (`auth.identity_map_path`):
+///
+/// ```toml
+/// [uds]                  # a UDS peer's kernel credentials → subject
+/// "1000" = "alice"       # by uid: every process of that user
+/// "1001:4242" = "bob"    # by uid:pid: that process alone (it wins)
+///
+/// [certs]                # a client certificate's CN or SAN URI → subject
+/// "alice" = "svc_alice"
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityMap {
+    #[serde(default)]
+    pub uds: BTreeMap<String, String>,
+    #[serde(default)]
+    pub certs: BTreeMap<String, String>,
+}
+
+impl IdentityMap {
+    /// Strict: a malformed document, an unknown table or key, a `[uds]` key
+    /// that is not a `uid` or a `uid:pid`, or an empty subject is refused
+    /// by name.
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        let map: Self = toml::from_str(text).map_err(|e| err(format!("identity map: {e}")))?;
+        map.validate()?;
+        Ok(map)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for (credential, subject) in &self.uds {
+            let parts: Vec<&str> = credential.split(':').collect();
+            let numbers = parts.iter().all(|part| part.parse::<u32>().is_ok());
+            if !numbers || parts.is_empty() || parts.len() > 2 {
+                return Err(err(format!(
+                    "identity map: a `[uds]` key is a uid or a `uid:pid`, not `{credential}`"
+                )));
+            }
+            non_empty("identity map", "uds", subject)?;
+        }
+        for (credential, subject) in &self.certs {
+            if credential.trim().is_empty() {
+                return Err(err(
+                    "identity map: a `[certs]` key is a certificate's CN or SAN URI",
+                ));
+            }
+            non_empty("identity map", "certs", subject)?;
+        }
+        Ok(())
     }
 }

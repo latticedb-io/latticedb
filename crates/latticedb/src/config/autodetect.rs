@@ -64,11 +64,13 @@ pub fn autodetect(specs: &HostSpecs) -> Result<String, super::ConfigError> {
             listen_uds: "latticedb.sock".into(),
             listen_tcp: String::new(),
             session_target: 2048,
+            kernel_queue_bound: 1024,
         },
         auth: AuthConfig {
             policy_table_path: "policies.toml".into(),
             verifier_path: "secrets.toml".into(),
             failure_cooldown_ms: 10_000,
+            failure_threshold: 5,
             identity_map_path: "identity.toml".into(),
         },
         engine: EngineConfig {

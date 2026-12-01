@@ -131,6 +131,12 @@ and, where a contract decision is involved, its DEC.
   tick. **New host parameters:** `network.listen_uds`, `network.listen_tcp`
   (empty = none), `network.session_target` (SPEC-02 §12.26), in every
   profile; the configured `listen_backlog` is applied to both listeners.
+- **A cooldown ends** (ED-44): `auth.failure_cooldown_ms` is honored on the
+  engine's monotonic clock and the source then starts over;
+  `auth.failure_threshold` replaces a hardcoded 5. The identity map file has
+  a form (SPEC-02 §12.29): `[uds]` by uid or `uid:pid`, `[certs]` by CN/SAN
+  URI. New: `network.kernel_queue_bound`. The config inventory test now
+  derives its count from the serialized tree.
 - **A frame that paused inside itself past the keepalive interval desynced
   the stream** (ED-50): the read timed out mid-frame, the partial bytes were
   dropped and the rest was read as a new frame. A begun frame now has the

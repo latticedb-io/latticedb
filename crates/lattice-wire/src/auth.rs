@@ -258,6 +258,20 @@ impl PolicyTable {
     }
 }
 
+/// A monotonic clock in milliseconds, as the engine's cooldown reads it.
+pub type ClockMs = std::sync::Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// The process's own monotonic clock: milliseconds since the first engine.
+fn process_clock_ms() -> ClockMs {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now);
+    std::sync::Arc::new(|| {
+        START.get().map_or(0, |start| {
+            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+        })
+    })
+}
+
 /// The authentication runtime: verifiers, identity maps, cooldowns.
 pub struct AuthEngine {
     pub policy: PolicyTable,
@@ -269,10 +283,17 @@ pub struct AuthEngine {
     pub uds_map: BTreeMap<String, String>,
     /// Per-source consecutive failures.
     failures: BTreeMap<String, u32>,
-    /// Sources in cooldown.
-    cooldowns: BTreeMap<String, ()>,
-    /// Failure threshold before cooldown (config, default 5 — §4).
+    /// Sources in cooldown, and until when on the engine's clock.
+    cooldowns: BTreeMap<String, u64>,
+    /// Failures before a cooldown (`auth.failure_threshold`; §4 says 5).
     pub failure_threshold: u32,
+    /// How long a cooldown lasts (`auth.failure_cooldown_ms`; §4 says 10 s).
+    /// A cooldown that never ended froze a source for the process's life
+    /// (ED-44); it ends on the engine's clock, and the source starts over.
+    pub failure_cooldown_ms: u64,
+    /// The engine's monotonic clock in milliseconds — the cooldown's time
+    /// source (the process's own by default; tests move one by hand).
+    pub now_ms: ClockMs,
     /// Injected server nonce fn (deterministic tests; host RNG in prod).
     pub nonce_fn: crate::scram::NonceFn,
 }
@@ -287,6 +308,8 @@ impl AuthEngine {
             failures: BTreeMap::new(),
             cooldowns: BTreeMap::new(),
             failure_threshold: 5,
+            failure_cooldown_ms: 10_000,
+            now_ms: process_clock_ms(),
             nonce_fn: default_nonce,
         }
     }
@@ -306,9 +329,20 @@ impl AuthEngine {
         source.to_string()
     }
 
-    /// Cooldown check: refused WITHOUT attempting authn (no DB roundtrip).
-    fn cooldown_active(&self, source: &str) -> bool {
-        self.cooldowns.contains_key(&Self::source_key(source))
+    /// Cooldown check: refused WITHOUT attempting authn (no DB roundtrip)
+    /// until `failure_cooldown_ms` have passed on the engine's clock — then
+    /// the source starts over (its failure count with it).
+    fn cooldown_active(&mut self, source: &str) -> bool {
+        let key = Self::source_key(source);
+        match self.cooldowns.get(&key) {
+            Some(until) if (self.now_ms)() < *until => true,
+            Some(_) => {
+                self.cooldowns.remove(&key);
+                self.failures.remove(&key);
+                false
+            }
+            None => false,
+        }
     }
 
     fn record_failure(&mut self, source: &str) {
@@ -323,7 +357,10 @@ impl AuthEngine {
             consecutive_failures = *counter
         );
         if *counter >= self.failure_threshold {
-            self.cooldowns.insert(Self::source_key(source), ());
+            self.cooldowns.insert(
+                Self::source_key(source),
+                (self.now_ms)() + self.failure_cooldown_ms,
+            );
             tracing::warn!(
                 target: "latticedb::security",
                 event = "security.cooldown_active",
@@ -487,8 +524,15 @@ impl AuthEngine {
             return Err(AuthError::CooldownActive);
         }
         let peer_key = format!("{uid}:{pid}");
-        // (uid,pid) → subject via the UDS map, THEN policy lookup.
-        let Some(subject) = self.uds_map.get(&peer_key).cloned() else {
+        // (uid,pid) → subject via the UDS map, THEN policy lookup. The exact
+        // process (`uid:pid`) wins; an entry by `uid` alone names every
+        // process of that user.
+        let Some(subject) = self
+            .uds_map
+            .get(&peer_key)
+            .or_else(|| self.uds_map.get(&uid.to_string()))
+            .cloned()
+        else {
             self.record_failure(source);
             return Err(AuthError::AuthFailed);
         };
