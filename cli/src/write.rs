@@ -376,12 +376,17 @@ pub fn grant(args: &Args) -> Result<Grant, CliError> {
         args.flag(name)
             .ok_or_else(|| usage(format!("this command needs --{name}")))
     };
-    let target = match required("target")?.split_once(':') {
-        Some(("graph", key)) => GrantTarget::Graph(parse_key(key)?),
-        Some(("node", id)) => GrantTarget::Node(parse_node(id)?),
-        _ => {
-            return Err(usage("--target takes `graph:<key>` or `node:<id>`"));
-        }
+    let target = match required("target")? {
+        "database" => GrantTarget::Database,
+        other => match other.split_once(':') {
+            Some(("graph", key)) => GrantTarget::Graph(parse_key(key)?),
+            Some(("node", id)) => GrantTarget::Node(parse_node(id)?),
+            _ => {
+                return Err(usage(
+                    "--target takes `database`, `graph:<key>` or `node:<id>`",
+                ));
+            }
+        },
     };
     Ok(Grant {
         role: parse_key(required("role")?)?,

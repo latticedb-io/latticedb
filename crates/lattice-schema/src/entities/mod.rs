@@ -484,6 +484,9 @@ pub struct Role {
 /// Grant target (SPEC-01 §14).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GrantTarget {
+    /// The whole database — the only target at which `administer` means
+    /// anything (SPEC-01 §19 DEC-16/17).
+    Database,
     Graph(Key),
     Node(NodeId),
 }

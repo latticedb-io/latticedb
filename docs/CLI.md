@@ -76,6 +76,7 @@ key outside the grammar (exit 2), an unregistered directory in the way,
 | `advance-time <to_us>` | moves journal time (SPEC-03 §9.12): absolute µs, forward only — `NOT_MONOTONE` at or before now; the reply lists the deadlines that fired. The Host moves time on its own in `serve`; this verb moves it by hand |
 | `status` | the open database's live facts: epochs, journal time (`logical_us`), last LSN, journal bytes since the checkpoint, automatic checkpoints, index hits |
 | `verify` | replay identity (SPEC-03 D2): two fresh copies are opened and must digest the same |
+| `grant` / `revoke` `--target` | `database`, `graph:<key>` or `node:<id>` — a grant covers its target and everything below it (SPEC-01 §19 DEC-16). The CLI runs as the trusted library-mode host: it is never checked itself; the grants it writes bind wire sessions |
 | `rebuild-from-snapshot <key> --yes` | the operator's override when the journal is corrupt (SPEC-03 §8): recovers the last good snapshot and its parts, moves the journal segments from the checkpoint's rotation on intact to `journal/quarantine/`, and reports the LSNs lost — every txn committed after that snapshot. Refuses without `--yes`; refuses when the snapshot's own parts are damaged or the damage is before the snapshot |
 
 `verify` opens copies under the system temp dir, never the live directory as

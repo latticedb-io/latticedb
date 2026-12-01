@@ -55,6 +55,13 @@ and, where a contract decision is involved, its DEC.
 - `link --kind guard` refuses a τ whose spawn the target's type can never host
   (`CONTAINMENT`, at the link); a deadline whose spawn its node cannot host refuses
   the `advance-time` unit instead of poisoning the database.
+- **T-318: authorization** (SPEC-01 §14, §19 DEC-16–18; SPEC-02 §12.18). Grants over
+  the containment tree — `database`, `graph:<key>`, `node:<id>`, a grant covering
+  everything below its target. A wire session is checked on every write before it is
+  planned (`FORBIDDEN`, the hint naming the subject, the scope and the node), reads
+  are refused by name or filtered, and every decision is journaled as an `AUTHZ`
+  record. The library-mode CLI is the trusted subject and is never checked.
+  `grant`/`revoke --target database`.
 - **T-318 (part): `children_state` is live** (SPEC-01 §13). A rule over a node's
   children is re-read when a child moves, is created or is deleted: a guard blocked by
   it fires when the last child succeeds, and a watch sees the parent's `enabled`

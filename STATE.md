@@ -106,8 +106,8 @@ entry + the owning spec + `docs/MODEL.md`.
    Database / Graph / Node, roles union, ceiling ∩ grants, `AUTHZ` record (D6),
    nine decisions D1–D9 for the owner. T-318's authorization half waits on them;
    its other halves, T-325, T-324 and T-321 do not. Then **T-318**
-   (R11 scope checks + grants — its authorization half waits on T-323's DEC;
-   `children_state` aggregation; cross-graph dependency edges), then **T-324**
+   (`children_state` aggregation; cross-graph dependency edges), **T-318's
+  authorization half** (done 2026-12-01 on the owner's approval of D1–D9), **T-324**
    (DEC-11: effects on engine-fired transitions — proposed row, placement to confirm).
    **T-325 GUARD edge params — `review`** (2026-11-30, ran before T-318: DEC-13 was
    decided and nothing in it waits on T-318): `GuardParams` on `Command::Link`, record
@@ -150,13 +150,17 @@ entry + the owning spec + `docs/MODEL.md`.
   quarantine and a lost-LSN report, MANIFEST fallback (`MANIFEST.prev` kept at
   swap). Refused, not guessed: a damaged prefix (SQ-63). Tests: corruption_sft8 6,
   database_cli 5; eight mutations killed.
-- **Stopped here (2026-11-30)**: everything that waits on no owner decision is done
-  — T-317 (review), T-318's first half, T-321, T-323's paper, T-324, T-325, the
-  release check, T-502, T-506. Waiting on the owner: `docs/ACCESS-CONTROL.md` §9
-  (D1–D9) for T-318's authorization half; SQ-04/05/30/32 for T-319's listeners;
-  SQ-63 / ED-15 / ED-16 (one decision). 480 workspace tests green. Also pending
-  (T-318): the override NAME validated at schema commit (today: refused when a
-  part is written — ED-09).
+- **T-318 authorization half — `review`** (2026-12-01): `lattice_tx::authz`, the
+  ancestor walk, trusted vs grant-checked subjects, writes checked before planning,
+  reads refused by name or filtered, `AUTHZ` kind 15 (an allow closes the unit;
+  a deny is a unit of one; trusted none). Tests: kernel_authz 12, records_golden 9;
+  fifteen mutations killed.
+- **Stopped here (2026-12-01)**: everything decided is done — T-317, T-318, T-321,
+  T-323, T-324, T-325, T-502, T-506 (all in review), T-319's release check.
+  Waiting on the owner: SQ-04 / SQ-05 / SQ-30 / SQ-32 for T-319's listeners (then
+  M4); SQ-63 / ED-15 / ED-16 (one decision). 493 workspace tests green. Also
+  pending (T-318 follow-up): the override NAME validated at schema commit (today:
+  refused when a part is written — ED-09).
    Then **T-323 access-control research** (owner request 2026-11-30; BACKLOG SQ-57 has
    the questions and a first-pass recommendation; paper in `docs/ACCESS-CONTROL.md`;
    the owner's decisions become DECs for SPEC-01 §14) BEFORE T-318's authorization half.

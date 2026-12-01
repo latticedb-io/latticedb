@@ -17,6 +17,8 @@
 //! Kernel crates are async-free and blocking (SPEC-02 §12.8): sessions hand
 //! commands to the sequencer through the bounded queue.
 
+/// Authorization: grants over the containment tree (SPEC-01 §14, §19 DEC-16–18).
+pub mod authz;
 pub mod command;
 pub mod error;
 pub mod handle;

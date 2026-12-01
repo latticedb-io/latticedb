@@ -1445,6 +1445,7 @@ fn dump(session: &Session<'_>, out: &mut Out) {
         .iter()
         .map(|g| {
             let target = match &g.target {
+                GrantTarget::Database => String::from("database"),
                 GrantTarget::Graph(k) => format!("graph:{k}"),
                 GrantTarget::Node(n) => format!("node:{}", n.0),
             };

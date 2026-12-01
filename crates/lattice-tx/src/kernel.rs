@@ -43,7 +43,7 @@ use crate::read::{
     select_nodes_from, value_bytes,
 };
 use crate::records::{Record, RecordData};
-use crate::state::{EngineState, Event, Subject};
+use crate::state::{EngineState, Event, Subject, Verdict};
 use lattice_core::arrays::GraphArrays;
 use lattice_core::ids::{AttrId, EdgeId, GraphId, NodeId};
 use lattice_core::value::Value;
@@ -1022,10 +1022,29 @@ impl Kernel {
                 return Err(KernelError::new(codes::INVALID_KEY, "", reason));
             }
         }
+        // Authorization comes first (SPEC-02 §12.18): a trusted subject is
+        // never checked; a deny is journaled as a unit of its own and
+        // aborts the txn like any failing command; an allow rides with the
+        // command's records.
+        let allow = match self.state.authorize(subject, cmd) {
+            Verdict::Trusted | Verdict::Unchecked => None,
+            Verdict::Allow(record) => Some(record),
+            Verdict::Deny(err, record) => {
+                self.txn = None;
+                self.commit_unit(vec![record])
+                    .map_err(|e| KernelError::new(codes::INTERNAL, "", e.to_string()))?;
+                return Err(err);
+            }
+        };
         if !in_txn {
             let planned = self.state.plan(cmd, subject)?;
-            self.check_record_sizes(&planned.records)?;
-            self.commit_unit(planned.records)
+            // The allow record closes the unit: the facts keep the LSNs they
+            // would have had under a trusted subject, so the state digest is
+            // the same either way.
+            let mut records = planned.records;
+            records.extend(allow);
+            self.check_record_sizes(&records)?;
+            self.commit_unit(records)
                 .map_err(|e| KernelError::new(codes::INTERNAL, "", e.to_string()))?;
             return Ok(planned.reply);
         }
@@ -1066,6 +1085,9 @@ impl Kernel {
             let zeros = vec![0u64; planned.records.len()];
             let applied = apply_unit(&mut open.scratch, &planned.records, &zeros);
             open.records.extend(planned.records);
+            // The allow record closes the unit: the facts keep the LSNs they
+            // would have had under a trusted subject.
+            open.records.extend(allow);
             open.scratch.write_seq += 1;
             let _ = open.scratch.take_events();
             (applied, planned.reply)
@@ -1314,15 +1336,126 @@ impl Kernel {
     }
 
     /// Execute one read. It sees exactly one committed epoch.
+    /// The library-mode host reads as a trusted subject.
     pub fn read(&mut self, session: u64, read: &Read) -> Result<ReadReply, KernelError> {
+        self.read_as(session, &Subject::trusted("host"), read)
+    }
+
+    /// A read as `subject` (SPEC-02 §12.18): a node the subject may not
+    /// read is `FORBIDDEN` by name — never an empty answer; cursors,
+    /// snapshots and watches are filtered to what it may read. A denied
+    /// read is journaled like a denied command.
+    pub fn read_as(
+        &mut self,
+        session: u64,
+        subject: &Subject,
+        read: &Read,
+    ) -> Result<ReadReply, KernelError> {
         self.check_healthy()?;
+        let readable = self.authorize_read(subject, read)?;
+        let filtered = readable.as_ref().filter(|_| subject.grant_checked).cloned();
+        self.read_inner(session, read, filtered)
+    }
+
+    /// The read's authorization: what the subject may read (`None`: every
+    /// node), or the refusal — journaled.
+    fn authorize_read(
+        &mut self,
+        subject: &Subject,
+        read: &Read,
+    ) -> Result<Option<BTreeSet<u32>>, KernelError> {
+        use crate::authz::{Authorizer, Resource};
+        use lattice_validate::RequiredScope;
+        let (name, named): (&str, Vec<Resource>) = match read {
+            Read::NodeRead { node } => ("NODE_READ", vec![Resource::Node(*node)]),
+            Read::Blockers { node } => ("BLOCKERS", vec![Resource::Node(*node)]),
+            Read::History { node, .. } => ("HISTORY", vec![Resource::Node(*node)]),
+            Read::Snapshot { graph, subtree, .. } => (
+                "SNAPSHOT",
+                graph
+                    .as_ref()
+                    .map(|g| Resource::Graph(g.clone()))
+                    .into_iter()
+                    .chain(subtree.map(Resource::Node))
+                    .collect(),
+            ),
+            Read::CursorOpen { selector, .. } => ("CURSOR_OPEN", named_of(selector)),
+            Read::SharedCursorOpen { scope, .. } => ("SHARED_CURSOR_OPEN", {
+                match scope {
+                    KeyScope::Node(n) => vec![Resource::Node(*n)],
+                    KeyScope::Subtree(n) => vec![Resource::Node(*n)],
+                    KeyScope::KeyType => Vec::new(),
+                }
+            }),
+            // The cursor belongs to the session that opened it, as checked.
+            Read::CursorFetch { .. } | Read::CursorClose { .. } => return Ok(None),
+        };
+        let auth = Authorizer::new(&self.state);
+        for resource in &named {
+            if let Err(err) = auth.require(subject, RequiredScope::ReadSubtree, resource) {
+                let record = crate::authz::record(
+                    subject,
+                    false,
+                    &crate::authz::Checked {
+                        command: name,
+                        scopes: vec!["read_subtree"],
+                        targets: vec![resource.describe()],
+                    },
+                    Some("read_subtree"),
+                );
+                self.commit_unit(vec![record])
+                    .map_err(|e| KernelError::new(codes::INTERNAL, "", e.to_string()))?;
+                return Err(err);
+            }
+        }
+        // The key-aligned cursor reads by key type across graphs; without a
+        // named scope it cannot be filtered node by node.
+        if matches!(
+            read,
+            Read::SharedCursorOpen {
+                scope: KeyScope::KeyType,
+                ..
+            }
+        ) && auth.readable_nodes(subject).is_some()
+        {
+            let err = KernelError::new(
+                codes::FORBIDDEN,
+                "the key-aligned cursor reads every node of the key type",
+                format!(
+                    "subject `{}` holds no graph or database grant to read; name a node or a subtree with --scope",
+                    subject.id
+                ),
+            );
+            let record = crate::authz::record(
+                subject,
+                false,
+                &crate::authz::Checked {
+                    command: "SHARED_CURSOR_OPEN",
+                    scopes: vec!["read_subtree"],
+                    targets: vec![String::from("the key type")],
+                },
+                Some("read_subtree"),
+            );
+            self.commit_unit(vec![record])
+                .map_err(|e| KernelError::new(codes::INTERNAL, "", e.to_string()))?;
+            return Err(err);
+        }
+        Ok(auth.readable_nodes(subject))
+    }
+
+    fn read_inner(
+        &mut self,
+        session: u64,
+        read: &Read,
+        readable: Option<BTreeSet<u32>>,
+    ) -> Result<ReadReply, KernelError> {
         match read {
             Read::Snapshot {
                 graph,
                 subtree,
                 at_epoch,
             } => {
-                let view = match at_epoch {
+                let mut view = match at_epoch {
                     Some(epoch) => {
                         let (state, marker) = self.state_at(*epoch)?;
                         graph_view(&state, marker, graph.as_ref(), *subtree)?
@@ -1334,6 +1467,12 @@ impl Kernel {
                         *subtree,
                     )?,
                 };
+                if let Some(readable) = &readable {
+                    view.nodes.retain(|row| readable.contains(&row.node));
+                    view.edges
+                        .retain(|row| readable.contains(&row.src) && readable.contains(&row.dst));
+                    view.scalars.retain(|row| readable.contains(&row.node));
+                }
                 Ok(ReadReply::Snapshot(view))
             }
             Read::NodeRead { node } => Ok(ReadReply::Node(node_view(
@@ -1347,7 +1486,7 @@ impl Kernel {
                 filter,
                 kernel,
             } => self
-                .cursor_open(session, attr, selector, filter, *kernel)
+                .cursor_open_scoped(session, attr, selector, filter, *kernel, readable.clone())
                 .map(ReadReply::Cursor),
             Read::SharedCursorOpen {
                 key_type,
@@ -1375,6 +1514,43 @@ impl Kernel {
                 Err(e) => Err(self.fatal(e)),
             },
         }
+    }
+
+    /// [`Kernel::cursor_open`] for a grant-checked subject: the cursor's
+    /// node set is the selector's ∩ what the subject may read.
+    fn cursor_open_scoped(
+        &mut self,
+        session: u64,
+        attr: &Key,
+        selector: &Selector,
+        filter: &CursorFilter,
+        kernel: Option<CursorKernel>,
+        readable: Option<BTreeSet<u32>>,
+    ) -> Result<u64, KernelError> {
+        let Some(readable) = readable else {
+            return self.cursor_open(session, attr, selector, filter, kernel);
+        };
+        match selector {
+            Selector::Subtree(root) => {
+                if !readable.contains(&root.0) {
+                    return Err(KernelError::new(
+                        codes::FORBIDDEN,
+                        format!("subject may not read subtree {root}"),
+                        "not covered by any read grant",
+                    ));
+                }
+            }
+            Selector::Graph(_) => {}
+            _ => {}
+        }
+        let id = self.cursor_open(session, attr, selector, filter, kernel)?;
+        if let Some(cursor) = self.cursors.get_mut(&id) {
+            cursor.body.nodes = match cursor.body.nodes.take() {
+                Some(nodes) => Some(nodes.intersection(&readable).cloned().collect()),
+                None => Some(readable),
+            };
+        }
+        Ok(id)
     }
 
     fn cursor_open(
@@ -1984,9 +2160,26 @@ impl Kernel {
     /// cursor to the last event's LSN), at most `max`, journal-ordered. Only
     /// the retained buffer is served.
     pub fn watch_events_since(&self, after_lsn: u64, max: usize) -> Vec<WatchEvent> {
+        self.watch_events_since_as(after_lsn, max, &Subject::trusted("host"))
+    }
+
+    /// The watch feed as `subject` (SPEC-02 §9: filters are server-side):
+    /// events of nodes it may not read are never delivered.
+    pub fn watch_events_since_as(
+        &self,
+        after_lsn: u64,
+        max: usize,
+        subject: &Subject,
+    ) -> Vec<WatchEvent> {
+        let readable = crate::authz::Authorizer::new(&self.state).readable_nodes(subject);
         self.events
             .iter()
             .filter(|e| e.lsn > after_lsn)
+            .filter(|e| {
+                readable
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&e.event.node.0))
+            })
             .take(max)
             .cloned()
             .collect()
@@ -3045,4 +3238,15 @@ fn check_filter(state: &EngineState, attr: &Key, filter: &CursorFilter) -> Resul
         }
     }
     Ok(())
+}
+
+/// The resources a cursor selector NAMES — what must be covered by a grant
+/// before the cursor is filtered; selectors that name nothing (every node,
+/// a type, a state, a presence) are only filtered.
+fn named_of(selector: &Selector) -> Vec<crate::authz::Resource> {
+    match selector {
+        Selector::Subtree(root) => vec![crate::authz::Resource::Node(*root)],
+        Selector::Graph(key) => vec![crate::authz::Resource::Graph(key.clone())],
+        _ => Vec::new(),
+    }
 }

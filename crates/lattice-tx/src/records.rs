@@ -119,6 +119,21 @@ pub enum RecordData {
         subject: String,
         target: GrantTarget,
     },
+    /// `AUTHZ` — an authorization decision (SPEC-03 §9.12a). An allow rides
+    /// in the unit it authorized; a deny is a unit of its own. Changes no
+    /// state; replay skips it.
+    Authz {
+        subject: String,
+        allow: bool,
+        /// The registry command, by name.
+        command: String,
+        /// The scopes the command required.
+        scopes: Vec<String>,
+        /// What it was checked on — nodes, graphs, the database.
+        targets: Vec<String>,
+        /// A deny: the scope that was missing.
+        missing: Option<String>,
+    },
     /// `ADVANCE_TIME {to_us}` — journal time moves forward, never back
     /// (SPEC-03 §9.12). Replay reproduces `logical_us`, so lag gates,
     /// deadlines and `epoch_gte` read the same time after a restart.
@@ -153,6 +168,7 @@ impl Record {
             Grant { .. } => RecordKind::Grant,
             Revoke { .. } => RecordKind::Revoke,
             AdvanceTime { .. } => RecordKind::AdvanceTime,
+            Authz { .. } => RecordKind::Authz,
         }
     }
 
@@ -281,6 +297,30 @@ impl Record {
             }])),
             AdvanceTime { to_us } => {
                 out.extend_from_slice(&to_us.to_le_bytes());
+            }
+            Authz {
+                subject,
+                allow,
+                command,
+                scopes,
+                targets,
+                missing,
+            } => {
+                put_text(&mut out, subject);
+                out.push(u8::from(*allow));
+                put_text(&mut out, command);
+                out.extend_from_slice(&(scopes.len() as u32).to_le_bytes());
+                for scope in scopes {
+                    put_text(&mut out, scope);
+                }
+                out.extend_from_slice(&(targets.len() as u32).to_le_bytes());
+                for target in targets {
+                    put_text(&mut out, target);
+                }
+                out.push(u8::from(missing.is_some()));
+                if let Some(missing) = missing {
+                    put_text(&mut out, missing);
+                }
             }
         }
         out
@@ -459,6 +499,46 @@ impl Record {
             RecordKind::AdvanceTime => {
                 let to_us = r.u64()?;
                 RecordData::AdvanceTime { to_us }
+            }
+            RecordKind::Authz => {
+                let subject = r.text()?;
+                let allow = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    other => {
+                        return Err(RecordError::BadTag {
+                            field: "decision",
+                            tag: other,
+                        });
+                    }
+                };
+                let command = r.text()?;
+                let mut scopes = Vec::new();
+                for _ in 0..r.u32()? {
+                    scopes.push(r.text()?);
+                }
+                let mut targets = Vec::new();
+                for _ in 0..r.u32()? {
+                    targets.push(r.text()?);
+                }
+                let missing = match r.u8()? {
+                    0 => None,
+                    1 => Some(r.text()?),
+                    other => {
+                        return Err(RecordError::BadTag {
+                            field: "missing",
+                            tag: other,
+                        });
+                    }
+                };
+                RecordData::Authz {
+                    subject,
+                    allow,
+                    command,
+                    scopes,
+                    targets,
+                    missing,
+                }
             }
             // Framed by the journal itself; never carried as record content.
             RecordKind::BeginTxn | RecordKind::Commit => {

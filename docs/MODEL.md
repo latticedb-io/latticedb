@@ -314,8 +314,10 @@ checkpoint makes a stream seek again.
   snapshots and watches are filtered to the covered nodes; time travel is authorized
   with today's grants.
 - **Every decision is journaled** (SPEC-03 §9.12a): an `AUTHZ` record per authorized
-  command in its unit, a deny as a unit of one, none for a trusted subject; replay
-  skips it and the digest ignores it.
+  command — CLOSING the unit, so the facts keep the LSNs they would have had under
+  a trusted subject and the state digest is the same either way; a deny as a unit
+  of one; none for a trusted subject; replay skips it. A refused read is journaled
+  too; an allowed read (no unit) is not.
 
 ## 7. Time and epochs [S]
 

@@ -44,11 +44,16 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subject {
     pub id: String,
+    /// The session's scope CEILING (SPEC-02 §4) — the most it may ever hold.
     pub scopes: Vec<RequiredScope>,
+    /// A grant-checked subject (every wire session) is checked against the
+    /// catalog's grants; the trusted one (the library-mode host) is not
+    /// (SPEC-02 §12.18).
+    pub grant_checked: bool,
 }
 
 impl Subject {
-    /// Every scope — the trusted host-process subject.
+    /// Every scope, never checked — the trusted host-process subject.
     pub fn trusted(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -59,7 +64,22 @@ impl Subject {
                 RequiredScope::InvokeAction,
                 RequiredScope::Administer,
             ],
+            grant_checked: false,
         }
+    }
+
+    /// A wire session: every command is checked against the catalog's grants
+    /// within `ceiling`.
+    pub fn scoped(id: impl Into<String>, ceiling: Vec<RequiredScope>) -> Self {
+        Self {
+            id: id.into(),
+            scopes: ceiling,
+            grant_checked: true,
+        }
+    }
+
+    pub fn holds(&self, scope: RequiredScope) -> bool {
+        self.scopes.contains(&scope)
     }
 }
 
@@ -95,6 +115,17 @@ impl Event {
             enabled: None,
         }
     }
+}
+
+/// An authorization decision (SPEC-02 §12.18; SPEC-03 §9.12a).
+pub enum Verdict {
+    /// The subject is trusted: no decision is made, none is journaled.
+    Trusted,
+    /// Nothing to decide on — the command names nothing that exists; the
+    /// validator refuses it and no unit is written.
+    Unchecked,
+    Allow(Record),
+    Deny(KernelError, Record),
 }
 
 /// A validated command: the records it will journal and the reply it earns.
@@ -252,6 +283,219 @@ impl EngineState {
 
     /// Validate a command against the current state and produce the records
     /// it would journal. Read-only: a refused command changes nothing.
+    /// The authorization decision for a command (SPEC-01 §19 DEC-16–18;
+    /// SPEC-02 §12.18; `docs/ACCESS-CONTROL.md` §5.3–5.4). A trusted subject
+    /// is never checked; a grant-checked one is, before anything is planned.
+    /// The allow record rides with the command's records; a deny is the
+    /// unit of its own that the kernel journals.
+    pub fn authorize(&self, subject: &Subject, cmd: &Command) -> Verdict {
+        use crate::authz::{Checked, Resource, check, record};
+        use lattice_validate::RequiredScope as S;
+        if !subject.grant_checked {
+            return Verdict::Trusted;
+        }
+        let auth = crate::authz::Authorizer::new(self);
+        // The scope an attribute's `write_scope` names (DEC-06) is a second
+        // scope on the same node.
+        let extra = |attr: &Key| -> Option<lattice_validate::RequiredScope> {
+            self.schema
+                .catalog
+                .attributes
+                .get(attr)
+                .and_then(|def| crate::authz::write_scope_of(def.write_scope.as_deref()))
+        };
+        let cells = |checked: &mut Checked, node, attrs: &[Key]| -> Result<(), KernelError> {
+            attrs
+                .iter()
+                .filter_map(extra)
+                .try_for_each(|scope| check(&auth, subject, checked, scope, Resource::Node(node)))
+        };
+        let (checked, verdict): (Checked, Result<(), KernelError>) = match cmd {
+            Command::CreateNode {
+                graph,
+                parent,
+                attrs,
+                ..
+            } => {
+                let mut checked = Checked::empty("CREATE_NODE");
+                let where_ = match parent {
+                    Some(p) => Resource::Node(*p),
+                    None => Resource::Graph(graph.clone()),
+                };
+                let attrs_keys: Vec<Key> = attrs.iter().map(|(k, _)| k.clone()).collect();
+                let v = check(
+                    &auth,
+                    subject,
+                    &mut checked,
+                    S::WriteStructure,
+                    where_.clone(),
+                )
+                .and_then(|_| {
+                    // A root has no node yet: the extra scope is asked
+                    // on the graph it will live in.
+                    attrs_keys.iter().filter_map(extra).try_for_each(|scope| {
+                        check(&auth, subject, &mut checked, scope, where_.clone())
+                    })
+                });
+                let v = if attrs.is_empty() {
+                    v
+                } else {
+                    v.and_then(|_| check(&auth, subject, &mut checked, S::WriteAttribute, where_))
+                };
+                (checked, v)
+            }
+            Command::DeleteNode { node, .. } => {
+                let mut checked = Checked::empty("DELETE_NODE");
+                let v = check(
+                    &auth,
+                    subject,
+                    &mut checked,
+                    S::WriteStructure,
+                    Resource::Node(*node),
+                );
+                (checked, v)
+            }
+            Command::Link { src, dst, .. } => {
+                let mut checked = Checked::empty("LINK");
+                let v = check(
+                    &auth,
+                    subject,
+                    &mut checked,
+                    S::WriteStructure,
+                    Resource::Node(*src),
+                )
+                .and_then(|_| {
+                    check(
+                        &auth,
+                        subject,
+                        &mut checked,
+                        S::WriteStructure,
+                        Resource::Node(*dst),
+                    )
+                });
+                (checked, v)
+            }
+            Command::Unlink { edge } => {
+                // Both ends of the edge; an edge that is not there is the
+                // validator's to say, and no unit is written.
+                let Some((src, dst)) = u32::try_from(*edge)
+                    .ok()
+                    .map(lattice_core::ids::EdgeId)
+                    .and_then(|eid| self.arrays().edge(eid))
+                    .map(|r| (r.src, r.dst))
+                else {
+                    return Verdict::Unchecked;
+                };
+                let mut checked = Checked::empty("UNLINK");
+                let v = check(
+                    &auth,
+                    subject,
+                    &mut checked,
+                    S::WriteStructure,
+                    Resource::Node(src),
+                )
+                .and_then(|_| {
+                    check(
+                        &auth,
+                        subject,
+                        &mut checked,
+                        S::WriteStructure,
+                        Resource::Node(dst),
+                    )
+                });
+                (checked, v)
+            }
+            Command::AttrSet { node, attr, .. } => {
+                let mut checked = Checked::empty("ATTR_SET");
+                let v = check(
+                    &auth,
+                    subject,
+                    &mut checked,
+                    S::WriteAttribute,
+                    Resource::Node(*node),
+                )
+                .and_then(|_| cells(&mut checked, *node, std::slice::from_ref(attr)));
+                (checked, v)
+            }
+            Command::CellsAppend { node, attr, .. } => {
+                let mut checked = Checked::empty("CELLS_APPEND");
+                let v = check(
+                    &auth,
+                    subject,
+                    &mut checked,
+                    S::WriteAttribute,
+                    Resource::Node(*node),
+                )
+                .and_then(|_| cells(&mut checked, *node, std::slice::from_ref(attr)));
+                (checked, v)
+            }
+            Command::RowAppend { node, set, .. } => {
+                let mut checked = Checked::empty("ROW_APPEND");
+                let members: Vec<Key> = self
+                    .schema
+                    .catalog
+                    .attr_sets
+                    .get(set)
+                    .map(|s| s.members.clone())
+                    .unwrap_or_default();
+                let v = check(
+                    &auth,
+                    subject,
+                    &mut checked,
+                    S::WriteAttribute,
+                    Resource::Node(*node),
+                )
+                .and_then(|_| cells(&mut checked, *node, &members));
+                (checked, v)
+            }
+            Command::Action { node, .. } => {
+                let mut checked = Checked::empty("ACTION");
+                let v = check(
+                    &auth,
+                    subject,
+                    &mut checked,
+                    S::InvokeAction,
+                    Resource::Node(*node),
+                );
+                (checked, v)
+            }
+            Command::SchemaTxn { .. } | Command::Grant { .. } | Command::Revoke { .. } => {
+                let mut checked = Checked::empty(match cmd {
+                    Command::SchemaTxn { .. } => "SCHEMA_TXN",
+                    Command::Grant { .. } => "GRANT",
+                    _ => "REVOKE",
+                });
+                let v = check(
+                    &auth,
+                    subject,
+                    &mut checked,
+                    S::Administer,
+                    Resource::Database,
+                );
+                (checked, v)
+            }
+            Command::AdvanceTime { .. } => {
+                // The Host moves journal time with its trusted subject.
+                let mut checked = Checked::empty("ADVANCE_TIME");
+                checked.scopes.push("administer");
+                checked.targets.push("journal time".into());
+                let err = KernelError::new(
+                    codes::FORBIDDEN,
+                    "journal time is the Host's to move",
+                    format!("subject `{}` may not advance it", subject.id),
+                );
+                (checked, Err(err))
+            }
+        };
+        match verdict {
+            Ok(()) => Verdict::Allow(record(subject, true, &checked, None)),
+            Err(err) => Verdict::Deny(
+                err,
+                record(subject, false, &checked, checked.scopes.last().copied()),
+            ),
+        }
+    }
+
     pub fn plan(&self, cmd: &Command, subject: &Subject) -> Result<Planned, KernelError> {
         match cmd {
             Command::CreateNode {
@@ -1864,6 +2108,9 @@ impl EngineState {
                     self.mark_state(*sibling);
                 }
             }
+            RecordData::Authz { .. } => {
+                // A decision, not a fact: it changes no state (SPEC-03 §9.12a).
+            }
             RecordData::AdvanceTime { to_us } => {
                 // The deadlines are NOT fired here: the timer-authored ACTION
                 // records that follow in this txn do it (SPEC-03 §9.12), so
@@ -2099,7 +2346,8 @@ impl EngineState {
                 RecordData::SchemaTxn { .. }
                 | RecordData::Grant { .. }
                 | RecordData::Revoke { .. }
-                | RecordData::AdvanceTime { .. } => {}
+                | RecordData::AdvanceTime { .. }
+                | RecordData::Authz { .. } => {}
             }
         }
         nodes

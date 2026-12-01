@@ -51,6 +51,8 @@ pub enum RecordKind {
     /// `ADVANCE_TIME {to_us}` — journal time (SPEC-03 §9.12). Appended after
     /// the frozen thirteen, so every earlier tag keeps its number.
     AdvanceTime = 14,
+    /// `AUTHZ` — an authorization decision (SPEC-03 §9.12a).
+    Authz = 15,
 }
 
 impl RecordKind {
@@ -71,6 +73,7 @@ impl RecordKind {
             12 => Revoke,
             13 => Commit,
             14 => AdvanceTime,
+            15 => Authz,
             _ => return None,
         })
     }

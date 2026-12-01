@@ -436,13 +436,14 @@ fn advance_time_layout() {
         (RecordKind::Revoke, 12),
         (RecordKind::Commit, 13),
         (RecordKind::AdvanceTime, 14),
+        (RecordKind::Authz, 15),
     ];
     for (kind, tag) in numbered {
         assert_eq!(kind as u8, tag, "{kind:?}");
         assert_eq!(RecordKind::from_u8(tag), Some(kind));
     }
     assert_eq!(RecordKind::from_u8(0), None);
-    assert_eq!(RecordKind::from_u8(15), None);
+    assert_eq!(RecordKind::from_u8(16), None);
 
     golden(
         Record::new(RecordData::AdvanceTime {
@@ -471,4 +472,67 @@ fn advance_time_layout() {
         Record::decode(RecordKind::AdvanceTime, &long),
         Err(RecordError::Trailing { bytes: 1 })
     );
+}
+
+/// `AUTHZ` (SPEC-03 §9.12a): text, a decision byte, text, two counted text
+/// lists, a missing-scope flag. Pinned byte for byte.
+#[test]
+fn authz_layout() {
+    let allow = Record::new(RecordData::Authz {
+        subject: String::from("bob"),
+        allow: true,
+        command: String::from("ATTR_SET"),
+        scopes: vec![String::from("write_attribute")],
+        targets: vec![String::from("node 7")],
+        missing: None,
+    });
+    assert_eq!(rec_kind(&allow), RecordKind::Authz);
+    let bytes = allow.encode();
+    // "bob" | 01 | "ATTR_SET" | 1 | "write_attribute" | 1 | "node 7" | 00
+    assert_eq!(
+        hex(&bytes),
+        "03000000626f620108000000415454525f534554010000000f00000077726974655f61747472696275746501000000060000006e6f6465203700"
+    );
+    assert_eq!(
+        Record::decode(RecordKind::Authz, &bytes).expect("round trip"),
+        allow
+    );
+    let deny = Record::new(RecordData::Authz {
+        subject: String::from("bob"),
+        allow: false,
+        command: String::from("ACTION"),
+        scopes: vec![String::from("invoke_action")],
+        targets: vec![String::from("node 7")],
+        missing: Some(String::from("invoke_action")),
+    })
+    .encode();
+    let text = |t: &str| {
+        let mut b = (t.len() as u32).to_le_bytes().to_vec();
+        b.extend_from_slice(t.as_bytes());
+        b
+    };
+    let mut want = text("bob");
+    want.push(0);
+    want.extend(text("ACTION"));
+    want.extend(1u32.to_le_bytes());
+    want.extend(text("invoke_action"));
+    want.extend(1u32.to_le_bytes());
+    want.extend(text("node 7"));
+    want.push(1);
+    want.extend(text("invoke_action"));
+    assert_eq!(deny, want, "a deny carries the missing scope last");
+    // A decision byte that is neither.
+    let mut bad = bytes.clone();
+    bad[7] = 7;
+    assert_eq!(
+        Record::decode(RecordKind::Authz, &bad),
+        Err(RecordError::BadTag {
+            field: "decision",
+            tag: 7
+        })
+    );
+}
+
+fn rec_kind(rec: &Record) -> RecordKind {
+    rec.kind()
 }

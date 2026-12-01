@@ -584,6 +584,7 @@ fn encode_timing(w: &mut W, t: &TransitionTiming) {
 
 fn encode_grant_target(w: &mut W, t: &GrantTarget) {
     match t {
+        GrantTarget::Database => w.u8(3),
         GrantTarget::Graph(k) => {
             w.u8(1);
             w.key(k);
@@ -872,6 +873,7 @@ fn decode_grant_target(r: &mut R) -> Result<GrantTarget, OpsError> {
     match r.u8()? {
         1 => Ok(GrantTarget::Graph(r.key()?)),
         2 => Ok(GrantTarget::Node(lattice_core::ids::NodeId(r.u32()?))),
+        3 => Ok(GrantTarget::Database),
         other => Err(OpsError::UnknownValueTag { tag: other }),
     }
 }

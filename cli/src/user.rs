@@ -164,6 +164,7 @@ fn drop(global: &Global, name: &str, out: &mut Out) -> Result<(), CliError> {
         .filter(|grant| grant.subject == name)
         .map(|grant| {
             let target = match &grant.target {
+                lattice_schema::entities::GrantTarget::Database => String::from("the database"),
                 lattice_schema::entities::GrantTarget::Graph(key) => format!("graph `{key}`"),
                 lattice_schema::entities::GrantTarget::Node(node) => format!("node {}", node.0),
             };
