@@ -283,9 +283,12 @@ pub fn read_machine(
     MachineFacts::decode(&data).map(Some)
 }
 
-/// Unlink `machine.v<N>` files other than `keep` (with the snapshot they
-/// belong to). Returns the ids removed.
+/// Unlink the `machine.v<N>` files of snapshots nobody keeps — the same
+/// generations [`crate::manifest::retained_generations`] keeps: the live
+/// snapshot and the one `MANIFEST.prev` names (a sidecar goes with its
+/// snapshot). Returns the ids removed.
 pub fn gc_machine(dir: &Path, keep: u64) -> Result<Vec<u64>, MachineFactsError> {
+    let retained = crate::manifest::retained_generations(dir, keep);
     let mut removed = Vec::new();
     let entries = fs::read_dir(dir).map_err(|e| MachineFactsError::Io(e.to_string()))?;
     for entry in entries.flatten() {
@@ -299,7 +302,7 @@ pub fn gc_machine(dir: &Path, keep: u64) -> Result<Vec<u64>, MachineFactsError> 
         let Ok(id) = stem.parse::<u64>() else {
             continue;
         };
-        if id != keep {
+        if !retained.contains(&id) {
             fs::remove_file(entry.path()).map_err(|e| MachineFactsError::Io(e.to_string()))?;
             removed.push(id);
         }

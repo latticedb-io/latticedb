@@ -353,15 +353,20 @@ pub fn open_db_dir(
         }
     }
 
-    // GC orphan parts (listed parts are alive; unlisted + past grace go).
+    // GC orphan parts (listed parts are alive — the live generation's and
+    // the previous one's, which the fallback of SPEC-03 §8 names; unlisted
+    // + past grace go).
     let parts_dir = db_dir.join("parts");
     let mut orphans_removed = 0usize;
     if parts_dir.exists() {
-        let listed: std::collections::BTreeSet<String> = manifest
+        let mut listed: std::collections::BTreeSet<String> = manifest
             .parts
             .iter()
             .map(|p| format!("{:012}.lpart", p))
             .collect();
+        if let Some(previous) = read_previous(db_dir) {
+            listed.extend(previous.parts.iter().map(|p| format!("{p:012}.lpart")));
+        }
         for entry in fs::read_dir(&parts_dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -389,6 +394,26 @@ fn mtime_age(path: &Path) -> Result<Duration, ManifestError> {
         })
 }
 
+/// `MANIFEST.prev` when it exists and parses: the generation before the
+/// live one, the fallback of SPEC-03 §8.
+fn read_previous(db_dir: &Path) -> Option<Manifest> {
+    read_toml(&db_dir.join(PREVIOUS_MANIFEST)).ok()
+}
+
+/// The snapshot generations that stay on disk (SPEC-03 §9.12c): the live
+/// one and the one `MANIFEST.prev` names — for as long as that file is the
+/// fallback, a fallback is only as good as the files it names. Anything
+/// older goes once past the reader-grace window. Ascending, without repeats.
+pub fn retained_generations(db_dir: &Path, live: u64) -> Vec<u64> {
+    let mut ids = vec![live];
+    if let Some(previous) = read_previous(db_dir) {
+        ids.push(previous.snapshot_id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// Is a superseded file past the reader-grace window (SPEC-03 §3, §7)?
 ///
 /// A **zero grace keeps nothing**: the file goes at once, whatever the clock
@@ -407,11 +432,14 @@ fn past_grace(path: &Path, grace_secs: u64) -> Result<bool, ManifestError> {
 
 const SNAPSHOT_PREFIX: &str = "snapshot.v";
 
-/// Unlink `snapshot.v<N>` files other than `keep` whose mtime age exceeds
-/// `grace_secs` — the reader-grace window of SPEC-03 §3 (the previous
-/// snapshot is unlinked only once no reader can still hold it). Returns the
-/// ids removed, ascending.
+/// Unlink the `snapshot.v<N>` files nobody needs — neither the live
+/// generation nor the one `MANIFEST.prev` names
+/// ([`retained_generations`]) — whose mtime age exceeds `grace_secs`, the
+/// reader-grace window of SPEC-03 §3 (a superseded snapshot is unlinked only
+/// once no reader can still hold it; a zero grace holds nobody back).
+/// Returns the ids removed, ascending.
 pub fn gc_snapshots(db_dir: &Path, keep: u64, grace_secs: u64) -> Result<Vec<u64>, ManifestError> {
+    let retained = retained_generations(db_dir, keep);
     let mut removed = Vec::new();
     for entry in fs::read_dir(db_dir)? {
         let entry = entry?;
@@ -426,7 +454,7 @@ pub fn gc_snapshots(db_dir: &Path, keep: u64, grace_secs: u64) -> Result<Vec<u64
         let id: u64 = stem.parse().map_err(|_| ManifestError::Invalid {
             reason: format!("snapshot id out of range: {name}"),
         })?;
-        if id == keep {
+        if retained.contains(&id) {
             continue;
         }
         if past_grace(&entry.path(), grace_secs)? {

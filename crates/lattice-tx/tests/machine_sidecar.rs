@@ -249,7 +249,9 @@ fn a_damaged_sidecar_refuses_the_open() {
     }
 }
 
-/// Only the current snapshot's sidecar is kept.
+/// The current generation's sidecar and the previous one's are kept — the
+/// previous generation stays whole as the fallback (SPEC-03 §8, §9.12c) —
+/// and older ones go with their snapshots.
 #[test]
 fn old_sidecars_go_with_their_snapshots() {
     let (mut kernel, dir, _order) = open("sidecar-gc");
@@ -264,8 +266,8 @@ fn old_sidecars_go_with_their_snapshots() {
     kept.sort();
     assert_eq!(
         kept,
-        vec![String::from("machine.v3")],
-        "the current one only"
+        vec![String::from("machine.v2"), String::from("machine.v3")],
+        "the current one and the previous generation's; the oldest is gone"
     );
     kernel.close().expect("close");
 }

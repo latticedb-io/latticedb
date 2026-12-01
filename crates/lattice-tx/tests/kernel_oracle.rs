@@ -679,8 +679,9 @@ fn sft_1_1_across_1000_randomized_logs_the_kernel_is_deterministic() {
 
 /// D4 against the clock (CI, 2026-12-01): the files a log leaves must not
 /// depend on how long the log took. The reader grace here is zero, so the
-/// superseded snapshot goes at once — in a run that took a moment and in one
-/// that crossed a second boundary between its two checkpoints alike.
+/// generation nobody needs goes at once — in a run that took a moment and in
+/// one that crossed a second boundary between two checkpoints alike — while
+/// the one `MANIFEST.prev` names stays as the fallback (SPEC-03 §8, §9.12c).
 #[test]
 fn the_files_a_log_leaves_do_not_depend_on_how_long_it_took() {
     fn run(dir: &Path, pause: Option<Duration>) -> Vec<(PathBuf, Vec<u8>)> {
@@ -706,8 +707,9 @@ fn the_files_a_log_leaves_do_not_depend_on_how_long_it_took() {
                 },
             )
             .expect("create");
+        kernel.checkpoint().expect("checkpoint");
         // The first snapshot was written at creation; a slow runner gets a
-        // second boundary in before the next checkpoint.
+        // second boundary in before the checkpoint that retires it.
         if let Some(pause) = pause {
             std::thread::sleep(pause);
         }
@@ -720,12 +722,21 @@ fn the_files_a_log_leaves_do_not_depend_on_how_long_it_took() {
     let files_quick = run(&quick, None);
     let files_slow = run(&slow, Some(Duration::from_millis(1_200)));
     assert_eq!(files_quick, files_slow, "one reality, whatever the clock");
-    assert!(
-        files_quick
+    let names = |files: &[(PathBuf, Vec<u8>)]| -> Vec<String> {
+        files
             .iter()
-            .all(|(path, _)| path != Path::new("snapshot.v1")),
-        "the superseded snapshot is gone in both: {:?}",
-        files_quick.iter().map(|(p, _)| p).collect::<Vec<_>>()
+            .map(|(p, _)| p.to_string_lossy().into_owned())
+            .collect()
+    };
+    assert!(
+        !names(&files_quick).iter().any(|n| n == "snapshot.v1"),
+        "the oldest generation is gone in both: {:?}",
+        names(&files_quick)
+    );
+    assert!(
+        names(&files_quick).iter().any(|n| n == "snapshot.v2"),
+        "the previous generation stays, whole, as the fallback: {:?}",
+        names(&files_quick)
     );
     let _ = std::fs::remove_dir_all(&quick);
     let _ = std::fs::remove_dir_all(&slow);

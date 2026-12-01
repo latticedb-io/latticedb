@@ -7,7 +7,7 @@
 //! - `gc_snapshots`: superseded snapshots go once past the reader grace.
 
 use lattice_storage::journal::{JournalWriter, RecordKind, TxnLsns};
-use lattice_storage::manifest::gc_snapshots;
+use lattice_storage::manifest::{Manifest, gc_snapshots, open_db_dir};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -218,4 +218,88 @@ fn a_timed_grace_is_read_in_full_not_truncated_to_seconds() {
         "past a second in full, not in the truncated reading"
     );
     assert!(dir.join("snapshot.v3").is_file(), "not past it yet");
+}
+
+/// SPEC-03 §8 with §9.12c: the generation `MANIFEST.prev` names stays on
+/// disk — a fallback is only as good as the files it names — while anything
+/// older goes. (Found by CI, 2026-12-01: with a zero reader grace the
+/// previous snapshot went at once, and the fallback of SFT-8.3 had nothing
+/// left to fall back to.)
+#[test]
+fn the_generation_the_previous_manifest_names_stays() {
+    let dir = test_dir("gc_snapshots_previous_generation");
+    std::fs::create_dir_all(&dir).unwrap();
+    for id in 1..=4 {
+        std::fs::write(dir.join(format!("snapshot.v{id}")), b"snapshot").unwrap();
+    }
+    let previous = Manifest {
+        snapshot_id: 2,
+        ..Manifest::fresh()
+    };
+    std::fs::write(dir.join("MANIFEST.prev"), previous.to_toml().expect("toml")).unwrap();
+
+    // Live is 3: 3 and the previous generation's 2 stay; 1 and 4 are nobody's.
+    assert_eq!(gc_snapshots(&dir, 3, 0).unwrap(), vec![1, 4]);
+    assert!(dir.join("snapshot.v2").is_file(), "the fallback's snapshot");
+    assert!(dir.join("snapshot.v3").is_file(), "the live one");
+
+    // The next swap moved the fallback on to 3: now 2 is nobody's.
+    let previous = Manifest {
+        snapshot_id: 3,
+        ..Manifest::fresh()
+    };
+    std::fs::write(dir.join("MANIFEST.prev"), previous.to_toml().expect("toml")).unwrap();
+    assert_eq!(gc_snapshots(&dir, 4, 0).unwrap(), vec![2]);
+    assert!(dir.join("snapshot.v3").is_file(), "now the fallback's");
+}
+
+/// The previous generation is kept whole — its parts too: after a swap
+/// that dropped merged inputs, the inputs stay for as long as
+/// `MANIFEST.prev` names them; a true orphan goes (zero grace).
+#[test]
+fn the_previous_generations_parts_stay_with_its_snapshot() {
+    let dir = test_dir("open_db_dir_previous_generation");
+    std::fs::create_dir_all(dir.join("parts")).unwrap();
+    let write = |name: &str| {
+        std::fs::write(dir.join("parts").join(name), b"part").unwrap();
+    };
+    // Inputs 1 and 2 were merged into 3; 4 was never anything's.
+    write("000000000001.lpart");
+    write("000000000002.lpart");
+    write("000000000003.lpart");
+    write("000000000004.lpart");
+    std::fs::write(dir.join("snapshot.v2"), b"snapshot").unwrap();
+    std::fs::write(dir.join("snapshot.v3"), b"snapshot").unwrap();
+    let generation = |generation: u64, snapshot_id: u64, parts: &[u64]| Manifest {
+        generation,
+        snapshot_id,
+        parts: parts.to_vec(),
+        ..Manifest::fresh()
+    };
+    std::fs::write(
+        dir.join("MANIFEST.prev"),
+        generation(2, 2, &[1, 2]).to_toml().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("MANIFEST"),
+        generation(3, 3, &[3]).to_toml().unwrap(),
+    )
+    .unwrap();
+
+    let (_live, _tmps, orphans) = open_db_dir(&dir, 0).expect("open");
+    assert_eq!(orphans, 1, "only the true orphan goes");
+    assert!(
+        dir.join("parts/000000000001.lpart").is_file(),
+        "a fallback's part"
+    );
+    assert!(
+        dir.join("parts/000000000002.lpart").is_file(),
+        "a fallback's part"
+    );
+    assert!(
+        dir.join("parts/000000000003.lpart").is_file(),
+        "the live one"
+    );
+    assert!(!dir.join("parts/000000000004.lpart").exists(), "the orphan");
 }
