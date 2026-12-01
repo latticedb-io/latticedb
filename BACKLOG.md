@@ -81,7 +81,7 @@ plus a `.checkpoint` — from memory).
 | 17 | SQ-13 | T-315 | `shared_key` cursor parameters | DECIDED — SPEC-02 §12.12 |
 | 18 | SQ-33 | T-319, T-406 | Arrow schemas, `order`, `window` undefined | DECIDED — SPEC-02 §12.13: one `(node_id, k)` order, no `order` field in v1, `window` = largest page / `budget` = per-fetch allowance, Arrow field table |
 | 19 | SQ-12 | T-315, SQ-43 | engine holds every cell in memory | decided by SQ-43 targets |
-| 20 | SQ-43 | SQ-12, M5 | no scale / performance targets | DECIDED 2026-11-28 — config with defaults, nothing hardcoded |
+| 20 | SQ-43 | SQ-12, M5 | no scale / performance targets | DECIDED 2026-11-28 — config with defaults; the proposed numbers CONFIRMED 2026-12-01 as written, to be refined at M5 by T-508 (research + the owner's discussion) |
 | 21 | SQ-26 | T-316 | when checkpoints and merges run | DECIDED 2026-11-29 — SPEC-03 §9.13: explicit + `storage.checkpoint_journal_bytes`, synchronous; kernel limits = config in the six existing groups (T-316) |
 | 22 | SQ-25 | T-316 | zstd ON in spec, OFF in build | DECIDED 2026-11-29 — SPEC-03 §9.14: ON as the spec says, implemented INSIDE T-316 (owner) — size threshold, temporal chain, config level |
 | 23 | SQ-22 | T-316, T-319 | who creates subjects and verifiers | DECIDED 2026-11-29 — SPEC-02 §12.15: CLI `user …` writes a TOML secrets file; the PostgreSQL / RFC 5802 verifier string (T-316) |
@@ -93,14 +93,14 @@ plus a `.checkpoint` — from memory).
 | 29 | SQ-10 | T-317 | no code for a state-locked write | DECIDED 2026-11-30 — SPEC-02 §12.17: `FORBIDDEN` + hint, no new code; one code per kind of failure |
 | 30 | SQ-11 | T-319 | `CURSOR_EXPIRED` has no code | DECIDED — SPEC-02 §12.11 |
 | 31 | SQ-05 | T-319 | PROXY v2 length read little-endian | DECIDED 2026-12-01 — SPEC-02 §12.20: upstream byte order; FIXED in the parser (TLV tail skipped, LOCAL accepted) |
-| 32 | SQ-34 | T-402 | TLS design | rustls, pin frame + config |
-| 33 | SQ-35 | T-401 | admin gRPC has no proto | design together |
-| 34 | SQ-36 | T-312 | `schema_read` has no source | wire `SCHEMA_READ` |
-| 35 | SQ-37 | T-403, T-404 | REST/WS and SPA shapes | design together |
-| 36 | SQ-06, SQ-38 | T-405 | pooler language and v1 scope | Rust per ARCH §3 |
-| 37 | SQ-39 | T-407 | backup and audit export formats | checkpoint + copy; pinned export |
-| 38 | SQ-40 | T-311 | Kotlin SDK surface | typed mirror of the kernel API |
-| 39 | SQ-41 | T-504 | index-module seam undefined | define the trait |
+| 32 | SQ-34 | T-402 | TLS design | DECIDED 2026-12-01 — SPEC-02 §12.25: `STARTTLS 0x0D`, rustls, TLS 1.2 min / 1.3 preferred, certificate paths in `auth`, ALPN `h2` admin only |
+| 33 | SQ-35 | T-401 | admin gRPC has no proto | DECIDED 2026-12-01 — (a) in the order (c): after the data plane; the proto and metric list are the architect pair's draft (delegated by the owner), a DEC for review |
+| 34 | SQ-36 | T-312 | `schema_read` has no source | DECIDED 2026-12-01 — (a): SPEC-02 §12.27, `SCHEMA_READ 0x39`, tags with T-406's |
+| 35 | SQ-37 | T-403, T-404 | REST/WS and SPA shapes | DECIDED 2026-12-01 — (c) then (a): T-408 researches and the owner discusses before T-403 |
+| 36 | SQ-06, SQ-38 | T-405 | pooler language and v1 scope | SQ-38 DECIDED 2026-12-01 — (a) for v1 (SPEC-02 §12.28), (c) at v1.x (BL-04); language Rust per ARCH §3 |
+| 37 | SQ-39 | T-407 | backup and audit export formats | DECIDED 2026-12-01 — (a): SPEC-02 §12.28 — checkpoint + file set + sealed segments; audit export JSON Lines |
+| 38 | SQ-40 | T-311 | Kotlin SDK surface | DECIDED 2026-12-01 — (a): typed commands, suspend calls, `Flow` over Arrow; a DSL is v1.x (BL-05); starts after the Rust track |
+| 39 | SQ-41 | T-504 | index-module seam undefined | DECIDED 2026-12-01 — (a): an in-process trait registered by name, contract-tested with stubs; no dynamic loading in v1; T-504 at M5 |
 | 40 | SQ-44, SQ-45 | T-315, M6.1 | segment chains: order and append routing | RESEARCH R-1, R-2 — first-pass recommendation in `docs/SHARDING.md` §7.2 |
 | 41 | SQ-13 | T-315 | `shared_key` must span several nodes sharing a KeyType | DECIDED — SPEC-02 §12.12 |
 | 42 | SQ-47, SQ-50, SQ-51, SQ-49 | M6 | LSN scope, placement metadata, id allocation, replication protocol | RESEARCH R-5, R-6 — first-pass recommendation in §7.2 |
@@ -123,8 +123,8 @@ plus a `.checkpoint` — from memory).
 | 57 | ED-39 | T-317 review | a guard on a τ with a lag poisoned the kernel; a lag elapsing was no evaluation point | FIXED in T-317 (SPEC-01 §19 DEC-12) |
 | 58 | ED-40 | T-318 | two GUARD edges with the same σ between one source and target — only the first is ever fired | FIXED in T-325 — every matching edge is evaluated, each with its own lag |
 | 59 | SQ-62 | M4 (the Kotlin SDK) | where the SDKs live — one repository or one each | DECIDED 2026-11-30 — (b): the Rust workspace stays, one repository per non-Rust SDK, the contract produced here (ARCHITECTURE §3) |
-| 62 | SQ-64 | T-319 | the control TLVs §12.19 does not pin, RESUME's place in the handshake, `NO_OPEN_TXN` missing from the registry | DECIDED 2026-12-01 — (a) with reservations + RESUME (b): SPEC-02 §12.23 (the tag table, `credit_bytes` required, `NO_OPEN_TXN 0x031A`, the audit's moves, pools at `0x0100+`, RESUME between PARAMS and AUTH); IMPLEMENTED |
-| 63 | SQ-65 | T-319 | ARCH §8 says async session tasks; the listener is one thread per connection | DECIDED 2026-12-01 — (a): SPEC-02 §12.24 amends §12.8 — threads until a profile's session target or QUIC requires a runtime; the model becomes host configuration; ARCH §3/§8 and MANIFEST amended |
+| 62 | SQ-64 | T-319 | the control TLVs §12.19 does not pin, RESUME's place in the handshake, `NO_OPEN_TXN` missing from the registry | DECIDED 2026-12-01 — (a) with reservations + RESUME (b): SPEC-02 §12.23 (…, RESUME between PARAMS and AUTH — CONFIRMED 2026-12-01); IMPLEMENTED |
+| 63 | SQ-65 | T-319 | ARCH §8 says async session tasks; the listener is one thread per connection | DECIDED 2026-12-01 — (a): SPEC-02 §12.24 amends §12.8 — threads until a profile's session target (§12.26, CONFIRMED 2026-12-01) or QUIC requires a runtime; the model becomes host configuration |
 | 64 | ED-44 | T-303 | the SCRAM cooldown never ends (no clock in `cooldowns`) | RECORDED 2026-12-01 — T-320 (WPT-4.2) |
 | 65 | ED-45 | T-319 | watch fan-out resolves `readable_nodes` per session per unit | RECORDED 2026-12-01 — measure at T-320 (WPT-9.3) |
 | 66 | ED-46 | T-319 | `EVENT` carries no `delta` | RECORDED 2026-12-01 — `event_delta 0x0078` reserved by SPEC-02 §12.23; T-406 |
@@ -1532,3 +1532,10 @@ project now reaches `running` on time).
 **ED-46 · `EVENT` carries no `delta` · T-319 · T-406.** §9's `WATCH_EVENT {epoch, kind, node, delta}`: the listener carries epoch, kind, node, transition and the `Enabled` flag; an attribute event's new value waits for the Arrow/value codec (ED-18, SQ-33). `event_delta 0x0078` is reserved by SPEC-02 §12.23.
 
 **ED-47 · `LINK`'s params have two code-owned readings · T-319 · SQ-32.** The listener reads `AUX 0x0034` (a u32); the wire crate's own command decoder reads a byte of `EDGE_ID 0x0033` (the placeholder-grade layer, ED-18). The listener's is the one a client can use; fold the other into SQ-32's decision. **FIXED in T-319 (SPEC-02 §12.22):** `AUX 0x0034` is `LINK`'s params; the decoder reads it.
+
+
+**Decisions of 2026-12-01 (owner) — the M3/M4 queue, recorded together.** SQ-34 → SPEC-02 §12.25 (`STARTTLS 0x0D`, rustls; the frame type named by the owner, the rest the recommendation approved with it). SQ-36 → §12.27 (`SCHEMA_READ 0x39`; its tags are pinned with T-406's read pool — one DEC). SQ-39 and SQ-38 → §12.28 (backup = checkpoint + file set + sealed segments; audit export JSON Lines; the pooler as a churn absorber, identity translation by token at v1.x — BL-04). SQ-35: (a) in the order (c) — and the owner then delegated the admin plane's plan itself to the architect pair (T-401, last in M4's Rust track). SQ-40: (a), a DSL at v1.x (BL-05). SQ-37: (c) then (a), researched in T-408 and discussed with the owner before T-403. SQ-41: (a), at M5 (T-504). SQ-43: confirmed as written; M5 is an independent stage — its numbers are refined by T-508's research right before M5, not now. SQ-65's trigger: the session targets are §12.26 (dev 64, laptop 256, server 2 048, analytics 512; above 4 096 a runtime is needed). RESUME's placement: confirmed, §12.23. **Why the order:** the owner's instruction of the day — finish everything in M3/M4 except the Kotlin SDK, without breaks; M5's questions wait for M5. The Rust track (T-319 remainder, T-320, T-402, T-406, T-405, T-401, T-407) runs first; the Kotlin track (T-311, T-312, T-408, T-403, T-404) and the Supervisor sign-off come after it (AGENTS rule 14).
+
+**BL-04 · Identity translation by a pooler token · v1.x · architect pair, 2026-12-01 (SQ-38 (c), the owner: "don't forget it").** The pooler authenticates upstream with a token that carries the client's identity, so it can pool connections across clients without holding anyone's credential. Needs a new auth method in §4's registry and a token format; until then the pooler is the churn absorber of SPEC-02 §12.28. Open when a second pooler consumer or a churn measurement asks for cross-client pooling.
+
+**BL-05 · A Kotlin DSL for the SDK · v1.x · architect pair, 2026-12-01 (SQ-40).** The SDK ships typed commands and suspend calls (T-311); a builder DSL on top of them is a later ergonomics layer, designed with the SDK's first users.

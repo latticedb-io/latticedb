@@ -118,3 +118,12 @@ decision log or MANIFEST §10) approved by the architect pair. **No silent spec 
 No SQL, no query planner, no general OLAP engine, no JSON type, no document store, no
 state-write API, no arbitrary user code, no wall-clock predicates, no ANN/BM25 in core
 v1, no multi-master distribution, no manual state management. Full list: MANIFEST §4.
+
+14. **Delegated decisions and milestone discipline (owner-mandated, 2026-12-01).**
+    Inside a task, an option that is not a major architectural change is analysed,
+    decided and recorded (a DEC or a BACKLOG entry with the reasoning) by the lead
+    agent without waiting for the owner; the owner is told in the next report. A
+    major architectural change — a pillar, a spec's frozen body, the crate layout,
+    a milestone's scope — stops and asks. Milestones are independent stages: while
+    one is in progress, a later milestone's questions are not raised; they are
+    researched right before their milestone and decided then.

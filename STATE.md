@@ -251,3 +251,12 @@ never advances (ED-16); wire command layer still placeholder-grade until T-319 (
 
 spec refs cited → acceptance tests green → Supervisor sign-off → TASKS.md updated →
 no unplanned features. Every test is functional (data/state assertions), never "exit 0".
+
+- **The owner's working mode (2026-12-01):** finish everything in M3/M4 except the
+  Kotlin SDK, without breaks in the middle; then the admin plane too (its plan is the
+  architect pair's — delegated); the Kotlin track and the Supervisor sign-off after all
+  of it. Options inside a task that are not major architectural changes are decided and
+  recorded by the lead agent (AGENTS rule 14). M5's questions wait for M5 (T-508).
+  Decisions recorded: SPEC-02 §12.25 (TLS), §12.26 (session targets), §12.27
+  (`SCHEMA_READ`), §12.28 (backup, audit export, the pooler's v1); BACKLOG BL-04
+  (pooler token, v1.x), BL-05 (Kotlin DSL, v1.x); T-408, T-508 opened.

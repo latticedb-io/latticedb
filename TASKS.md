@@ -102,16 +102,25 @@ corrected 2026-11-28 from the crate manifests and test imports — Supervisor ve
 
 ## M4 — external surfaces (protocol clients only) + TLS + pooler
 
+> **Sequence (owner, 2026-12-01):** the Rust track first, without breaks — T-402 → T-406 →
+> T-405 → T-401 → T-407, after M3 closes (T-319 remainder, T-320). The Kotlin track
+> (T-311 → T-312 → T-408 → T-403 → T-404, in the owner's `sdk-kotlin` / `gateway-*` repos)
+> and the Supervisor sign-off come after all of it. T-406's Rust side does not wait for
+> the SDK; its JVM acceptance test does. The admin plane (T-401) is planned and drafted
+> by the architect pair (delegated 2026-12-01; AGENTS rule 14). M5 is an independent
+> stage: its scale targets are refined by T-508 right before it.
+
 | ID | Task | Spec refs | Acceptance | Deps | Status |
 |---|---|---|---|---|---|
 | T-311 | Kotlin SDK core (`sdk-kotlin` repo) | SPEC-02 (client side) | mirrors WPT-2–5 acceptance from JVM | T-301–T-305, T-319 | pending (moved from M3, DEC 2026-11-28; toolchain decided — STATE.md) |
-| T-312 | MCP gateway: 16 tools | SPEC-04 §3–§7 | MCT-3.1–3.3, 4.x, 5.x, 6.1–6.3, 7.1–7.2 | T-308–T-310, T-319 | pending (moved from M3, DEC 2026-11-28) |
-| T-401 | Admin gRPC: health, metrics, SchemaAdmin, storage ops | SPEC-02 §11 | WPT-11.1–11.2, WPT-1.2 | T-308, T-319 | pending |
+| T-312 | MCP gateway: 16 tools | SPEC-04 §3–§7 | MCT-3.1–3.3, 4.x, 5.x, 6.1–6.3, 7.1–7.2 | T-308–T-310, T-319 | pending (moved from M3, DEC 2026-11-28) — Kotlin, `gateway-mcp` repo (ARCH §3), after T-311; `schema_read` is the wire read `SCHEMA_READ` (SPEC-02 §12.27) |
+| T-401 | Admin gRPC: health, metrics, SchemaAdmin, storage ops | SPEC-02 §11 | WPT-11.1–11.2, WPT-1.2 | T-308, T-319, T-402 | pending — after T-402, T-406, T-405; the proto and the metric list are the architect pair's draft as a DEC (SQ-35, delegated 2026-12-01), tonic on the admin listener with mTLS |
 | T-402 | TLS-at-origin + PROXY v2 live | SPEC-02 §3 | WPT-3.3–3.4 in real TLS setup | T-302, T-319 | pending |
-| T-403 | REST/WS gateway (Kotlin) | SPEC-04 shapes over REST | parity tests vs MCP reads | T-312 | pending |
+| T-408 | **Research: REST/WS and SPA shapes** (SQ-37, owner 2026-12-01) — a paper with options and a recommendation, discussed with the owner before T-403 | SPEC-04 | the owner's decision recorded as a DEC | T-311, T-312 | pending (the Kotlin track) |
+| T-403 | REST/WS gateway (Kotlin) | SPEC-04 shapes over REST | parity tests vs MCP reads | T-312, T-408 | pending |
 | T-404 | SPA read views (minimal) | SPEC-04 §4 shapes | visual + parity vs wire reads | T-403 | pending |
-| T-405 | Pooler sidecar: identity translation, churn absorption | ARCH §2, §10 | WPT-5 churn variant through pooler; identity map e2e | T-305, T-311 (language: BACKLOG SQ-06) | pending |
-| T-406 | Arrow payload completion | SPEC-02 §2; D-10.6 | zero-copy JVM read test (WPT-8.3 via SDK) | T-308, T-311 | pending |
+| T-405 | Pooler sidecar: churn absorption (v1 scope, SPEC-02 §12.28) | ARCH §2, §10; SPEC-02 §12.28, §12.23 | WPT-5 churn variant through pooler: a lost upstream is replaced and the session resumed by its token, the client unaware | T-305, T-319, T-402 | pending — Rust (SQ-06); no cross-subject pooling, no credential in the pooler; identity translation by token is BL-04 (v1.x) |
+| T-406 | Arrow payload completion — the live reads over the wire (`DATA_ARROW` for SNAPSHOT / NODE_READ / CURSOR_FETCH, BLOCKERS and HISTORY shapes, `SCHEMA_READ 0x39`), the read tags pinned by DEC | SPEC-02 §2, §8, §12.13, §12.27; D-10.6 | WPT-8.1–8.4 over live sockets from Rust; the zero-copy JVM read test (WPT-8.3 via SDK) follows with T-311 | T-308, T-319 | pending |
 | T-407 | Audit export seed | SPEC-02 §11 | segment export → reimport verify (SFT-6.3) | T-401 | pending |
 
 ## M6 — sharding and replication (planned, not scheduled — `docs/SHARDING.md`)
@@ -134,7 +143,8 @@ database-wide identity; SQ-07 is decided with shard groups in mind.
 
 | ID | Task | Spec refs | Acceptance | Deps | Status |
 |---|---|---|---|---|---|
-| T-501 | Compaction under load | SPEC-03 §7 | SFT-7.1–7.4 under sustained parallel write load | M3 | pending |
+| T-508 | **Research: the scale and performance targets refined** (SQ-43, owner 2026-12-01) — measured against the finished M3/M4 implementation, then discussed with the owner; sets M5's gates | SQ-43 | the numbers as a DEC | M3, M4 | pending — M5's first task |
+| T-501 | Compaction under load | SPEC-03 §7 | SFT-7.1–7.4 under sustained parallel write load | M3, T-508 | pending |
 | T-502 | Fuzz expansion: full oracle | SPEC-03 §1 | SFT-1.1 across 1000 randomized logs | T-208 | review (Supervisor) — ran early (2026-11-30; it depends only on T-208): the kernel-level oracle `lattice-tx` kernel_oracle — 1000 seeded logs × 40 commands over the whole command surface, each run twice in fresh databases: identical transcripts (every reply and refusal), identical state digests live and after a reopen (D2), every file on disk byte-identical (D4; the snapshot and parts after a checkpoint — D3); the oracle asserts its own coverage (≈ 4 850 nodes, 820 actions, 1 240 deadline firings, 36 spawns, 550 txn commits, 880 ORDER_CONFLICT commits, 11 refusal codes per 1000 logs); two mutations killed (a random value in `written_us`; a reopen losing journal time). ~27 s; `LATTICEDB_ORACLE_LOGS` overrides the count |
 | T-503 | Audit export complete | SPEC-02 §11 | archive/reimport cycle green | T-407 | pending |
 | T-504 | Index-module seam validation | ARCH §13 M5 | seam contract tests (ANN/BM25 stubs) | T-308 | pending |
