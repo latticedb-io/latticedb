@@ -271,3 +271,13 @@ no unplanned features. Every test is functional (data/state assertions), never "
   touched test files were run); commit messages through a file (backticks in `-m`
   ran a shell command and ate a word). Next: T-320 (the WPT pass over live
   sockets), then the M3 tag, then T-402.
+
+- **T-320 done (2026-12-01) — review.** `crates/latticedb/tests/wpt_sockets.rs` (11) over the
+  shared harness (`tests/support/harness.rs`, `include!`d — no visibility edits).
+  Listener changes on the way: a failed command's txn stays ended until
+  COMMIT/ROLLBACK (SPEC-02 §12.30); `HotOptions` + `ServeHandle::reload` (the
+  hot class: keepalive, credit for new sessions); the fan-out reads a unit
+  whole (page grows on a boundary — a real loss found by WPT-6.2). 59 mutations
+  killed in all; 567 workspace tests green, three runs under 3x contention.
+  ED-51 (WATCH_PAUSED notice → T-406), ED-52 (no reload trigger → T-401).
+  Next: the M3 exit check and tag, then T-402.

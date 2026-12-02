@@ -154,6 +154,22 @@ and, where a contract decision is involved, its DEC.
   the keepalive misses, its open txn rolled back.
   Tests: `latticedb` host_serve, 5 (two databases, a deadline fires under the
   served clock, the binary stopped by SIGTERM); 53 mutations killed in all.
+- **T-320, the WPT pass over live sockets** (SPEC-02 §2–§10): WPT-2.3, 5.1,
+  5.2, 6.2, 7.2–7.5, 9.1, 9.3, 10.3 and 10.6 run against the real listener —
+  a thousand pipelined writes equal their serial replay to the byte; a txn
+  whose middle command fails applies none of its commands even when pipelined
+  (SPEC-02 §12.30: the failed txn stays ended until COMMIT or ROLLBACK);
+  hints list every alternative and a retry built from the hint succeeds; the
+  cascade guard, the journal's AUTHZ records, 500 concurrent mutations and
+  five subscribers × a thousand events lossless and in order, a stalled
+  consumer that slows no one, every tunable at its legal extreme with the
+  same result, and the keepalive reloading live while the frame clamp waits
+  for a restart (`ServeHandle::reload`).
+- **A watch could lose one event at a page boundary**: a committed unit
+  the kernel's 64-event page cut in two was advanced past on its first
+  half, and its remaining events were skipped forever. Units are now read
+  whole — the page grows until they are.
+  Tests: `latticedb` wpt_sockets, 11; 59 mutations killed in all.
 
 ### Changed
 

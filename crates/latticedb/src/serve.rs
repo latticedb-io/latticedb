@@ -121,6 +121,40 @@ pub struct ServeOptions {
     pub secret_fn: SessionSecretFn,
 }
 
+/// The hot-reloadable class of the listener's parameters (SPEC-02 §10,
+/// WPT-10.6): read at every use, so a reload reaches new traffic at once.
+/// The keepalive applies to every session at its next tick; the credit is
+/// what a new session's READY grants — an open session keeps the credit it
+/// holds (the window is the client's to renew, §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HotOptions {
+    pub keepalive_interval_ms: u64,
+    pub keepalive_misses: u32,
+    pub credit_frames: u32,
+    pub credit_bytes: u64,
+}
+
+impl HotOptions {
+    fn of(options: &ServeOptions) -> Self {
+        Self {
+            keepalive_interval_ms: options.keepalive_interval_ms,
+            keepalive_misses: options.keepalive_misses,
+            credit_frames: options.credit_frames,
+            credit_bytes: options.credit_bytes,
+        }
+    }
+
+    /// The PING interval.
+    pub fn interval(&self) -> Duration {
+        Duration::from_millis(self.keepalive_interval_ms.max(1))
+    }
+
+    /// What a handshake or a begun frame gets: interval × misses.
+    pub fn budget(&self) -> Duration {
+        self.interval().saturating_mul(self.keepalive_misses.max(1))
+    }
+}
+
 /// A running listener: where it listens and a handle to stop it. A Host
 /// serves one or more databases — one kernel thread each — and a connection
 /// picks one by the key HELLO names.
@@ -135,9 +169,37 @@ pub struct ServeHandle {
     /// In `serve`'s order: the UDS acceptor, then the TCP one if any.
     acceptors: Vec<JoinHandle<()>>,
     kernel_threads: Vec<JoinHandle<()>>,
+    hot: Arc<Mutex<HotOptions>>,
 }
 
 impl ServeHandle {
+    /// Apply the hot-reloadable class from `next` (SPEC-02 §10, WPT-10.6):
+    /// the keepalive interval and misses — every session, at its next tick —
+    /// and the credit a new session's READY grants. Returns the keys that
+    /// changed, in the config's order. Everything else in `next` is the
+    /// caller's restart-required business and is not read.
+    pub fn reload(&self, next: &ServeOptions) -> Vec<&'static str> {
+        let mut hot = locked(&self.hot);
+        let mut applied = Vec::new();
+        if hot.keepalive_interval_ms != next.keepalive_interval_ms {
+            hot.keepalive_interval_ms = next.keepalive_interval_ms;
+            applied.push("network.keepalive_interval_ms");
+        }
+        if hot.keepalive_misses != next.keepalive_misses {
+            hot.keepalive_misses = next.keepalive_misses;
+            applied.push("network.keepalive_misses");
+        }
+        if hot.credit_frames != next.credit_frames {
+            hot.credit_frames = next.credit_frames;
+            applied.push("network.credit_frames");
+        }
+        if hot.credit_bytes != next.credit_bytes {
+            hot.credit_bytes = next.credit_bytes;
+            applied.push("network.credit_bytes");
+        }
+        applied
+    }
+
     /// The keys served, in registry order.
     pub fn keys(&self) -> Vec<String> {
         self.databases.keys().cloned().collect()
@@ -372,8 +434,10 @@ pub fn serve_many(
     }
     let (back_tx, back_rx) = sync_channel::<(String, Kernel)>(map.len());
     let stopping = Arc::new(AtomicBool::new(false));
+    let hot = Arc::new(Mutex::new(HotOptions::of(&options)));
     let shared = Arc::new(Shared {
         auth: Mutex::new(auth),
+        hot,
         options,
         next_session: Mutex::new(1),
         sessions_per_subject: Mutex::new(BTreeMap::new()),
@@ -414,11 +478,13 @@ pub fn serve_many(
         stopping,
         acceptors,
         kernel_threads,
+        hot: Arc::clone(&shared.hot),
     })
 }
 
 struct Shared {
     auth: Mutex<AuthEngine>,
+    hot: Arc<Mutex<HotOptions>>,
     options: ServeOptions,
     next_session: Mutex<u64>,
     sessions_per_subject: Mutex<BTreeMap<String, u32>>,
@@ -428,13 +494,9 @@ struct Shared {
 }
 
 impl Shared {
-    /// The handshake gets the keepalive budget: interval × misses.
-    fn handshake_timeout(&self) -> Duration {
-        Duration::from_millis(
-            self.keepalive_interval_ms
-                .max(1)
-                .saturating_mul(u64::from(self.keepalive_misses.max(1))),
-        )
+    /// The hot-reloadable parameters as they stand.
+    fn hot(&self) -> HotOptions {
+        *locked(&self.hot)
     }
 }
 
@@ -887,6 +949,7 @@ impl Outbox {
         self.queue.pop_front()
     }
 
+    /// The client's grant (§6): the window is the client's to set.
     fn grant(&mut self, frames: u32, bytes: u64) {
         self.frames = self.frames.saturating_add(frames);
         self.bytes = self.bytes.saturating_add(bytes);
@@ -981,7 +1044,7 @@ fn serve_connection(
 ) -> Result<(), String> {
     let max_frame = shared.max_frame_bytes;
     // The handshake gets the keepalive budget: interval × misses.
-    let handshake_timeout = shared.handshake_timeout();
+    let handshake_timeout = shared.hot().budget();
     // -- HELLO: the version gate, the capabilities, the database.
     let hello = match read_handshake(&mut stream, max_frame, handshake_timeout) {
         Ok(f) => f,
@@ -1243,7 +1306,7 @@ fn new_queue(shared: &Shared) -> Result<(Arc<Mutex<WatchQueue>>, UnixStream), St
     // waits on a connection.
     tell.set_nonblocking(true)
         .map_err(|e| format!("the session's wakeup pipe: {e}"))?;
-    let room = shared.credit_frames.max(1) as usize;
+    let room = shared.hot().credit_frames.max(1) as usize;
     Ok((
         Arc::new(Mutex::new(WatchQueue::new(room, Some(tell)))),
         wake,
@@ -1330,10 +1393,11 @@ fn session_loop(
     if !token.is_empty() {
         ready.put(RESUME_TOKEN, token);
     }
-    ready.put(CREDIT, shared.credit_frames.to_le_bytes().to_vec());
-    ready.put_u64(CREDIT_BYTES, shared.credit_bytes);
+    let hot = shared.hot();
+    ready.put(CREDIT, hot.credit_frames.to_le_bytes().to_vec());
+    ready.put_u64(CREDIT_BYTES, hot.credit_bytes);
     send(stream, &Frame::new(FrameType::Ready, ready.encode())).map_err(failed)?;
-    let mut outbox = Outbox::new(shared.credit_frames, shared.credit_bytes);
+    let mut outbox = Outbox::new(hot.credit_frames, hot.credit_bytes);
     let mut delivery = Delivery::default();
     // A resumed session's backlog needs no push of its own: the kernel's
     // wake (a byte already in the pipe) delivers it at the first read.
@@ -1382,14 +1446,15 @@ fn session_body(
     sent: &mut BTreeMap<u64, u64>,
 ) -> Result<bool, String> {
     let mut misses = 0u32;
-    let interval = Duration::from_millis(shared.keepalive_interval_ms.max(1));
     loop {
+        // Read at every turn: a reload reaches this session at its next tick.
+        let hot = shared.hot();
         let frame = match read_frame(
             stream,
             Some(&line.wake),
             max_frame,
-            interval,
-            shared.handshake_timeout(),
+            hot.interval(),
+            hot.budget(),
         ) {
             Ok(f) => f,
             Err(ReadFault::Idle) => {
@@ -1397,7 +1462,7 @@ fn session_body(
                     return Err("the listener is stopping".into());
                 }
                 misses += 1;
-                if misses >= shared.keepalive_misses.max(1) {
+                if misses >= hot.keepalive_misses.max(1) {
                     return Err("keepalive misses exceeded".into());
                 }
                 // PING is a TLV frame too (§12.19): a nonce the PONG echoes.
@@ -1758,24 +1823,21 @@ fn authenticate(
                 r.put(AUTH_STEP, vec![2]);
                 r.put_str(AUTH_DATA, &server_first);
                 send(stream, &Frame::new(FrameType::Auth, r.encode()))?;
-                let second = match read_handshake(
-                    stream,
-                    shared.max_frame_bytes,
-                    shared.handshake_timeout(),
-                ) {
-                    Ok(f) => f,
-                    Err(ReadFault::Idle) => return Err("no AUTH step 2 in time".into()),
-                    Err(e @ (ReadFault::Closed(_) | ReadFault::Woken)) => {
-                        return Err(e.to_string());
-                    }
-                    Err(ReadFault::Refused(code, r)) => {
-                        let _ = send(
-                            stream,
-                            &Frame::new(FrameType::Error, error_payload(0, code, &r, "")),
-                        );
-                        return Err(r);
-                    }
-                };
+                let second =
+                    match read_handshake(stream, shared.max_frame_bytes, shared.hot().budget()) {
+                        Ok(f) => f,
+                        Err(ReadFault::Idle) => return Err("no AUTH step 2 in time".into()),
+                        Err(e @ (ReadFault::Closed(_) | ReadFault::Woken)) => {
+                            return Err(e.to_string());
+                        }
+                        Err(ReadFault::Refused(code, r)) => {
+                            let _ = send(
+                                stream,
+                                &Frame::new(FrameType::Error, error_payload(0, code, &r, "")),
+                            );
+                            return Err(r);
+                        }
+                    };
                 let t2 = TlvMap::decode_request(&second.payload).map_err(|e| e.to_string())?;
                 let client_final = t2.get_str(AUTH_DATA).unwrap_or("").to_string();
                 let mut engine = locked(&shared.auth);
@@ -1897,6 +1959,10 @@ struct SessionState {
     subject: Subject,
     /// The token a reconnect may resume this session by.
     token: String,
+    /// A command failed inside the explicit txn and aborted it: the
+    /// request_id of that command until the client ends the txn
+    /// (SPEC-02 §12.30). Nothing behind it in the pipeline runs.
+    txn_aborted: Option<u64>,
     watches: BTreeMap<u64, Watch>,
     next_watch: u64,
     queue: Arc<Mutex<WatchQueue>>,
@@ -1954,6 +2020,7 @@ fn kernel_thread(
                         SessionState {
                             subject,
                             token,
+                            txn_aborted: None,
                             watches: BTreeMap::new(),
                             next_watch: 1,
                             queue,
@@ -2059,9 +2126,34 @@ fn kernel_thread(
                     )));
                     continue;
                 };
+                // A txn a failed command aborted stays ended until the client
+                // commits or rolls it back (SPEC-02 §12.30): nothing behind
+                // that command in the pipeline runs on its own.
+                if let Some(failed) = state.txn_aborted {
+                    let _ = reply.send(Err(error_payload(
+                        request_id,
+                        codes::NO_OPEN_TXN,
+                        "txn aborted",
+                        &format!(
+                            "request {failed} aborted the txn; TXN_ROLLBACK or TXN_COMMIT ends it — this command was not run"
+                        ),
+                    )));
+                    continue;
+                }
                 let subject = state.subject.clone();
+                let in_txn = kernel.in_txn(session);
                 let result = decode_command(frame_type, &payload)
                     .and_then(|cmd| kernel.execute(session, &subject, &cmd));
+                if in_txn && result.is_err() {
+                    // The kernel ends a txn a command failed in; a command
+                    // that failed before the kernel saw it ends it here.
+                    if kernel.in_txn(session) {
+                        let _ = kernel.rollback_txn(session);
+                    }
+                    if let Some(s) = sessions.get_mut(&session) {
+                        s.txn_aborted = Some(request_id);
+                    }
+                }
                 let committed = result.is_ok() && !kernel.in_txn(session);
                 let answer = result
                     .map(|r| ack_payload(request_id, &r))
@@ -2076,15 +2168,43 @@ fn kernel_thread(
                 begin,
                 reply,
             } => {
-                let outcome = match begin {
-                    Some(true) => kernel.begin_txn(session).map(|()| TlvMap::new()),
-                    Some(false) => kernel.commit_txn(session).map(|lsns| {
+                let aborted = sessions.get(&session).and_then(|s| s.txn_aborted);
+                let refused = |failed: u64, committed: bool| {
+                    KernelError::new(
+                        codes::NO_OPEN_TXN,
+                        "txn aborted",
+                        format!(
+                            "request {failed} aborted the txn; {}",
+                            if committed {
+                                "nothing was committed"
+                            } else {
+                                "it is rolled back, nothing applied"
+                            }
+                        ),
+                    )
+                };
+                let outcome = match (begin, aborted) {
+                    (Some(true), Some(failed)) => Err(refused(failed, false)),
+                    (Some(true), None) => kernel.begin_txn(session).map(|()| TlvMap::new()),
+                    (Some(false), Some(failed)) => {
+                        if let Some(s) = sessions.get_mut(&session) {
+                            s.txn_aborted = None;
+                        }
+                        Err(refused(failed, true))
+                    }
+                    (Some(false), None) => kernel.commit_txn(session).map(|lsns| {
                         let mut t = TlvMap::new();
                         t.put_u64(FIRST_LSN, lsns.first);
                         t.put_u64(LAST_LSN, lsns.last);
                         t
                     }),
-                    None => kernel.rollback_txn(session).map(|()| TlvMap::new()),
+                    (None, Some(_)) => {
+                        if let Some(s) = sessions.get_mut(&session) {
+                            s.txn_aborted = None;
+                        }
+                        Ok(TlvMap::new())
+                    }
+                    (None, None) => kernel.rollback_txn(session).map(|()| TlvMap::new()),
                 };
                 if begin == Some(false) && outcome.is_ok() {
                     fan_out(&kernel, &mut sessions);
@@ -2262,22 +2382,31 @@ fn fan_out(kernel: &Kernel, sessions: &mut BTreeMap<u64, SessionState>) {
                 continue;
             };
             let mut cursor = watch.cursor;
+            // A unit is read whole or not at all: a page that ends inside a
+            // unit is re-read larger, so the cursor never steps into a unit
+            // whose events continue past the page (they would be skipped
+            // forever — the next page is strictly after the cursor).
+            let mut page_size = EVENT_PAGE;
             'pages: loop {
-                let page = kernel.watch_events_since_as(cursor, EVENT_PAGE, &state.subject);
+                let page = kernel.watch_events_since_as(cursor, page_size, &state.subject);
                 if page.is_empty() {
                     break;
                 }
-                let more = page.len() == EVENT_PAGE;
+                let full = page.len() == page_size;
                 let mut i = 0;
                 while i < page.len() {
                     let lsn = page[i].lsn;
+                    let width = page[i..].iter().take_while(|e| e.lsn == lsn).count();
+                    if full && i + width == page.len() {
+                        page_size = page_size.saturating_mul(4);
+                        continue 'pages;
+                    }
                     let unit: Vec<WatchEvent> = page[i..]
                         .iter()
                         .take_while(|e| e.lsn == lsn)
                         .filter(|e| watch.matches(kernel, e))
                         .cloned()
                         .collect();
-                    let width = page[i..].iter().take_while(|e| e.lsn == lsn).count();
                     if unit.len() > queue.room {
                         // The window cannot hold the unit whole: the watch
                         // keeps its place until credit comes.
@@ -2290,7 +2419,7 @@ fn fan_out(kernel: &Kernel, sessions: &mut BTreeMap<u64, SessionState>) {
                     cursor = lsn;
                     i += width;
                 }
-                if !more {
+                if !full {
                     break;
                 }
             }

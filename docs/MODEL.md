@@ -482,6 +482,14 @@ checkpoint makes a stream seek again.
 - **[S] The Host serves several databases** — one kernel thread each, its
   journal, its sequencer, its sessions — and HELLO's key picks one (ARCH §4);
   the policy table and the session cap are the Host's.
+- **[S] A failed command ends the explicit txn** (SPEC-02 §12.30): it stays
+  ended until the client's TXN_ROLLBACK (acknowledged) or TXN_COMMIT (refused
+  `NO_OPEN_TXN`); the commands behind the failure in the pipeline are refused
+  by name, never run as auto-commit.
+- **[S] The hot-reloadable class** (§10, WPT-10.6) — keepalive interval and
+  misses, the credit a new session's READY grants — applies at once through
+  `ServeHandle::reload`; `max_frame` and the rest wait for a restart. The
+  Host process has no trigger for it yet (ED-52: the admin plane's).
 - **[D] The Host clock's call** (`ServeHandle::advance_time`) crosses the
   database's own queue; journal time moves under the Host's subject `host`,
   and a tick that fired deadlines is a committed unit like any other — its
@@ -561,3 +569,5 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-506 fallback | `MANIFEST.prev` was kept as the fallback, but the previous snapshot's life was the clock accident above — the fallback served a fast run and not a slow one, and its sidecar went at once | SPEC-03 §3 and §8 read together: the generation `MANIFEST.prev` names is kept whole until the next swap | fixed: `manifest::retained_generations` (§9.12c) — found when ED-49's fix broke SFT-8.3 in CI |
 | process | a fix was pushed after running only the two test files it touched; CI found the break it caused in a third (SFT-8.3) | the testing law: the whole suite before every push, the more so for a fix in a shared path | the whole workspace suite runs before each commit from here on |
 | T-319 listener | a read that timed out mid-frame dropped the partial bytes and the next read took the rest as a new frame — a desync for a client that paused inside a frame past the keepalive interval | a begun frame is not an idle connection; the keepalive measures time between frames | fixed: a begun frame gets the keepalive budget, a tick never cuts it (ED-50); found by the wakeup's own test |
+| T-319 fan-out | a unit the 64-event page cut in two was advanced past on its first half; the rest of its events were skipped forever | a committed unit is read whole or not at all | fixed in T-320's WPT-6.2: the page grows until the unit is whole |
+| T-320 tests | three socket tests failed under load and looked like server faults | all three were the tests': subscribers racing the writers' first commits, a foreground client that never renewed its credit (64 frames = READY's grant, the law), a fixed session number under concurrency | fixed in the harness: subscribe before writing, renew as consumed, no fixed ids; the fan-out bug above was the one real fault |
