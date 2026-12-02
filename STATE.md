@@ -318,3 +318,8 @@ no unplanned features. Every test is functional (data/state assertions), never "
   and a line with `tests run: 0` is never a kill; always grep the full log for it). Harness: `lattice_schema::entities::*` is imported once, in the harness —
   a test that glob-imports it too makes the harness's look unused to clippy.
   Next: T-410 (design approved), then T-405, T-401, T-407.
+- ED-66 (2026-12-02): the owner ran `serve` during a 3x stress run and hit a keepalive-budget
+  flake in a test. Stress runs saturate CPU and disk on the owner's own machine: a session left
+  silent for its budget is closed by design, so a test that measures a tick must not leave
+  setup latency between a session's last frame and the frame it begins. Tell the owner when a
+  stress run is in flight; keep budgets wide where the tick, not the budget, is under test.

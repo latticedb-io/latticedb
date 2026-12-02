@@ -1648,16 +1648,22 @@ fn an_idle_subscriber_is_woken_by_the_kernel() {
 #[test]
 fn a_frame_in_two_parts_survives_a_wake_in_between() {
     let fx = database("wake-mid-frame");
-    // Interval 100 ms, budget 300 ms: the pause below outlasts one tick.
+    // Interval 100 ms: the pause below outlasts one tick. The budget is
+    // twenty intervals — the test measures the tick, not how fast the
+    // machine runs what stands between the halves (ED-66).
     let tune = Tune {
         keepalive_ms: 100,
+        keepalive_misses: 20,
         ..Tune::default()
     };
     let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let mut a = Session::connect_uds(&fx, &tune, 1);
+    // The writer connects first: from `a`'s last frame to the half frame
+    // below stands nothing but a round trip of its own, so a slow setup
+    // elsewhere never spends `a`'s budget before the frame begins.
+    let mut b = Session::connect_uds(&fx, &tune, 2);
     let sub = decode(&a.request(FrameType::WatchSub, TlvMap::new()));
     let watch = sub.get_u64(WATCH_ID).expect("watch id");
-    let mut b = Session::connect_uds(&fx, &tune, 2);
 
     // Half of a PING, then an event the kernel pushes, a pause past one
     // keepalive interval, then the other half.
@@ -1672,7 +1678,7 @@ fn a_frame_in_two_parts_survives_a_wake_in_between() {
     // begun frame.
     std::thread::sleep(Duration::from_millis(150));
     a.conn.write(&bytes[3..]);
-    // The PING is answered whole, and the event arrives — in either order:
+    // The PONG is answered whole, and the event arrives — in either order:
     // a wake that lands at the boundary before the half frame was even seen
     // delivers the event first.
     let mut pong = None;
@@ -1689,6 +1695,14 @@ fn a_frame_in_two_parts_survives_a_wake_in_between() {
             FrameType::Event => {
                 assert_eq!(decode(&f).get_u64(WATCH_ID), Some(watch));
                 event = Some(f);
+            }
+            // The server's keepalive is control (§5), never a cut: it is
+            // answered as any client would, and the stream stays in sync.
+            FrameType::Ping => {
+                let mut answer = TlvMap::new();
+                answer.put_u64(REQUEST_ID, 0);
+                answer.put_u64(NONCE, decode(&f).get_u64(NONCE).unwrap_or(0));
+                a.conn.send(FrameType::Pong, &answer);
             }
             other => panic!("nothing else: {other:?}"),
         }
