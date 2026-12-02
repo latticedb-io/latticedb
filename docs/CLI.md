@@ -303,7 +303,16 @@ socket removed. The CLI refuses a database a served Host holds (above).
   relative to the Host directory unless absolute.
 - `network.listen_uds` is relative to the Host directory; an empty
   `network.listen_tcp` means no TCP listener (a plaintext TCP listener is
-  admitted only where the policy table says so; TLS is T-402's).
+  admitted only where the policy table says so).
+- TLS at origin (SPEC-02 §12.25): `auth.tls_cert_file` and `auth.tls_key_file`
+  name the listener's certificate and key, PEM, together; `auth.tls_ca_file`
+  the CAs whose client certificates are verified (a policy rule under
+  `verify_ca` or `verify_full` requires it, or the Host does not start).
+  Relative paths resolve under the Host directory; empty means no TLS. The
+  TCP listener then grants `STARTTLS` after PARAMS.
+- `network.proxy_protocol = true` when a PROXY v2 sender sits in front of
+  the TCP listener: the header is the connection's first bytes and the
+  address it names is the connection's source (SPEC-02 §12.20).
 - A profile whose `network.session_target` is above the threads ceiling
   (4 096 — SPEC-02 §12.26) is refused at start by name: it needs a session
   runtime this build does not have.

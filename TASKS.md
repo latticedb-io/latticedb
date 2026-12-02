@@ -72,8 +72,8 @@ corrected 2026-11-28 from the crate manifests and test imports — Supervisor ve
 > kernel, T-319, T-320); the integration-level WPTs green over live connections for
 > everything the data plane carries without TLS and Arrow (T-319, T-320). The WPTs that
 > need TLS or Arrow — 1.1's TCP+mTLS leg, 3.3–3.4, 4.1 over mTLS, 5.5, 6.1, 7.1, 8.x —
-> are ARCHITECTURE §13's M4 row (TLS-at-origin, Arrow payloads): they close in T-402 and
-> T-406. The tasks sit in review for the Supervisor's sign-off (deferred to the V1 gate
+> are ARCHITECTURE §13's M4 row (TLS-at-origin, Arrow payloads): the TLS-gated ones
+> closed in T-402 (2026-12-02), the Arrow-gated ones close in T-406. The tasks sit in review for the Supervisor's sign-off (deferred to the V1 gate
 > at the owner's instruction, 2026-12-01).
 
 > **Re-cut 2026-11-28** (MANIFEST §10 "Sequence re-cut"): the core is assembled and proven
@@ -90,7 +90,7 @@ corrected 2026-11-28 from the crate manifests and test imports — Supervisor ve
 |---|---|---|---|---|---|
 | T-301 | Framing, type registry, TLV | SPEC-02 §2 | WPT-2.1–2.3 | T-111 | done (codec level; live forms → T-319/T-320) |
 | T-302 | Handshake, capabilities, PROXY v2 | SPEC-02 §3 | WPT-3.1–3.4 | T-301 | done (unit level; live forms → T-319/T-320; byte order: SQ-05) |
-| T-303 | Auth: policy table, SCRAM, cert, UDS | SPEC-02 §4 | WPT-4.1–4.5 | T-302 | done (in-process; live forms → T-319/T-320) |
+| T-303 | Auth: policy table, SCRAM, cert, UDS | SPEC-02 §4 | WPT-4.1–4.5 | T-302 | done (in-process; live forms → T-319/T-320, the TLS forms → T-402) |
 | T-304 | Sessions, pipelining, TXN frames | SPEC-02 §5 | WPT-5.1–5.2 | T-302 | done (codec level; kernel form → T-313, wire form → T-320) |
 | T-305 | Resume, keepalive, cancellation | SPEC-02 §5 | WPT-5.3–5.6 | T-304 | done (5.3/5.4 codec level; 5.5/5.6 untested → T-319/T-320) |
 | T-306 | Credit flow control | SPEC-02 §6 | WPT-6.1–6.2 | T-304 | done (codec level; live forms → T-320) |
@@ -124,10 +124,10 @@ corrected 2026-11-28 from the crate manifests and test imports — Supervisor ve
 
 | ID | Task | Spec refs | Acceptance | Deps | Status |
 |---|---|---|---|---|---|
-| T-311 | Kotlin SDK core (`sdk-kotlin` repo) | SPEC-02 (client side) | mirrors WPT-2–5 acceptance from JVM | T-301–T-305, T-319 | pending (moved from M3, DEC 2026-11-28; toolchain decided — STATE.md) |
+| T-311 | Kotlin SDK core (`sdk-kotlin` repo) | SPEC-02 (client side) | mirrors WPT-2–5 acceptance from JVM | T-301–T-305, T-319 | pending (moved from M3, DEC 2026-11-28; toolchain decided — STATE.md). Client law: SPEC-02 §12.31 — STARTTLS after PARAMS by capability, close if not granted, bind SCRAM under TLS |
 | T-312 | MCP gateway: 16 tools | SPEC-04 §3–§7 | MCT-3.1–3.3, 4.x, 5.x, 6.1–6.3, 7.1–7.2 | T-308–T-310, T-319 | pending (moved from M3, DEC 2026-11-28) — Kotlin, `gateway-mcp` repo (ARCH §3), after T-311; `schema_read` is the wire read `SCHEMA_READ` (SPEC-02 §12.27) |
 | T-401 | Admin gRPC: health, metrics, SchemaAdmin, storage ops | SPEC-02 §11 | WPT-11.1–11.2, WPT-1.2 | T-308, T-319, T-402 | pending — after T-402, T-406, T-405; the proto and the metric list are the architect pair's draft as a DEC (SQ-35, delegated 2026-12-01), tonic on the admin listener with mTLS |
-| T-402 | TLS-at-origin + PROXY v2 live | SPEC-02 §3 | WPT-3.3–3.4 in real TLS setup | T-302, T-319 | pending |
+| T-402 | TLS-at-origin + PROXY v2 live | SPEC-02 §3, §4, §10, §12.20, §12.25, §12.31 | WPT-3.3–3.4 in real TLS setup; WPT-1.1 (TCP+mTLS leg), WPT-4.1, WPT-4.3 live | T-302, T-319 | review (Supervisor) — 2026-12-02: rustls (`ring`) on the listener's blocking sockets, `STARTTLS` after PARAMS granted by capability `STARTTLS(7)`, client certificates verified and optional, `client_cert` by CN then SAN URI, `scram_sha_256_plus` channel binding enforced, PROXY v2 live (`network.proxy_protocol`; the footgun guard peeks and closes). Host keys `auth.tls_cert_file`/`tls_key_file`/`tls_ca_file` (restart-required; a `verify_ca`/`verify_full` rule without the CA keeps the Host from starting). Found and fixed: three TLS stream faults (MODEL §11), the exact `tls_state` match, a PROXY header read as its signature. Tests: `latticedb` tls 13, lib tls 6, config_wpt10 11, `lattice-wire` auth_wpt4 12; 85 mutations killed in all; 589 workspace tests × 3 under contention. DEC-31 (delegated) records four readings; SQ-68 asks the owner to confirm STARTTLS's place |
 | T-408 | **Research: REST/WS and SPA shapes** (SQ-37, owner 2026-12-01) — a paper with options and a recommendation, discussed with the owner before T-403 | SPEC-04 | the owner's decision recorded as a DEC | T-311, T-312 | pending (the Kotlin track) |
 | T-403 | REST/WS gateway (Kotlin) | SPEC-04 shapes over REST | parity tests vs MCP reads | T-312, T-408 | pending |
 | T-404 | SPA read views (minimal) | SPEC-04 §4 shapes | visual + parity vs wire reads | T-403 | pending |

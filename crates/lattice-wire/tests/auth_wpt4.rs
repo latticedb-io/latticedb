@@ -627,3 +627,136 @@ fn uds_entries_by_uid_name_every_process_of_that_user() {
     );
     assert!(subject(1002, 7).is_err(), "an unmapped user is refused");
 }
+
+/// §12.25 (T-402): a rule's `tls_state` is the connection's minimum. `any`
+/// asks nothing; `none` asks for plaintext; `require` and `verify_ca` are
+/// satisfied by a connection that carries more than they ask — a client
+/// certificate does not fail a rule that wanted TLS only.
+#[test]
+fn a_rules_tls_state_is_the_connections_minimum() {
+    let table = |tls_state: TlsState| PolicyTable {
+        rules: vec![PolicyRule {
+            listener: "tcp".into(),
+            database: "any".into(),
+            subject_pattern: "*".into(),
+            source: "any".into(),
+            tls_state,
+            method: AuthMethod::ScramSha256,
+            scope_bound: vec![],
+        }],
+    };
+    let admits = |rule: TlsState, conn: TlsState| {
+        table(rule)
+            .match_rule("tcp", "db", "alice", "10.0.0.1", conn)
+            .is_some()
+    };
+    let states = [
+        TlsState::None,
+        TlsState::Require,
+        TlsState::VerifyCa,
+        TlsState::VerifyFull,
+    ];
+    for conn in states {
+        assert!(admits(TlsState::Any, conn), "any admits {conn:?}");
+    }
+    assert!(admits(TlsState::None, TlsState::None));
+    for conn in &states[1..] {
+        assert!(
+            !admits(TlsState::None, *conn),
+            "none is plaintext only, not {conn:?}"
+        );
+    }
+    assert!(!admits(TlsState::Require, TlsState::None));
+    for conn in &states[1..] {
+        assert!(admits(TlsState::Require, *conn), "require admits {conn:?}");
+    }
+    assert!(!admits(TlsState::VerifyCa, TlsState::None));
+    assert!(!admits(TlsState::VerifyCa, TlsState::Require));
+    assert!(admits(TlsState::VerifyCa, TlsState::VerifyCa));
+    assert!(admits(TlsState::VerifyCa, TlsState::VerifyFull));
+    assert!(!admits(TlsState::VerifyFull, TlsState::None));
+    assert!(!admits(TlsState::VerifyFull, TlsState::Require));
+    assert!(!admits(TlsState::VerifyFull, TlsState::VerifyCa));
+    assert!(admits(TlsState::VerifyFull, TlsState::VerifyFull));
+}
+
+/// §4, §12.25 (T-402): `scram_sha_256_plus` binds the exchange to the
+/// connection's TLS channel. The client says so in the gs2 flag
+/// (`p=tls-server-end-point`); the rule takes nothing else, and a
+/// connection without TLS has no channel to bind, so the flag is refused
+/// there whatever the rule.
+#[test]
+fn scram_plus_binds_the_exchange_to_the_tls_channel() {
+    let engine = |method: AuthMethod, tls_rule: TlsState| {
+        let mut engine = AuthEngine::new(PolicyTable {
+            rules: vec![PolicyRule {
+                listener: "tcp".into(),
+                database: "any".into(),
+                subject_pattern: "*".into(),
+                source: "any".into(),
+                tls_state: tls_rule,
+                method,
+                scope_bound: vec!["read_subtree".into()],
+            }],
+        });
+        engine.set_verifier("alice", "pw");
+        engine.nonce_fn = test_nonce;
+        engine
+    };
+    let bound_first = {
+        let mut client = TestClient::new("alice", "pw");
+        client.gs2 = "p=tls-server-end-point,,".into();
+        client.client_first()
+    };
+    let unbound_first = TestClient::new("alice", "pw").client_first();
+    let refused = |r: Result<_, AuthError>, why: &str| {
+        assert!(matches!(r, Err(AuthError::ChannelBinding)), "{why}: {r:?}");
+    };
+    let tls = TlsState::Require;
+
+    // The rule binds, the connection carries TLS, the client binds: the
+    // exchange runs and ends in the subject.
+    let mut plus = engine(AuthMethod::ScramSha256Plus, TlsState::Require);
+    let (server_first, server) = plus
+        .authenticate_scram("tcp", "db", "10.0.0.1", tls, &bound_first, None)
+        .expect("a bound exchange on a TLS connection");
+    let final_msg = {
+        // The proof covers the gs2 header the client opened with.
+        let mut c = TestClient::new("alice", "pw");
+        c.gs2 = "p=tls-server-end-point,,".into();
+        c.client_first_bare = format!("n={},r={}", c.username, c.cnonce);
+        c.client_final(&server_first)
+    };
+    let (_, decision) = plus
+        .complete_scram("tcp", "db", "10.0.0.1", tls, &server, &final_msg)
+        .expect("the bound exchange completes");
+    assert_eq!(decision.subject, "alice");
+    assert_eq!(decision.method, AuthMethod::ScramSha256);
+
+    // A client that does not bind meets a binding rule: refused before any
+    // exchange — the server-first never leaves.
+    let mut plus = engine(AuthMethod::ScramSha256Plus, TlsState::Require);
+    refused(
+        plus.authenticate_scram("tcp", "db", "10.0.0.1", tls, &unbound_first, None),
+        "an unbound client under a plus rule",
+    );
+    // No TLS, no channel: the flag is refused under a plain rule too, and
+    // a binding rule with `tls = any` admits no plaintext connection.
+    let mut plain = engine(AuthMethod::ScramSha256, TlsState::None);
+    refused(
+        plain.authenticate_scram("tcp", "db", "10.0.0.1", TlsState::None, &bound_first, None),
+        "a binding flag on a connection without TLS",
+    );
+    let mut plus_any = engine(AuthMethod::ScramSha256Plus, TlsState::Any);
+    refused(
+        plus_any.authenticate_scram("tcp", "db", "10.0.0.1", TlsState::None, &bound_first, None),
+        "a binding rule on a connection without TLS",
+    );
+
+    // The flag does not force a binding rule: a plain rule over TLS takes a
+    // binding client.
+    let mut plain_tls = engine(AuthMethod::ScramSha256, TlsState::Require);
+    plain_tls
+        .authenticate_scram("tcp", "db", "10.0.0.1", tls, &bound_first, None)
+        .expect("a plain rule admits a binding client on TLS");
+}

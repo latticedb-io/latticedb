@@ -170,6 +170,33 @@ and, where a contract decision is involved, its DEC.
   half, and its remaining events were skipped forever. Units are now read
   whole — the page grows until they are.
   Tests: `latticedb` wpt_sockets, 11; 59 mutations killed in all.
+- **T-402, TLS at origin** (SPEC-02 §12.25, §12.31): the TCP listener
+  carries TLS — rustls over `ring`, on the same blocking sockets, no
+  runtime. `STARTTLS` follows PARAMS, granted by the new capability
+  `STARTTLS(7)` (a client that asks and is not granted closes instead of
+  authenticating in plaintext; UDS, a second STARTTLS and anything after
+  AUTH are `CAPABILITY_MISMATCH`). Client certificates are verified when a
+  CA is configured and are optional; `client_cert` reads the subject from
+  the certificate's CN, then its SAN URIs, through the identity map.
+  `scram_sha_256_plus` now takes only a client bound to the TLS channel
+  (`p=tls-server-end-point`), and a rule's `tls_state` is the connection's
+  minimum: a `require` rule no longer refuses a client that presents a
+  certificate. A session ends with `close_notify`; the handshake has the
+  keepalive budget. **New host parameters:** `auth.tls_cert_file`,
+  `auth.tls_key_file`, `auth.tls_ca_file` (PEM, named together; a policy
+  rule under `verify_ca`/`verify_full` without the CA keeps the Host from
+  starting) — all restart-required, empty in every profile.
+- **PROXY v2 live** (SPEC-02 §12.20): `network.proxy_protocol` makes the
+  header the TCP connection's first bytes and the address it names the
+  connection's source — for the policy table and the cooldown. Without it
+  the signature is the footgun §3 names: the listener closes at once and
+  logs `PROXY_V2_UNEXPECTED`.
+  Tests: `latticedb` tls, 13 (WPT-3.3, 3.4, 1.1's TCP+mTLS leg, 4.1, 4.3
+  over live TLS; STARTTLS's rules, channel binding, a certificate the CA
+  did not sign, a silent handshake, a 48 KiB frame, RESUME inside TLS, the
+  Host from its files); lib `tls`, 6 (the identity reader, cut at every
+  byte); config_wpt10, 11; `lattice-wire` auth_wpt4, 12; 85 mutations
+  killed in all.
 
 ### Changed
 
@@ -247,6 +274,19 @@ and, where a contract decision is involved, its DEC.
   The link failed with "kernel invariant broken" and nothing could re-evaluate the
   guard when the lag elapsed. Now the guard is armed and waits, `BLOCKERS` reports
   `lag_pending` with the time remaining, and it fires when journal time passes the lag.
+- **Three faults in the listener's TLS stream** (ED-56, found by T-402's
+  live tests): a socket read was fed to rustls once and the rest dropped
+  (an 8 KiB frame stalled to the keepalive, a 20 KiB one ended
+  `BadRecordMac`); the frame reader polled the socket before reading
+  plaintext the connection already held; a written frame waited in the
+  connection because `write_all` does not flush. All three are fixed and
+  pinned by mutations.
+- **A `require` policy rule refused a client that presented a certificate**
+  (ED-53): `tls_state` matched exactly. A rule's state is now the
+  connection's minimum (SPEC-02 §12.31).
+- **The PROXY v2 footgun guard was codec-level only** (ED-54): the live
+  listener parsed a proxy's header as a frame. It now peeks the first
+  bytes and closes at once, by name.
 
 ## [0.1.0-alpha.1] — 2026-11-30
 

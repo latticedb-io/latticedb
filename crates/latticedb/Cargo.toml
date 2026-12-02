@@ -22,9 +22,18 @@ toml = "0.9"
 semver = "1"
 getrandom = "0.4"
 libc = "0.2"
+# `ring`: the leaner of rustls's two providers — a C toolchain builds it, no cmake.
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "logging",
+    "tls12",
+] }
+rustls-pemfile = "2"
 
 [dev-dependencies]
 lattice-storage = { path = "../lattice-storage" }
+rcgen = "0.13"
 toml = "0.9"
 yaml-rust2 = "0.13.2"
 

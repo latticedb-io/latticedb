@@ -47,14 +47,61 @@ impl AuthMethod {
     }
 }
 
-/// TLS state requirement for a rule (§4 policy fields).
+/// TLS state requirement for a rule (§4 policy fields), and — on a
+/// connection — the state the connection actually carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TlsState {
+    /// No condition on the connection's state.
     Any,
+    /// On a rule: plaintext only. On a connection: no TLS.
     None,
+    /// On a rule: TLS or better — a connection that carries more (a client
+    /// certificate) satisfies it (§12.25). On a connection: STARTTLS done,
+    /// no client certificate presented.
     Require,
+    /// On a rule: a verified client certificate or better. On a connection:
+    /// the client certificate verified against the host CA, its identity
+    /// not asserted.
     VerifyCa,
+    /// On a rule and on a connection: the client certificate's identity is
+    /// the session's (`client_cert` auth, §4).
     VerifyFull,
+}
+
+impl TlsState {
+    /// The policy table's name for the state (§4).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::None => "none",
+            Self::Require => "require",
+            Self::VerifyCa => "verify_ca",
+            Self::VerifyFull => "verify_full",
+        }
+    }
+
+    /// Where the state stands among `None < Require < VerifyCa < VerifyFull`;
+    /// `Any` stands nowhere.
+    fn level(self) -> u8 {
+        match self {
+            Self::Any => 0,
+            Self::None => 0,
+            Self::Require => 1,
+            Self::VerifyCa => 2,
+            Self::VerifyFull => 3,
+        }
+    }
+
+    /// Whether a connection in state `self` satisfies a rule's `requirement`
+    /// (§12.25): `any` asks nothing; `none` asks for plaintext; the rest are
+    /// minimums — a connection that carries more than asked satisfies them.
+    fn satisfies(self, requirement: TlsState) -> bool {
+        match requirement {
+            Self::Any => true,
+            Self::None => self == Self::None,
+            _ => self.level() >= requirement.level(),
+        }
+    }
 }
 
 /// One ordered policy rule (SPEC-02 §4):
@@ -106,6 +153,10 @@ pub enum AuthError {
     UnsupportedMethod {
         method: String,
     },
+    /// The client's channel-binding flag does not fit the connection or the
+    /// rule (§4, §12.25): a `scram_sha_256_plus` rule met without
+    /// `p=tls-server-end-point`, or a `p=` flag on a connection without TLS.
+    ChannelBinding,
     Scram(ScramError),
 }
 
@@ -126,6 +177,9 @@ impl fmt::Display for AuthError {
             }
             AuthError::UnsupportedMethod { method } => {
                 write!(f, "method `{method}` is not offered on this listener")
+            }
+            AuthError::ChannelBinding => {
+                write!(f, "channel binding does not fit the connection or the rule")
             }
             AuthError::Scram(e) => write!(f, "{e}"),
         }
@@ -240,7 +294,7 @@ impl PolicyTable {
                 && (r.database == "any" || r.database == database)
                 && (r.subject_pattern == "*" || subject_matches(&r.subject_pattern))
                 && (r.source == "any" || r.source == source)
-                && (r.tls_state == TlsState::Any || r.tls_state == tls_state)
+                && tls_state.satisfies(r.tls_state)
         })
     }
 
@@ -416,6 +470,17 @@ impl AuthEngine {
                 required: rule.method,
                 attempted: AuthMethod::ScramSha256,
             });
+        }
+        // Channel binding (§4, §12.25): the gs2 flag says whether the client
+        // binds the exchange to the connection's TLS channel
+        // (`p=tls-server-end-point`, RFC 5929). A `scram_sha_256_plus` rule
+        // takes nothing else; and on a connection without TLS there is no
+        // channel to bind, so a `p=` flag is refused whatever the rule. The
+        // server-final of step 2 checks the flag again inside the proof.
+        let offers_binding = client_first.starts_with("p=");
+        let bound = rule.method == AuthMethod::ScramSha256Plus;
+        if (bound && !offers_binding) || (offers_binding && tls == TlsState::None) {
+            return Err(AuthError::ChannelBinding);
         }
         let nonce_fn = nonce_fn.unwrap_or(self.nonce_fn);
         ScramServer::handle_client_first(client_first, nonce_fn, &self.scram_verifiers).map_err(

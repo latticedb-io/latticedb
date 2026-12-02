@@ -189,7 +189,8 @@ TLS-at-origin, PROXY v2 tolerated) · gRPC admin (DDL, metrics, ops).
 TCP+mTLS · cross-region/edge = TCP (QUIC post-1.0, ALPN reserved).
 
 **Wire protocol (Postgres-v3 discipline):** `[u8 type][u32 len][payload]` framing ·
-HELLO → TLS → PARAMS → SCRAM-style AUTH handshake · capability negotiation in-handshake ·
+HELLO → PARAMS → [STARTTLS, when granted] → SCRAM-style AUTH handshake · capability negotiation
+in-handshake (STARTTLS's place: SPEC-02 §12.25, §12.31) ·
 credit-based flow control · pipelining (session = connection, frames in flight) ·
 out-of-band cancellation via session secret · protocol-level keepalive · opaque resume
 tokens integrated with epochs · cursor fetch payloads = Arrow IPC chunks.

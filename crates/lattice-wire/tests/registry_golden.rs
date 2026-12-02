@@ -213,6 +213,8 @@ fn frame_types_are_the_registry() {
         (FrameType::Error, 0x0A),
         (FrameType::Resume, 0x0B),
         (FrameType::WindowUpdate, 0x0C),
+        // §12.25: STARTTLS takes the control block's last free type.
+        (FrameType::StartTls, 0x0D),
         (FrameType::TxnBegin, 0x10),
         (FrameType::TxnCommit, 0x11),
         (FrameType::TxnRollback, 0x12),
@@ -250,8 +252,9 @@ fn frame_types_are_the_registry() {
         seen.push(b);
     }
     // Reserved, unused: the AUTH continuation, §2's WATCH_EVENT (the event
-    // reply is EVENT 0x42), and the rest of the blocks.
-    for unused in [0x04u8, 0x0D, 0x52, 0x60, 0xA0, 0xFF] {
+    // reply is EVENT 0x42), and the rest of the blocks. (0x0D was here until
+    // §12.25 gave it to STARTTLS.)
+    for unused in [0x04u8, 0x0E, 0x52, 0x60, 0xA0, 0xFF] {
         assert_eq!(
             FrameType::from_byte(unused),
             None,
@@ -333,9 +336,10 @@ fn event_kinds_and_capabilities_are_the_registry() {
             | Capabilities::WATCH
             | Capabilities::COMPRESSION_ZSTD
             | Capabilities::QUIC_RESERVED
-            | Capabilities::PIPELINE,
+            | Capabilities::PIPELINE
+            | Capabilities::STARTTLS,
     );
-    assert_eq!(caps.0, 0b0111_1111, "bits 0–6 in the registry's order");
+    assert_eq!(caps.0, 0b1111_1111, "bits 0–7 in the registry's order");
     assert_eq!(
         Capabilities::QUIC_RESERVED,
         1 << 5,

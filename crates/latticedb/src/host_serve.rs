@@ -14,6 +14,7 @@ use crate::config::{ConfigError, HostConfig, IdentityMap, parse_config, profiles
 use crate::host::Host;
 use crate::kernel_options::{kernel_options, monotonic_clock};
 use crate::serve::{ServeError, ServeHandle, ServeOptions, Served, os_session_secret, serve_many};
+use crate::tls::TlsMaterial;
 use lattice_tx::Reply;
 use lattice_wire::auth::{AuthEngine, PolicyTable};
 use lattice_wire::secrets::SecretsFile;
@@ -273,6 +274,18 @@ pub fn start(command: &ServeCommand) -> Result<RunningHost, HostServeError> {
     }
 
     let engine = load_auth_engine(host_dir, config)?;
+    // The listener's TLS (§12.25) is read and checked against the policy
+    // table before anything listens.
+    let material = load_tls_material(host_dir, config, &engine.policy)?;
+    let tls = if material.present() {
+        Some(
+            material
+                .server_config(&[])
+                .map_err(|e| HostServeError::Config(e.to_string()))?,
+        )
+    } else {
+        None
+    };
     let network = &config.network;
     let uds_path = under(host_dir, &network.listen_uds, "network.listen_uds")?;
     let tcp =
@@ -301,6 +314,8 @@ pub fn start(command: &ServeCommand) -> Result<RunningHost, HostServeError> {
             queue_bound: network.kernel_queue_bound as usize,
             clock: monotonic_clock(),
             secret_fn: os_session_secret,
+            tls,
+            proxy_protocol: network.proxy_protocol,
         },
     )?);
 
@@ -356,6 +371,35 @@ pub fn load_auth_engine(
     engine.failure_threshold = auth.failure_threshold;
     engine.failure_cooldown_ms = auth.failure_cooldown_ms;
     Ok(engine)
+}
+
+/// The listener's TLS material — `auth.tls_cert_file`, `auth.tls_key_file`
+/// and `auth.tls_ca_file`, PEM files under the Host directory (SPEC-02
+/// §10, §12.25) — checked against the policy table: a rule under
+/// `verify_ca` or `verify_full` takes the client CA file, or the Host does
+/// not start.
+pub fn load_tls_material(
+    host_dir: &Path,
+    config: &HostConfig,
+    policy: &PolicyTable,
+) -> Result<TlsMaterial, HostServeError> {
+    let auth = &config.auth;
+    let path = |key: &'static str, value: &str| -> Result<PathBuf, HostServeError> {
+        Ok(if value.trim().is_empty() {
+            PathBuf::new()
+        } else {
+            under(host_dir, value, key)?
+        })
+    };
+    let cert = path("auth.tls_cert_file", &auth.tls_cert_file)?;
+    let key = path("auth.tls_key_file", &auth.tls_key_file)?;
+    let ca = path("auth.tls_ca_file", &auth.tls_ca_file)?;
+    let material =
+        TlsMaterial::load(&cert, &key, &ca).map_err(|e| HostServeError::Config(e.to_string()))?;
+    material
+        .check_policy(policy)
+        .map_err(|e| HostServeError::Config(e.to_string()))?;
+    Ok(material)
 }
 
 /// The Host clock loop of one database: one `ADVANCE_TIME` per tick of the

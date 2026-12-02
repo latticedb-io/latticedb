@@ -15,6 +15,8 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameType {
     // control 0x00–0x0F
+    /// TLS at origin (SPEC-02 §12.25): sent after PARAMS on a TCP listener.
+    StartTls,
     Hello,
     Params,
     Auth,
@@ -75,6 +77,7 @@ impl FrameType {
             FrameType::Error => 0x0A,
             FrameType::Resume => 0x0B,
             FrameType::WindowUpdate => 0x0C,
+            FrameType::StartTls => 0x0D,
             FrameType::TxnBegin => 0x10,
             FrameType::TxnCommit => 0x11,
             FrameType::TxnRollback => 0x12,
@@ -118,6 +121,7 @@ impl FrameType {
             0x0A => FrameType::Error,
             0x0B => FrameType::Resume,
             0x0C => FrameType::WindowUpdate,
+            0x0D => FrameType::StartTls,
             0x10 => FrameType::TxnBegin,
             0x11 => FrameType::TxnCommit,
             0x12 => FrameType::TxnRollback,

@@ -418,9 +418,10 @@ checkpoint makes a stream seek again.
 - **[S] `trust` never crosses a wire** (SPEC-02 §4): the UDS method is `uds_peer`
   — the kernel's credentials for the peer (`SO_PEERCRED` on Linux: the
   `(pid, uid, gid)` the spec names as SCM_CREDENTIALS), mapped by the host's
-  `uid:pid → subject` table. A rule's `tls_state` is matched against the
-  connection's own state: a `require` rule refuses a plaintext connection
-  before any exchange.
+  `uid:pid → subject` table. A rule's `tls_state` is the
+  connection's minimum (§12.31): a `require` rule refuses a plaintext
+  connection before any exchange and is satisfied by a connection that
+  carries a client certificate.
 - **[D] The policy table's `source`** is the UDS socket's path for a local
   connection and the peer's IP (no port) for TCP — the address a rule can name;
   the cooldown is per source — and it ends: `auth.failure_cooldown_ms` after
@@ -428,6 +429,28 @@ checkpoint makes a stream seek again.
 - **[S] The identity map** (SPEC-02 §12.29): `[uds]` keys are a uid (every
   process of that user) or a `uid:pid` (that process; it wins), `[certs]`
   keys a certificate's CN or SAN URI; values are subjects.
+- **[S] STARTTLS** (§12.25, §12.31): after PARAMS, only on a TCP listener
+  that granted the capability `STARTTLS(7)`, only to a client that asked
+  for it in HELLO; never on UDS, never twice, never after AUTH — each
+  refusal is `CAPABILITY_MISMATCH`. The server answers nothing; the TLS
+  handshake follows the frame. A client that asked and was not granted
+  closes instead of authenticating in plaintext.
+- **[S] Channel binding** (§4, §12.31): `scram_sha_256_plus` takes only a
+  client whose gs2 flag is `p=tls-server-end-point`, on a connection under
+  STARTTLS; without TLS the flag is refused under any rule.
+- **[S] PROXY v2 before HELLO** (§12.20, §12.31): with
+  `network.proxy_protocol` the header is the TCP connection's first bytes
+  and the address it names (no port) is the source — for the policy table
+  and the cooldown; without it the listener peeks the first bytes and
+  closes at once on the signature, logging `PROXY_V2_UNEXPECTED`.
+- **[D] TLS on blocking sockets** (T-402): the connection takes one socket
+  read's worth at a time — rustls consumes 4 096 bytes per `read_tls`, the
+  rest of the read is fed after it; what the connection holds (decrypted
+  plaintext, the peer's close) is read without polling the socket; every
+  write is pumped to the socket at once (`write_all` does not flush); the
+  handshake has the keepalive budget; a completed session ends with
+  `close_notify`. A client certificate's identities are its common names,
+  then its SAN URIs — the first the identity map knows names the subject.
 - **[D] The frame bound is checked on the header**: an over-bound frame is
   refused `FRAME_TOO_LARGE` without reading its body; a truncated body ends the
   connection, and the journal keeps exactly what was committed before.
@@ -571,3 +594,7 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-319 listener | a read that timed out mid-frame dropped the partial bytes and the next read took the rest as a new frame — a desync for a client that paused inside a frame past the keepalive interval | a begun frame is not an idle connection; the keepalive measures time between frames | fixed: a begun frame gets the keepalive budget, a tick never cuts it (ED-50); found by the wakeup's own test |
 | T-319 fan-out | a unit the 64-event page cut in two was advanced past on its first half; the rest of its events were skipped forever | a committed unit is read whole or not at all | fixed in T-320's WPT-6.2: the page grows until the unit is whole |
 | T-320 tests | three socket tests failed under load and looked like server faults | all three were the tests': subscribers racing the writers' first commits, a foreground client that never renewed its credit (64 frames = READY's grant, the law), a fixed session number under concurrency | fixed in the harness: subscribe before writing, renew as consumed, no fixed ids; the fan-out bug above was the one real fault |
+| T-302 wire doc | STARTTLS drawn between HELLO and PARAMS, from §3's sketch | DEC-25 (approved 2026-12-01) places it after PARAMS, granted by a capability; §3's drawing and MANIFEST §6 were stale | DEC-31 (a); the drawing carries a pointer; `STARTTLS(7)` |
+| T-303 engine | a rule's `tls_state` matched the connection's exactly | a stricter connection failed a weaker rule: `require` refused a client with a certificate | DEC-31 (b): `any` asks nothing, `none` is plaintext only, the rest are minimums |
+| T-402 listener | fed rustls one socket read per `read_tls` and dropped the rest; polled the socket before reading plaintext the connection already held; relied on `write_all` to flush | rustls takes 4 096 bytes at a time; decrypted plaintext lives in the connection, not on the socket; `write_all` never flushes | found by the live tests (8 KiB stalled to the keepalive, 20 KiB ended `BadRecordMac`, 48 KiB answered by a PING); fixed; MODEL §8a |
+| T-402 tests | a PROXY v2 header read as its 12-byte signature | the v2 header is 16 bytes: the signature, the version/command, the family, the length | WPT-3.4 live refused every header; fixed |

@@ -18,6 +18,7 @@ cursor_window_bytes = 8388608
 listen_uds = "latticedb.sock"   # relative to the Host directory
 listen_tcp = ""                    # empty = no TCP listener
 kernel_queue_bound = 64        # requests waiting for one database's kernel thread
+proxy_protocol = false        # SPEC-02 §12.20: the TCP listener is behind a PROXY v2 sender
 session_target = 64              # SPEC-02 §12.26: above 4096 a runtime is needed
 
 [auth]
@@ -26,6 +27,9 @@ verifier_path = "secrets.toml"
 failure_threshold = 5               # SPEC-02 §4
 failure_cooldown_ms = 5000
 identity_map_path = "identity.toml"
+tls_cert_file = ""               # SPEC-02 §12.25: PEM, relative to the Host directory; empty = no TLS
+tls_key_file = ""
+tls_ca_file = ""                  # client CAs; a rule under verify_ca/verify_full requires it
 
 [engine]
 worklist_batch_depth = 256

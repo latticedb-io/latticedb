@@ -65,6 +65,7 @@ pub fn autodetect(specs: &HostSpecs) -> Result<String, super::ConfigError> {
             listen_tcp: String::new(),
             session_target: 2048,
             kernel_queue_bound: 1024,
+            proxy_protocol: false,
         },
         auth: AuthConfig {
             policy_table_path: "policies.toml".into(),
@@ -72,6 +73,9 @@ pub fn autodetect(specs: &HostSpecs) -> Result<String, super::ConfigError> {
             failure_cooldown_ms: 10_000,
             failure_threshold: 5,
             identity_map_path: "identity.toml".into(),
+            tls_cert_file: String::new(),
+            tls_key_file: String::new(),
+            tls_ca_file: String::new(),
         },
         engine: EngineConfig {
             worklist_batch_depth: 4096,

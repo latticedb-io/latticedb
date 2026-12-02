@@ -2,7 +2,7 @@
 //! WPT-3.1 (negotiation masks), WPT-3.2 (major version gate), WPT-3.3
 //! (proxy footgun), WPT-3.4 (proxy passthrough semantics, codec form).
 
-use lattice_wire::frame::FrameType;
+use lattice_wire::frame::{Frame, FrameType};
 use lattice_wire::handshake::{
     Capabilities, HandshakeError, WIRE_PROTOCOL_VERSION, client_check_capabilities,
     looks_like_proxy_v2, process_hello, strip_proxy_v2,
@@ -94,10 +94,23 @@ fn wpt_3_3_proxy_footgun_instant_close() {
     // The error the session returns:
     let err = HandshakeError::ProxyV2Unexpected;
     assert!(format!("{err}").contains("PROXY_V2_UNEXPECTED"));
-    // Frame handlers never see the bytes: the signature is NOT a valid
-    // frame type byte, so parsing it as a frame would be a desync — the
-    // guard prevents that path entirely.
-    assert!(FrameType::from_byte(signature_head[0]).is_none());
+    // The signature's first byte is `STARTTLS`'s type byte (0x0D, SPEC-02
+    // §12.25) — the guard therefore cannot be "not a frame type". It is
+    // positional: a connection's first frame is HELLO (0x01), which never
+    // begins `0D 0A`, so the listener peeks those two bytes before any
+    // frame is parsed and closes on them; the header never reaches a parser.
+    assert_eq!(
+        FrameType::from_byte(signature_head[0]),
+        Some(FrameType::StartTls)
+    );
+    assert_eq!(&signature_head[..2], &[0x0D, 0x0A]);
+    let mut hello = Frame::new(FrameType::Hello, Vec::new()).encode();
+    hello.truncate(2);
+    assert_ne!(
+        hello,
+        signature_head[..2],
+        "no legal first frame begins with the signature"
+    );
 }
 
 /// WPT-3.4 (codec form): PROXY v2 header on an enabled listener — peer

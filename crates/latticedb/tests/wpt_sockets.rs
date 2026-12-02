@@ -16,7 +16,6 @@ include!("support/harness.rs");
 
 use lattice_schema::entities::{ActorClass, Transition};
 use lattice_tx::Subject;
-use lattice_tx::records::{Record, RecordData};
 use lattice_validate::RequiredScope;
 use std::time::Instant;
 
@@ -28,47 +27,6 @@ const WRITE_NODE: u16 = 0x0020;
 const ATTR: u16 = 0x0040;
 const VALUE: u16 = 0x0042;
 const SUBTREE: u16 = 0x0072;
-
-/// The journal's units as decoded records.
-fn journal_units(dir: &std::path::Path) -> Vec<Vec<RecordData>> {
-    let mut out = Vec::new();
-    lattice_storage::journal::recover(&dir.join("journal"), |txn| {
-        out.push(
-            txn.records
-                .iter()
-                .filter(|r| r.kind != lattice_storage::journal::RecordKind::Commit)
-                .map(|r| Record::decode(r.kind, &r.payload).expect("decodes").data)
-                .collect(),
-        );
-    })
-    .expect("journal recovers");
-    out
-}
-
-/// Every file under a database directory, the writer's lock aside.
-fn tree(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
-    fn walk(
-        dir: &std::path::Path,
-        base: &std::path::Path,
-        out: &mut Vec<(std::path::PathBuf, Vec<u8>)>,
-    ) {
-        for entry in std::fs::read_dir(dir).expect("read_dir").flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, base, out);
-            } else if path.file_name().is_some_and(|n| n != "LOCK") {
-                out.push((
-                    path.strip_prefix(base).expect("under").to_path_buf(),
-                    std::fs::read(&path).expect("read"),
-                ));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(dir, dir, &mut out);
-    out.sort();
-    out
-}
 
 /// The fixture plus a `finish` transition (`open → done`) that needs two
 /// rules a wire client can satisfy: `has_title` and `amount_gte_10`.
@@ -1223,6 +1181,8 @@ fn wpt_10_6_the_keepalive_reloads_live_and_the_frame_clamp_waits_for_a_restart()
         queue_bound: 64,
         clock: Arc::new(|| 42),
         secret_fn: test_secret,
+        tls: None,
+        proxy_protocol: false,
     };
     let applied = handle.reload(&next);
     assert_eq!(

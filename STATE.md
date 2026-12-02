@@ -284,3 +284,12 @@ no unplanned features. Every test is functional (data/state assertions), never "
 
 - **M3 closed (2026-12-01)** — tag `m3-kernel-cli-wire`: every M3 task done or in review;
   the WPT IDs gated on TLS/Arrow close in M4's T-402/T-406 (ARCH §13's own mapping).
+
+- **T-402 done (2026-12-02) — review.** TLS at origin: rustls/`ring` on the blocking
+  sockets; STARTTLS after PARAMS by capability `STARTTLS(7)`; client certs optional;
+  `client_cert` by CN then SAN URI; channel binding enforced; `tls_state` a minimum;
+  PROXY v2 live + the footgun guard. Host keys `auth.tls_*`, `network.proxy_protocol`.
+  Three real TLS-stream faults found by the live tests (ED-56) and fixed.
+  85 mutations killed; 589 workspace tests x3 under contention. DEC-31 (delegated);
+  SQ-68 to the owner (STARTTLS's place: confirm or veto). MANIFEST §6 sketch + SPEC-02 §3
+  drawing now carry the pointer. Next: T-406 (live reads; Arrow payloads).

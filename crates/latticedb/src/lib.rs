@@ -20,3 +20,5 @@ pub mod release;
 /// The Host listener (SPEC-02 §1–§6, §12.19–21): UDS + TCP data planes over the kernel.
 pub mod serve;
 pub mod smoke;
+/// TLS at origin (SPEC-02 §3, §12.25): the listener's material and a client certificate's identity.
+pub mod tls;

@@ -9,6 +9,7 @@ use lattice_schema::entities::*;
 use lattice_schema::txn::SchemaOp;
 
 
+use lattice_tx::records::{Record, RecordData};
 use lattice_tx::{Command, Kernel, codes};
 
 use lattice_wire::auth::{AuthEngine, AuthMethod, PolicyRule, PolicyTable, TlsState};
@@ -18,6 +19,7 @@ use lattice_wire::commands::tags as w;
 use lattice_wire::frame::{Frame, FrameType};
 
 use lattice_wire::handshake::WIRE_PROTOCOL_VERSION;
+use latticedb::tls::TlsMaterial;
 
 use lattice_wire::tlv::TlvMap;
 
@@ -130,6 +132,8 @@ fn is_ours(bytes: &[u8]) -> bool {
 }
 
 const RESUME_CAP: u64 = 1 << 2;
+/// `Capabilities::STARTTLS` (§12.25).
+const STARTTLS_CAP: u64 = 1 << 7;
 
 const RESUME_TTL: u16 = 0x0006;
 
@@ -146,6 +150,10 @@ struct Tune {
     queue_bound: usize,
     /// The listener's microsecond clock — a test moves it by hand.
     clock: Arc<std::sync::atomic::AtomicU64>,
+    /// The TCP listener's TLS (§12.25); `None` carries no certificate.
+    tls: Option<Arc<rustls::ServerConfig>>,
+    /// `network.proxy_protocol`: the TCP listener reads a PROXY v2 header first.
+    proxy: bool,
 }
 
 impl Default for Tune {
@@ -159,6 +167,8 @@ impl Default for Tune {
             resume_ttl_s: 300,
             queue_bound: 64,
             clock: Arc::new(std::sync::atomic::AtomicU64::new(1_000)),
+            tls: None,
+            proxy: false,
         }
     }
 }
@@ -180,6 +190,33 @@ fn database(name: &str) -> Fixture {
 fn database_with(name: &str, options: lattice_tx::KernelOptions) -> Fixture {
     let dir = test_dir(name);
     let mut kernel = Kernel::create(&dir, 1, options.clone()).expect("create database");
+    install_fixture(&mut kernel);
+    Fixture {
+        dir,
+        sock: test_dir(name).join("host.sock"),
+        options,
+    }
+}
+
+fn grant(kernel: &mut Kernel, role: &str, who: &str) {
+    kernel
+        .execute(
+            0,
+            &subject(),
+            &Command::Grant {
+                grant: Grant {
+                    role: key(role),
+                    subject: who.into(),
+                    target: GrantTarget::Database,
+                },
+            },
+        )
+        .expect("grant");
+}
+
+/// The fixture catalog, the three roles, and — for `alice`, the subject
+/// the UDS map resolves to — every scope at the database.
+fn install_fixture(kernel: &mut Kernel) {
     kernel
         .execute(
             0,
@@ -219,28 +256,7 @@ fn database_with(name: &str, options: lattice_tx::KernelOptions) -> Fixture {
     kernel
         .execute(0, &subject(), &Command::SchemaTxn { ops })
         .expect("roles");
-    grant(&mut kernel, "all_scopes", "alice");
-    Fixture {
-        dir,
-        sock: test_dir(name).join("host.sock"),
-        options,
-    }
-}
-
-fn grant(kernel: &mut Kernel, role: &str, who: &str) {
-    kernel
-        .execute(
-            0,
-            &subject(),
-            &Command::Grant {
-                grant: Grant {
-                    role: key(role),
-                    subject: who.into(),
-                    target: GrantTarget::Database,
-                },
-            },
-        )
-        .expect("grant");
+    grant(kernel, "all_scopes", "alice");
 }
 
 fn rule(listener: &str, method: AuthMethod, tls: TlsState) -> PolicyRule {
@@ -317,6 +333,8 @@ fn start(fx: &Fixture, tune: Tune, auth: AuthEngine, tcp: bool) -> ServeHandle {
                 Arc::new(move || clock.load(std::sync::atomic::Ordering::Relaxed))
             }),
             secret_fn: test_secret,
+            tls: tune.tls.clone(),
+            proxy_protocol: tune.proxy,
         },
     )
     .expect("listener")
@@ -327,6 +345,53 @@ fn start(fx: &Fixture, tune: Tune, auth: AuthEngine, tcp: bool) -> ServeHandle {
 enum Conn {
     Uds(UnixStream),
     Tcp(TcpStream),
+    /// A TCP connection under TLS, the test client's side (§12.25).
+    Tls(Box<TlsClient>),
+}
+
+/// The client's TLS connection over a socket that remembers every byte it
+/// wrote: what the wire carried, ciphertext and all.
+struct TlsClient {
+    stream: rustls::StreamOwned<rustls::ClientConnection, Tap>,
+}
+
+struct Tap {
+    sock: TcpStream,
+    written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl TlsClient {
+    /// Write a frame: what the connection encrypts is written out at once
+    /// — and nothing more. (rustls's own blocking flush also waits for the
+    /// server to speak; a test client must not.)
+    fn write_frame(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.stream.conn.writer().write_all(bytes)?;
+        while self.stream.conn.wants_write() {
+            self.stream.conn.write_tls(&mut self.stream.sock)?;
+        }
+        self.stream.sock.flush()
+    }
+}
+
+impl Read for Tap {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.sock.read(buf)
+    }
+}
+
+impl Write for Tap {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.sock.write(buf)?;
+        match self.written.lock() {
+            Ok(mut out) => out.extend_from_slice(&buf[..n]),
+            Err(_) => return Err(std::io::Error::other("the tap is poisoned")),
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.sock.flush()
+    }
 }
 
 enum ReadOutcome {
@@ -348,6 +413,7 @@ impl Conn {
         match self {
             Conn::Uds(s) => s.set_read_timeout(d).expect("timeout"),
             Conn::Tcp(s) => s.set_read_timeout(d).expect("timeout"),
+            Conn::Tls(s) => s.stream.sock.sock.set_read_timeout(d).expect("timeout"),
         }
     }
 
@@ -355,8 +421,85 @@ impl Conn {
         let written = match self {
             Conn::Uds(s) => s.write_all(bytes),
             Conn::Tcp(s) => s.write_all(bytes),
+            Conn::Tls(s) => s.write_frame(bytes),
         };
         written.expect("write");
+    }
+
+    /// STARTTLS as a test client does it (§12.25): the handshake follows
+    /// the frame, trusting `config`'s roots and presenting what it carries.
+    fn start_tls(self, config: Arc<rustls::ClientConfig>) -> Self {
+        let Conn::Tcp(sock) = self else {
+            panic!("STARTTLS on a connection that is not TCP");
+        };
+        let name = "localhost".try_into().expect("a server name");
+        let conn = rustls::ClientConnection::new(config, name).expect("a TLS client");
+        let mut stream = rustls::StreamOwned::new(
+            conn,
+            Tap {
+                sock,
+                written: Arc::new(std::sync::Mutex::new(Vec::new())),
+            },
+        );
+        stream
+            .conn
+            .complete_io(&mut stream.sock)
+            .expect("the TLS handshake");
+        Self::Tls(Box::new(TlsClient { stream }))
+    }
+
+    /// STARTTLS as a test client does it, refusing a handshake the server
+    /// does not complete: the error, and the connection is gone.
+    fn try_start_tls(self, config: Arc<rustls::ClientConfig>) -> Result<Self, String> {
+        let Conn::Tcp(sock) = self else {
+            return Err("STARTTLS on a connection that is not TCP".into());
+        };
+        let name = "localhost".try_into().expect("a server name");
+        let conn = rustls::ClientConnection::new(config, name).expect("a TLS client");
+        let mut stream = rustls::StreamOwned::new(
+            conn,
+            Tap {
+                sock,
+                written: Arc::new(std::sync::Mutex::new(Vec::new())),
+            },
+        );
+        stream
+            .conn
+            .complete_io(&mut stream.sock)
+            .map_err(|e| e.to_string())?;
+        Ok(Self::Tls(Box::new(TlsClient { stream })))
+    }
+
+    /// The negotiated TLS version of a connection under TLS.
+    fn tls_version(&self) -> rustls::ProtocolVersion {
+        let Conn::Tls(s) = self else {
+            panic!("not a TLS connection");
+        };
+        s.stream.conn.protocol_version().expect("a negotiated version")
+    }
+
+    /// Whether a TLS connection ended with the peer's close_notify: `None`
+    /// on a connection that is not under TLS or has not ended.
+    fn ends_with_close_notify(&mut self) -> Option<bool> {
+        let Conn::Tls(s) = self else {
+            return None;
+        };
+        let mut byte = [0u8; 1];
+        match s.stream.read(&mut byte) {
+            Ok(0) => Some(true),
+            Ok(_) => None,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => None,
+            Err(_) => Some(false),
+        }
+    }
+
+    /// Every byte that left the socket of a TLS connection — ciphertext,
+    /// as the wire carried it.
+    fn written(&self) -> Vec<u8> {
+        let Conn::Tls(s) = self else {
+            panic!("not a TLS connection");
+        };
+        s.stream.sock.written.lock().map(|w| w.clone()).expect("the tap")
     }
 
     fn read(&mut self, buf: &mut [u8]) -> ReadOutcome {
@@ -365,12 +508,31 @@ impl Conn {
             let got = match self {
                 Conn::Uds(s) => s.read(&mut buf[filled..]),
                 Conn::Tcp(s) => s.read(&mut buf[filled..]),
+                // A TLS connection that errored — the server's fatal
+                // alert, a missing close_notify — is over.
+                Conn::Tls(s) => s.stream.read(&mut buf[filled..]).map_err(|e| {
+                    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+                        e
+                    } else {
+                        ErrorKind::ConnectionAborted.into()
+                    }
+                }),
             };
             match got {
                 Ok(0) => return ReadOutcome::Eof,
                 Ok(n) => filled += n,
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     return ReadOutcome::Idle;
+                }
+                // The peer closed with data of ours still unread: TCP says
+                // so with a reset — the connection ended all the same.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    return ReadOutcome::Eof;
                 }
                 Err(e) => panic!("read: {e}"),
             }
@@ -816,6 +978,15 @@ impl ScramClient {
         }
     }
 
+    /// A client that binds the exchange to the TLS channel
+    /// (`p=tls-server-end-point`, §4).
+    fn bound(username: &str, password: &str) -> Self {
+        Self {
+            gs2: "p=tls-server-end-point,,".into(),
+            ..Self::new(username, password)
+        }
+    }
+
     fn client_first(&mut self) -> String {
         self.client_first_bare = format!("n={},r={}", self.username, self.cnonce);
         format!("{}{}", self.gs2, self.client_first_bare)
@@ -957,13 +1128,37 @@ fn scram_connect(
     let mut conn = conn;
     let params = hello(&mut conn, caps, 64 * 1024);
     assert_eq!(params.get_u64(CAPABILITIES), Some(caps));
+    scram_after_hello(conn, user, password, offered, expected_id)
+}
+
+/// The SCRAM exchange and what follows it on a connection that sent its
+/// HELLO — and, over TLS, its STARTTLS (§12.25).
+fn scram_after_hello(
+    conn: Conn,
+    user: &str,
+    password: &str,
+    offered: Option<&[u8]>,
+    expected_id: u64,
+) -> Reconnect {
+    scram_with(conn, ScramClient::new(user, password), offered, expected_id)
+}
+
+/// The same with the SCRAM client the test built — bound to the TLS
+/// channel or not.
+fn scram_with(
+    conn: Conn,
+    client: ScramClient,
+    offered: Option<&[u8]>,
+    expected_id: u64,
+) -> Reconnect {
+    let mut conn = conn;
+    let mut client = client;
     if let Some(token) = offered {
         conn.send(
             FrameType::Resume,
             &tlv(&[(REQUEST_ID, u64le(2)), (RESUME_TOKEN, token.to_vec())]),
         );
     }
-    let mut client = ScramClient::new(user, password);
     let mut frames = scram(&mut conn, &mut client);
     let last = frames.pop().expect("READY or ERROR");
     match last.frame_type {
@@ -980,6 +1175,215 @@ fn scram_connect(
         }
         other => panic!("after AUTH: {other:?}"),
     }
+}
+
+// -- what a test asserts on disk ------------------------------------------------
+
+/// The journal's units as decoded records.
+fn journal_units(dir: &std::path::Path) -> Vec<Vec<RecordData>> {
+    let mut out = Vec::new();
+    lattice_storage::journal::recover(&dir.join("journal"), |txn| {
+        out.push(
+            txn.records
+                .iter()
+                .filter(|r| r.kind != lattice_storage::journal::RecordKind::Commit)
+                .map(|r| Record::decode(r.kind, &r.payload).expect("decodes").data)
+                .collect(),
+        );
+    })
+    .expect("journal recovers");
+    out
+}
+
+/// Every file under a database directory, the writer's lock aside.
+fn tree(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    fn walk(
+        dir: &std::path::Path,
+        base: &std::path::Path,
+        out: &mut Vec<(std::path::PathBuf, Vec<u8>)>,
+    ) {
+        for entry in std::fs::read_dir(dir).expect("read_dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, base, out);
+            } else if path.file_name().is_some_and(|n| n != "LOCK") {
+                out.push((
+                    path.strip_prefix(base).expect("under").to_path_buf(),
+                    std::fs::read(&path).expect("read"),
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+// -- TLS at origin (SPEC-02 §3, §12.25; T-402) --------------------------------------
+
+/// A test public key: one CA, the server's certificate for `localhost`, and
+/// the client certificates the CA signs.
+struct Pki {
+    ca: rcgen::Certificate,
+    ca_key: rcgen::KeyPair,
+    server: rcgen::Certificate,
+    server_key: rcgen::KeyPair,
+}
+
+impl Pki {
+    fn new() -> Self {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+        let ca_key = KeyPair::generate().expect("a CA key");
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "latticedb-test-ca");
+        let ca = ca_params.self_signed(&ca_key).expect("the CA");
+        let server_key = KeyPair::generate().expect("a server key");
+        let mut server_params =
+            CertificateParams::new(vec!["localhost".to_string()]).expect("server params");
+        server_params.distinguished_name = rcgen::DistinguishedName::new();
+        server_params
+            .distinguished_name
+            .push(DnType::CommonName, "localhost");
+        server_params
+            .extended_key_usages
+            .push(rcgen::ExtendedKeyUsagePurpose::ServerAuth);
+        let server = server_params
+            .signed_by(&server_key, &ca, &ca_key)
+            .expect("the server certificate");
+        Self {
+            ca,
+            ca_key,
+            server,
+            server_key,
+        }
+    }
+
+    /// The listener's material: the certificate, its key, and the CA whose
+    /// client certificates are verified.
+    fn material(&self) -> TlsMaterial {
+        TlsMaterial {
+            chain: vec![self.server.der().clone()],
+            key: rustls::pki_types::PrivateKeyDer::Pkcs8(self.server_key.serialize_der().into()),
+            client_roots: vec![self.ca.der().clone()],
+        }
+    }
+
+    fn server_config(&self) -> Arc<rustls::ServerConfig> {
+        self.material().server_config(&[]).expect("the server config")
+    }
+
+    /// A client certificate this PKI's CA signs, fit for `client_auth`.
+    fn client(&self, common_name: &str, uris: &[&str]) -> (rcgen::Certificate, rcgen::KeyPair) {
+        use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair, SanType};
+        let key = KeyPair::generate().expect("a client key");
+        let mut params = CertificateParams::new(Vec::<String>::new()).expect("client params");
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, common_name);
+        params.subject_alt_names = uris
+            .iter()
+            .map(|u| SanType::URI((*u).try_into().expect("a URI")))
+            .collect();
+        params
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ClientAuth);
+        let cert = params
+            .signed_by(&key, &self.ca, &self.ca_key)
+            .expect("a client certificate");
+        (cert, key)
+    }
+
+    /// A client that trusts the CA, speaking `versions`, and presenting
+    /// `client`'s certificate and key when given.
+    fn client_config(
+        &self,
+        client: Option<&(rcgen::Certificate, rcgen::KeyPair)>,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Arc<rustls::ClientConfig> {
+        use rustls::pki_types::PrivateKeyDer;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(self.ca.der().clone()).expect("the CA");
+        let builder = rustls::ClientConfig::builder_with_provider(latticedb::tls::provider())
+            .with_protocol_versions(versions)
+            .expect("the versions");
+        let config = match client {
+            Some((cert, key)) => builder
+                .with_root_certificates(roots)
+                .with_client_auth_cert(
+                    vec![cert.der().clone()],
+                    PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+                )
+                .expect("client auth"),
+            None => builder.with_root_certificates(roots).with_no_client_auth(),
+        };
+        Arc::new(config)
+    }
+
+    /// The three files of §10, written under `dir`: the paths of the
+    /// certificate, the key and the CA, PEM.
+    fn write(&self, dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let write = |name: &str, text: String| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).expect("write a PEM file");
+            path
+        };
+        (
+            write("server-cert.pem", self.server.pem()),
+            write("server-key.pem", self.server_key.serialize_pem()),
+            write("client-ca.pem", self.ca.pem()),
+        )
+    }
+}
+
+/// A TLS client's handshake up to AUTH (§12.25): HELLO asking for STARTTLS
+/// → PARAMS → STARTTLS → the TLS handshake. PARAMS must grant `caps` and
+/// STARTTLS. Returns the connection and PARAMS.
+fn tls_conn(
+    addr: SocketAddr,
+    config: Arc<rustls::ClientConfig>,
+    caps: u64,
+) -> (Conn, TlvMap) {
+    let mut conn = Conn::tcp(addr);
+    let params = hello(&mut conn, caps | STARTTLS_CAP, 64 * 1024);
+    assert_eq!(
+        params.get_u64(CAPABILITIES),
+        Some(caps | STARTTLS_CAP),
+        "the host grants STARTTLS and what was asked"
+    );
+    conn.send(FrameType::StartTls, &tlv(&[]));
+    (conn.start_tls(config), params)
+}
+
+/// The same, then SCRAM over the TLS connection: an established session.
+fn tls_session(
+    addr: SocketAddr,
+    config: Arc<rustls::ClientConfig>,
+    user: &str,
+    password: &str,
+    expected_id: u64,
+) -> Session {
+    let (conn, _) = tls_conn(addr, config, PIPELINE | WATCH);
+    match scram_after_hello(conn, user, password, None, expected_id) {
+        Reconnect::Attached(session) => session,
+        Reconnect::Expired { error, .. } => panic!("a fresh connection: {}", describe(&error)),
+    }
+}
+
+/// A PROXY v2 header for a TCP connection from `src` to `dst` — the 12-byte
+/// signature, the v2 command, INET/STREAM, both addresses and ports.
+fn proxy_v2(src: [u8; 4], sport: u16, dst: [u8; 4], dport: u16) -> Vec<u8> {
+    let mut out = lattice_wire::handshake::PROXY_V2_SIGNATURE.to_vec();
+    out.extend_from_slice(&[0x21, 0x11, 0x00, 12]);
+    out.extend_from_slice(&src);
+    out.extend_from_slice(&dst);
+    out.extend_from_slice(&sport.to_be_bytes());
+    out.extend_from_slice(&dport.to_be_bytes());
+    out
 }
 
 /// Every EVENT of one watch on the connection, grouped by unit: the unit's

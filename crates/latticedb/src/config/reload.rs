@@ -111,6 +111,12 @@ pub fn plan_reload(live: &mut HostConfig, next: &HostConfig) -> ReloadOutcome {
     );
     f!(
         "network",
+        "proxy_protocol",
+        ln.proxy_protocol,
+        nn.proxy_protocol
+    );
+    f!(
+        "network",
         "listen_backlog",
         ln.listen_backlog,
         nn.listen_backlog
@@ -154,6 +160,9 @@ pub fn plan_reload(live: &mut HostConfig, next: &HostConfig) -> ReloadOutcome {
         la.identity_map_path,
         na.identity_map_path
     );
+    f!("auth", "tls_cert_file", la.tls_cert_file, na.tls_cert_file);
+    f!("auth", "tls_key_file", la.tls_key_file, na.tls_key_file);
+    f!("auth", "tls_ca_file", la.tls_ca_file, na.tls_ca_file);
 
     let (le, ne) = (&mut live.engine, &next.engine);
     f!(

@@ -281,6 +281,17 @@ journal facts; re-derivable at replay; wall-clock never enters predicates.
   IAM) per `research/identity-auth-survey.md`.
 - Authn failures → security log; in-DB allow/deny → journal. TLS terminates at the DB
   process; handshake tolerates PROXY v2.
+- **TLS at origin (T-402, SPEC-02 §12.25, §12.31):** rustls over the `ring` provider —
+  no system OpenSSL, no runtime: TLS runs on the listener's blocking sockets under
+  §12.24's threads. `STARTTLS` follows PARAMS on a TCP listener that carries
+  `auth.tls_cert_file`/`auth.tls_key_file` and granted the capability; a client
+  certificate, when `auth.tls_ca_file` is set, is verified and optional — `client_cert`
+  is a policy method, its identity read from the certificate's CN then SAN URIs. The
+  listener reads one socket read's worth at a time, polls only when the connection
+  holds nothing, and pumps every write; the handshake has the keepalive budget; a
+  session ends with `close_notify`. `network.proxy_protocol` makes the PROXY v2 header
+  the TCP connection's first bytes (the address it names is the source); without it the
+  listener peeks the first bytes and closes on the signature.
 
 ## 10. Deployment topologies
 

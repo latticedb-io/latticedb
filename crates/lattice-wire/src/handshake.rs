@@ -1,9 +1,11 @@
 //! Handshake + capability negotiation (SPEC-02 §3, T-302).
 //!
 //! Sequence: `C → HELLO {protocol_version, feature_flags, client_random}`
-//! → [STARTTLS, TCP only] → `S → PARAMS {server_version, capabilities,
-//! resume_token_ttl_s, max_frame}` → `C → AUTH (§4)` → `S → READY
-//! {session_id, resume_token?, server_random}`.
+//! → `S → PARAMS {server_version, capabilities, resume_token_ttl_s,
+//! max_frame}` → [STARTTLS after PARAMS, TCP only, when the server grants
+//! the capability — §12.25 amends §3's drawing] → [RESUME, §12.23] →
+//! `C → AUTH (§4)` → `S → READY {session_id, resume_token?,
+//! server_random}`.
 //!
 //! - Capabilities: u64 named bitfield. Server grants `supported ∩ desired`;
 //!   both sides MUST NOT use unset caps. Unknown client flags ignored
@@ -39,6 +41,10 @@ impl Capabilities {
     pub const COMPRESSION_ZSTD: u64 = 1 << 4;
     pub const QUIC_RESERVED: u64 = 1 << 5;
     pub const PIPELINE: u64 = 1 << 6;
+    /// Offered by a TCP listener that carries a certificate (§12.25): the
+    /// client may send `STARTTLS` after PARAMS, and a client that asked for
+    /// it must not authenticate in plaintext when the server does not grant it.
+    pub const STARTTLS: u64 = 1 << 7;
 
     /// v1 server-supported set (PIPELINE always on; QUIC reserved, never set).
     pub const SERVER_SUPPORTED: u64 = Self::ARROW
@@ -46,7 +52,8 @@ impl Capabilities {
         | Self::RESUME
         | Self::WATCH
         | Self::COMPRESSION_ZSTD
-        | Self::PIPELINE;
+        | Self::PIPELINE
+        | Self::STARTTLS;
 
     pub fn empty() -> Self {
         Self(0)

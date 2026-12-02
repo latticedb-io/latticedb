@@ -144,6 +144,10 @@ pub struct NetworkConfig {
     /// Requests of one database waiting for its kernel thread at once.
     /// Restart-required.
     pub kernel_queue_bound: u32,
+    /// The TCP listener sits behind a sender of PROXY v2 headers (SPEC-02
+    /// §12.20): the header is read before HELLO and the address it names is
+    /// the connection's source. Restart-required.
+    pub proxy_protocol: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +163,17 @@ pub struct AuthConfig {
     pub failure_threshold: u32,
     /// Identity map file: cert CN/SAN URI → subject; UDS (uid,pid) → subject.
     pub identity_map_path: String,
+    /// The listener's certificate chain, PEM; a relative path resolves
+    /// against the Host directory; empty = the listener carries no TLS
+    /// (SPEC-02 §12.25). Restart-required.
+    pub tls_cert_file: String,
+    /// The certificate's key, PEM; named together with `tls_cert_file`.
+    /// Restart-required.
+    pub tls_key_file: String,
+    /// The CAs whose client certificates are verified when a client
+    /// presents one; empty = none are verified. A policy rule under
+    /// `verify_ca` or `verify_full` requires it. Restart-required.
+    pub tls_ca_file: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -499,6 +514,28 @@ impl HostConfig {
             "failures",
         )?;
         non_empty("auth", "identity_map_path", &self.auth.identity_map_path)?;
+        let a = &self.auth;
+        let cert = !a.tls_cert_file.trim().is_empty();
+        let key = !a.tls_key_file.trim().is_empty();
+        let ca = !a.tls_ca_file.trim().is_empty();
+        if cert != key {
+            return Err(err(format!(
+                "parameters `auth.tls_cert_file` and `auth.tls_key_file` name a certificate \
+                 and its key together — `{}` is missing",
+                if cert {
+                    "auth.tls_key_file"
+                } else {
+                    "auth.tls_cert_file"
+                }
+            )));
+        }
+        if !cert && ca {
+            return Err(err(
+                "parameter `auth.tls_ca_file` names client CAs but no certificate is \
+                 configured: `auth.tls_cert_file` and `auth.tls_key_file`"
+                    .to_string(),
+            ));
+        }
 
         let e = &self.engine;
         clamp_u32(

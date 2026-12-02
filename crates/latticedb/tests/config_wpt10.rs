@@ -43,7 +43,7 @@ fn toml_keys(config: &HostConfig) -> Vec<String> {
 /// The inventory: every scalar parameter of the tree, by section. The reload
 /// test asserts that hot ∪ restart covers exactly these — and that the count
 /// is the serialized tree's.
-const INVENTORY: usize = 58;
+const INVENTORY: usize = 62;
 
 /// Inventory: legal-extreme config, every field at its clamp minimum.
 /// MUST differ from [`extremes_max`] in every field (reload completeness).
@@ -65,6 +65,7 @@ fn extremes_min() -> HostConfig {
             listen_tcp: String::new(),
             session_target: 1,
             kernel_queue_bound: 1,
+            proxy_protocol: false,
         },
         auth: latticedb::config::AuthConfig {
             policy_table_path: "min-policies.toml".into(),
@@ -72,6 +73,9 @@ fn extremes_min() -> HostConfig {
             failure_cooldown_ms: 0,
             failure_threshold: 1,
             identity_map_path: "min-identity.toml".into(),
+            tls_cert_file: String::new(),
+            tls_key_file: String::new(),
+            tls_ca_file: String::new(),
         },
         engine: latticedb::config::EngineConfig {
             worklist_batch_depth: 1,
@@ -145,6 +149,7 @@ fn extremes_max() -> HostConfig {
             listen_tcp: "127.0.0.1:65535".into(),
             session_target: 1_048_576,
             kernel_queue_bound: 1_048_576,
+            proxy_protocol: true,
         },
         auth: latticedb::config::AuthConfig {
             policy_table_path: "max-policies.toml".into(),
@@ -152,6 +157,9 @@ fn extremes_max() -> HostConfig {
             failure_cooldown_ms: 3_600_000,
             failure_threshold: 1000,
             identity_map_path: "max-identity.toml".into(),
+            tls_cert_file: "max-cert.pem".into(),
+            tls_key_file: "max-key.pem".into(),
+            tls_ca_file: "max-ca.pem".into(),
         },
         engine: latticedb::config::EngineConfig {
             worklist_batch_depth: 1_048_576,
@@ -661,4 +669,68 @@ fn the_identity_map_is_strict() {
         let e = IdentityMap::parse(text).expect_err("refused");
         assert!(e.message.contains(needle), "{needle:?} in: {}", e.message);
     }
+}
+
+/// SPEC-02 §12.25 (T-402): the TLS files are named together — a
+/// certificate without its key, a key without its certificate, client CAs
+/// without either — is a startup error naming the key that is missing; the
+/// profiles carry no TLS and no PROXY v2 by default, and the new keys are
+/// restart-required on reload.
+#[test]
+fn the_tls_files_are_named_together() {
+    let dev = parse_config(DEV_TOML).expect("the dev profile");
+    assert!(
+        dev.auth.tls_cert_file.is_empty()
+            && dev.auth.tls_key_file.is_empty()
+            && dev.auth.tls_ca_file.is_empty(),
+        "no TLS by default"
+    );
+    assert!(!dev.network.proxy_protocol, "no PROXY v2 by default");
+
+    let set = |cert: &str, key: &str, ca: &str| {
+        parse_config(
+            &DEV_TOML
+                .replace(
+                    "tls_cert_file = \"\"",
+                    &format!("tls_cert_file = \"{cert}\""),
+                )
+                .replace("tls_key_file = \"\"", &format!("tls_key_file = \"{key}\""))
+                .replace("tls_ca_file = \"\"", &format!("tls_ca_file = \"{ca}\"")),
+        )
+    };
+    for (cert, key, ca, missing) in [
+        ("cert.pem", "", "", "auth.tls_key_file"),
+        ("", "key.pem", "", "auth.tls_cert_file"),
+        ("", "", "ca.pem", "auth.tls_ca_file"),
+    ] {
+        let e = set(cert, key, ca).expect_err("the keys are named together");
+        assert!(
+            e.message.contains(missing),
+            "names the missing key: {}",
+            e.message
+        );
+    }
+    let both = set("cert.pem", "key.pem", "").expect("a certificate and its key");
+    assert_eq!(both.auth.tls_cert_file, "cert.pem");
+    assert!(both.auth.tls_ca_file.is_empty(), "client CAs stay optional");
+    let all = set("cert.pem", "key.pem", "ca.pem").expect("with client CAs");
+    assert_eq!(all.auth.tls_ca_file, "ca.pem");
+
+    // Restart-required on reload: the files and the PROXY v2 switch.
+    let mut live = all.clone();
+    live.network.proxy_protocol = false;
+    let mut next = live.clone();
+    next.auth.tls_ca_file = "other-ca.pem".into();
+    next.network.proxy_protocol = true;
+    let outcome = plan_reload(&mut live, &next);
+    assert!(outcome.applied.is_empty(), "nothing of TLS is hot");
+    assert_eq!(
+        outcome.restart_required,
+        vec![
+            "network.proxy_protocol".to_string(),
+            "auth.tls_ca_file".to_string()
+        ],
+        "listed for a restart, in the config's order"
+    );
+    assert!(!live.network.proxy_protocol, "not applied");
 }

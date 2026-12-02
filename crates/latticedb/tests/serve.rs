@@ -1484,6 +1484,8 @@ fn a_host_serves_several_databases_and_hello_picks_one() {
             queue_bound: 64,
             clock: Arc::new(|| 42),
             secret_fn: test_secret,
+            tls: None,
+            proxy_protocol: false,
         },
     )
     .expect("listener");

@@ -48,7 +48,9 @@ use lattice_wire::control::tags::{
 use lattice_wire::frame::{
     Frame, FrameError, FrameType, HEADER_LEN, check_frame_bound, parse_frame,
 };
-use lattice_wire::handshake::{Capabilities, WIRE_PROTOCOL_VERSION, process_hello};
+use lattice_wire::handshake::{
+    Capabilities, PROXY_V2_SIGNATURE, WIRE_PROTOCOL_VERSION, process_hello, strip_proxy_v2,
+};
 use lattice_wire::tlv::TlvMap;
 use lattice_wire::watches::watch_tags::{
     CURRENT_EPOCH, EVENT_ENABLED, EVENT_EPOCH, EVENT_KIND, EVENT_NODE, EVENT_TRANSITION, KINDS,
@@ -66,6 +68,8 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use crate::tls;
 
 #[derive(Debug)]
 pub enum ServeError {
@@ -119,6 +123,14 @@ pub struct ServeOptions {
     pub clock: lattice_tx::Clock,
     /// READY's `session_secret` (CANCEL checks it).
     pub secret_fn: SessionSecretFn,
+    /// The TCP listener's TLS (§12.25): `None` carries no certificate —
+    /// STARTTLS is not granted, and no connection stands above
+    /// `TlsState::None`. Built by [`tls::TlsMaterial::server_config`].
+    pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// `network.proxy_protocol`: the TCP listener sits behind a sender of
+    /// PROXY v2 headers (§12.20), read before HELLO — the address the
+    /// header names is the connection's `source`.
+    pub proxy_protocol: bool,
 }
 
 /// The hot-reloadable class of the listener's parameters (SPEC-02 §10,
@@ -515,6 +527,7 @@ enum Acceptor {
 enum Stream {
     Uds(UnixStream),
     Tcp(TcpStream),
+    Tls(Box<TlsStream>),
 }
 
 impl Read for Stream {
@@ -522,6 +535,7 @@ impl Read for Stream {
         match self {
             Stream::Uds(s) => s.read(buf),
             Stream::Tcp(s) => s.read(buf),
+            Stream::Tls(s) => s.read(buf),
         }
     }
 }
@@ -531,12 +545,14 @@ impl Write for Stream {
         match self {
             Stream::Uds(s) => s.write(buf),
             Stream::Tcp(s) => s.write(buf),
+            Stream::Tls(s) => s.write(buf),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Stream::Uds(s) => s.flush(),
             Stream::Tcp(s) => s.flush(),
+            Stream::Tls(s) => s.flush(),
         }
     }
 }
@@ -547,6 +563,67 @@ impl Stream {
         match self {
             Stream::Uds(s) => s.as_raw_fd(),
             Stream::Tcp(s) => s.as_raw_fd(),
+            Stream::Tls(s) => s.sock.as_raw_fd(),
+        }
+    }
+
+    /// Whether a `read` can go ahead without the socket: a stream under
+    /// TLS holds plaintext, or the peer's close, that `poll(2)` cannot see.
+    fn buffered(&self) -> bool {
+        match self {
+            Stream::Uds(_) | Stream::Tcp(_) => false,
+            Stream::Tls(s) => s.plaintext > 0 || s.closed,
+        }
+    }
+
+    /// The connection's TLS state (§4, §12.25): `None` without TLS;
+    /// `Require` under STARTTLS; `VerifyCa` when the client presented a
+    /// certificate the host CA verified.
+    fn tls_state(&self) -> TlsState {
+        match self {
+            Stream::Uds(_) | Stream::Tcp(_) => TlsState::None,
+            Stream::Tls(s) => match s.peer_certificate() {
+                Some(_) => TlsState::VerifyCa,
+                None => TlsState::Require,
+            },
+        }
+    }
+
+    /// The identities the client's certificate offers the identity map
+    /// (§4: CN or SAN URI) — none without a certificate.
+    fn tls_identities(&self) -> Vec<String> {
+        let Stream::Tls(s) = self else {
+            return Vec::new();
+        };
+        let Some(cert) = s.peer_certificate() else {
+            return Vec::new();
+        };
+        match tls::identities(&cert) {
+            Ok(names) => names,
+            Err(e) => {
+                tracing::warn!(
+                    target: "latticedb::security",
+                    event = "security.client_certificate_unreadable",
+                    reason = %e,
+                    "a verified client certificate the identity reader cannot walk"
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// STARTTLS (§12.25): the TLS handshake follows the frame at once, in
+    /// `budget`; a handshake that fails or stalls ends the connection.
+    fn start_tls(
+        self,
+        config: Arc<rustls::ServerConfig>,
+        budget: Duration,
+    ) -> Result<Stream, String> {
+        match self {
+            Stream::Tcp(sock) => {
+                TlsStream::accept(sock, config, budget).map(|tls| Stream::Tls(Box::new(tls)))
+            }
+            other => Ok(other),
         }
     }
 
@@ -587,6 +664,190 @@ impl Stream {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "a negative peer pid")
         })?;
         Ok((cred.uid, pid))
+    }
+}
+
+/// One socket read under TLS: a TLS record carries at most 16 KiB of
+/// plaintext, so one read takes a record whole where the kernel has it.
+const TLS_CHUNK: usize = 17 * 1024;
+
+/// A TCP stream under TLS (§12.25): the connection rustls keeps and the
+/// socket under it. Each `read` takes at most one socket read, so the
+/// caller's poll gates every one of them as it does a plaintext frame's;
+/// a record that holds no plaintext for us (the handshake's end, a key
+/// update, an alert) reads as "nothing yet".
+struct TlsStream {
+    conn: rustls::ServerConnection,
+    sock: TcpStream,
+    /// Plaintext the connection holds for us, and whether the peer has
+    /// sent its close_notify — what the last `process_new_packets` said.
+    plaintext: usize,
+    closed: bool,
+}
+
+impl TlsStream {
+    /// The server side of the handshake on `sock`, inside `budget`.
+    fn accept(
+        sock: TcpStream,
+        config: Arc<rustls::ServerConfig>,
+        budget: Duration,
+    ) -> Result<Self, String> {
+        let conn = rustls::ServerConnection::new(config).map_err(|e| format!("tls: {e}"))?;
+        let mut stream = Self {
+            conn,
+            sock,
+            plaintext: 0,
+            closed: false,
+        };
+        let deadline = Instant::now() + budget;
+        let mut chunk = [0u8; TLS_CHUNK];
+        while stream.conn.is_handshaking() {
+            stream.pump()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || !wait_readable(stream.sock.as_raw_fd(), remaining)? {
+                return Err("the TLS handshake did not complete in the keepalive budget".into());
+            }
+            let n = stream
+                .sock
+                .read(&mut chunk)
+                .map_err(|e| format!("tls: {e}"))?;
+            if n == 0 {
+                return Err("the connection ended in the TLS handshake".into());
+            }
+            stream.feed(&chunk[..n])?;
+        }
+        stream.pump()?;
+        Ok(stream)
+    }
+
+    /// One socket read's worth of ciphertext through the connection. The
+    /// connection takes what its buffer holds at a time (reading advances
+    /// `rest` itself); what is left is fed after it, and what the
+    /// connection then wants to send goes out at once: its flights, its
+    /// alerts.
+    fn feed(&mut self, ciphertext: &[u8]) -> Result<(), String> {
+        let mut rest = ciphertext;
+        while !rest.is_empty() {
+            let taken = self
+                .conn
+                .read_tls(&mut rest)
+                .map_err(|e| format!("tls: {e}"))?;
+            let state = match self.conn.process_new_packets() {
+                Ok(state) => state,
+                Err(e) => {
+                    // A fatal fault: the alert the connection queued goes
+                    // out, then the connection ends.
+                    let _ = self.pump();
+                    self.plaintext = 0;
+                    self.closed = true;
+                    return Err(format!("tls: {e}"));
+                }
+            };
+            self.plaintext = state.plaintext_bytes_to_read();
+            self.closed = state.peer_has_closed();
+            self.pump()?;
+            if taken == 0 {
+                return Err("tls: the connection stopped taking ciphertext".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Write out everything the connection has queued.
+    fn pump(&mut self) -> Result<(), String> {
+        while self.conn.wants_write() {
+            self.conn
+                .write_tls(&mut self.sock)
+                .map_err(|e| format!("tls: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// The client's certificate, when it presented one the host CA verified.
+    fn peer_certificate(&self) -> Option<rustls::pki_types::CertificateDer<'static>> {
+        self.conn.peer_certificates()?.first().cloned()
+    }
+}
+
+impl Drop for TlsStream {
+    fn drop(&mut self) {
+        // The peer is told the connection ends (RFC 8446 §6.1): the
+        // close_notify goes out before the socket closes, best effort — a
+        // connection that ended otherwise (a fault, a handshake that never
+        // completed) has nothing to say.
+        if !self.closed && !self.conn.is_handshaking() {
+            self.conn.send_close_notify();
+            let _ = self.pump();
+        }
+    }
+}
+
+impl Read for TlsStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.plaintext == 0 {
+            if self.closed {
+                // The peer's close_notify: the TLS connection's end.
+                return Ok(0);
+            }
+            let mut chunk = [0u8; TLS_CHUNK];
+            let n = self.sock.read(&mut chunk)?;
+            if n == 0 {
+                return Ok(0);
+            }
+            self.feed(&chunk[..n]).map_err(std::io::Error::other)?;
+            if self.plaintext == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "no plaintext in this record",
+                ));
+            }
+        }
+        let n = self.conn.reader().read(buf)?;
+        self.plaintext = self.plaintext.saturating_sub(n);
+        Ok(n)
+    }
+}
+
+impl Write for TlsStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.conn.writer().write(buf)?;
+        // What the connection encrypted leaves at once: `write_all` does
+        // not flush, and a frame must not wait in the connection.
+        self.pump().map_err(std::io::Error::other)?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.pump().map_err(std::io::Error::other)?;
+        self.sock.flush()
+    }
+}
+
+/// Whether `fd` is readable within `timeout` — `false` when it is not.
+fn wait_readable(fd: std::os::unix::io::RawFd, timeout: Duration) -> Result<bool, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        let mut fds = [libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        // SAFETY: one initialized pollfd, count 1.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 1, millis(remaining)) };
+        if ready < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e.to_string());
+        }
+        if ready > 0 {
+            return Ok(true);
+        }
     }
 }
 
@@ -725,43 +986,50 @@ fn read_exact_wake(
                 Wait::Stalled
             });
         }
-        let mut fds = [
-            libc::pollfd {
-                fd: stream.fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake.map_or(-1, UnixStream::as_raw_fd),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        // SAFETY: `fds` is an array of two initialized pollfd records and
-        // the count matches; `poll` only reads and updates them.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, millis(remaining)) };
-        if ready < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::Interrupted {
+        // Under TLS the rest of a frame may already be decrypted in the
+        // connection — `poll(2)` cannot say so; the socket is waited on
+        // only when nothing is held.
+        let mut readable = stream.buffered();
+        if !readable {
+            let mut fds = [
+                libc::pollfd {
+                    fd: stream.fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake.map_or(-1, UnixStream::as_raw_fd),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `fds` is an array of two initialized pollfd records
+            // and the count matches; `poll` only reads and updates them.
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, millis(remaining)) };
+            if ready < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if ready == 0 {
                 continue;
             }
-            return Err(e);
-        }
-        if ready == 0 {
-            continue;
-        }
-        if let (0, Some(mut pipe), true) = (filled, wake, fds[1].revents & libc::POLLIN != 0) {
-            // The kernel pushed events: drain the pipe and say so, at this
-            // frame boundary only.
-            let mut sink = [0u8; 256];
-            while let Ok(n) = pipe.read(&mut sink) {
-                if n < sink.len() {
-                    break;
+            if let (0, Some(mut pipe), true) = (filled, wake, fds[1].revents & libc::POLLIN != 0) {
+                // The kernel pushed events: drain the pipe and say so, at
+                // this frame boundary only.
+                let mut sink = [0u8; 256];
+                while let Ok(n) = pipe.read(&mut sink) {
+                    if n < sink.len() {
+                        break;
+                    }
                 }
+                return Ok(Wait::Woken);
             }
-            return Ok(Wait::Woken);
+            readable = fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0;
         }
-        if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+        if readable {
             match stream.read(&mut buf[filled..]) {
                 Ok(0) => return Ok(Wait::Eof),
                 Ok(n) => {
@@ -790,24 +1058,29 @@ fn read_rest(
         if remaining.is_zero() {
             return Ok(Wait::Stalled);
         }
-        let mut fds = [libc::pollfd {
-            fd: stream.fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        }];
-        // SAFETY: one initialized pollfd, count 1.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 1, millis(remaining)) };
-        if ready < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::Interrupted {
+        // As above: what the connection already holds needs no socket.
+        let mut readable = stream.buffered();
+        if !readable {
+            let mut fds = [libc::pollfd {
+                fd: stream.fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            // SAFETY: one initialized pollfd, count 1.
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), 1, millis(remaining)) };
+            if ready < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if ready == 0 {
                 continue;
             }
-            return Err(e);
+            readable = fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0;
         }
-        if ready == 0 {
-            continue;
-        }
-        if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+        if readable {
             match stream.read(&mut buf[filled..]) {
                 Ok(0) => return Ok(Wait::Eof),
                 Ok(n) => filled += n,
@@ -1036,6 +1309,119 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// The address a PROXY v2 header names, without its port — the form of a
+/// direct TCP connection's `source` (`[v6]:port`, `v4:port`, `local`).
+fn address_of(peer: &str) -> &str {
+    if let Some(v6) = peer.strip_prefix('[') {
+        v6.split_once(']').map_or(peer, |(addr, _)| addr)
+    } else {
+        peer.rsplit_once(':').map_or(peer, |(addr, _)| addr)
+    }
+}
+
+/// What precedes HELLO on a TCP connection (§12.20, §12.25). Behind a
+/// sender of PROXY v2 headers (`network.proxy_protocol`) the header comes
+/// first and the address it names is the connection's source. Elsewhere
+/// the signature is the footgun (WPT-3.3): the connection closes at once,
+/// by name, and no byte of it reaches a frame parser.
+fn proxy_head(
+    stream: &mut Stream,
+    shared: &Shared,
+    peer: String,
+    budget: Duration,
+) -> Result<String, String> {
+    // The v2 header: the 12-byte signature, then the version/command byte,
+    // the family/protocol byte and the 16-bit length (§12.20).
+    let head = PROXY_V2_SIGNATURE.len() + 4;
+    if shared.proxy_protocol {
+        let mut whole = vec![0u8; head];
+        // The waits name themselves: which read, and how it ended.
+        let why = |read: &str, wait: Wait| match wait {
+            Wait::Idle => format!("no {read} before the keepalive budget ran out"),
+            Wait::Stalled => format!("a {read} began and did not complete in the keepalive budget"),
+            Wait::Woken => format!("a wake while reading the {read}"),
+            Wait::Eof | Wait::Filled => format!("the connection ended before the {read}"),
+        };
+        match read_exact_wake(stream, None, &mut whole, budget, budget) {
+            Ok(Wait::Filled) => {}
+            Ok(wait) => return Err(why("PROXY v2 header", wait)),
+            Err(e) => return Err(e.to_string()),
+        }
+        let Some(len) = whole
+            .get(14..16)
+            .and_then(|b| <[u8; 2]>::try_from(b).ok())
+            .map(u16::from_be_bytes)
+        else {
+            return Err("a PROXY v2 header without its length".into());
+        };
+        let declared = head + usize::from(len);
+        whole.resize(declared, 0);
+        match read_rest(stream, &mut whole[head..], Instant::now() + budget) {
+            Ok(Wait::Filled) => {}
+            Ok(wait) => return Err(why("rest of the PROXY v2 header", wait)),
+            Err(e) => return Err(e.to_string()),
+        }
+        return strip_proxy_v2(&whole)
+            .map_err(|e| {
+                tracing::warn!(
+                    target: "latticedb::host",
+                    event = "host.proxy_v2_refused",
+                    peer = %peer,
+                    reason = %e,
+                    "a PROXY v2 header the listener could not read"
+                );
+                format!("PROXY_V2_REFUSED: {e}")
+            })
+            .map(|(named, consumed)| {
+                debug_assert_eq!(consumed, whole.len());
+                address_of(&named).to_string()
+            });
+    }
+    // The footgun guard: the first bytes are peeked, never read — a
+    // connection that is not a header proceeds untouched.
+    let mut seen = 0usize;
+    let mut peeked = [0u8; PROXY_V2_SIGNATURE.len()];
+    loop {
+        if !wait_readable(stream.fd(), budget)? {
+            return Ok(peer);
+        }
+        // SAFETY: `peeked[seen..]` is a live, writable slice of the buffer
+        // and its length is the count passed; MSG_PEEK consumes nothing.
+        let n = unsafe {
+            libc::recv(
+                stream.fd(),
+                peeked[seen..].as_mut_ptr().cast(),
+                peeked.len() - seen,
+                libc::MSG_PEEK,
+            )
+        };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e.to_string());
+        }
+        let n = usize::try_from(n).map_err(|_| "recv returned a negative count")?;
+        if n == 0 {
+            return Err("the connection ended before HELLO".into());
+        }
+        if peeked[..seen + n] != PROXY_V2_SIGNATURE[..seen + n] {
+            return Ok(peer);
+        }
+        seen += n;
+        if seen == peeked.len() {
+            tracing::warn!(
+                target: "latticedb::host",
+                event = "host.proxy_v2_unexpected",
+                peer = %peer,
+                "PROXY_V2_UNEXPECTED: a PROXY v2 header on a listener without network.proxy_protocol"
+            );
+            return Err("PROXY_V2_UNEXPECTED".into());
+        }
+    }
+}
+
 fn serve_connection(
     mut stream: Stream,
     listener: &'static str,
@@ -1045,6 +1431,12 @@ fn serve_connection(
     let max_frame = shared.max_frame_bytes;
     // The handshake gets the keepalive budget: interval × misses.
     let handshake_timeout = shared.hot().budget();
+    // -- PROXY v2 comes before HELLO on a TCP connection (§12.20).
+    let source = if listener == "tcp" {
+        proxy_head(&mut stream, &shared, source, handshake_timeout)?
+    } else {
+        source
+    };
     // -- HELLO: the version gate, the capabilities, the database.
     let hello = match read_handshake(&mut stream, max_frame, handshake_timeout) {
         Ok(f) => f,
@@ -1096,9 +1488,18 @@ fn serve_connection(
         return Err("unknown database".into());
     };
     // The host advertises what it carries: pipelining, watches and resume
-    // across connections (§12.23); Arrow waits for T-406.
-    let server_caps =
-        Capabilities(Capabilities::PIPELINE | Capabilities::WATCH | Capabilities::RESUME);
+    // across connections (§12.23), and STARTTLS on a TCP listener that
+    // carries a certificate (§12.25); Arrow waits for T-406.
+    let server_caps = Capabilities(
+        Capabilities::PIPELINE
+            | Capabilities::WATCH
+            | Capabilities::RESUME
+            | if listener == "tcp" && shared.tls.is_some() {
+                Capabilities::STARTTLS
+            } else {
+                0
+            },
+    );
     let negotiated = match process_hello(
         le_u32(&tlv, PROTOCOL_VERSION).unwrap_or(0),
         tlv.get_u64(CAPABILITIES).unwrap_or(0),
@@ -1138,10 +1539,64 @@ fn serve_connection(
     params.put_u64(MAX_FRAME, max_frame);
     send(&mut stream, &Frame::new(FrameType::Params, params.encode()))?;
 
+    // -- STARTTLS comes after PARAMS, on a TCP listener that granted the
+    // capability, and before AUTH (§12.25): the TLS handshake follows the
+    // frame at once and the server answers nothing.
+    let mut first = read_handshake_frame(&mut stream, max_frame, handshake_timeout)?;
+    if first.frame_type == FrameType::StartTls {
+        let why = if listener != "tcp" {
+            Some("STARTTLS belongs to a TCP listener")
+        } else if !negotiated.capabilities.contains(Capabilities::STARTTLS) {
+            Some(
+                "STARTTLS without the STARTTLS capability: this listener carries no \
+                 certificate, or HELLO did not ask for it",
+            )
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            let _ = send(
+                &mut stream,
+                &Frame::new(
+                    FrameType::Error,
+                    error_payload(0, codes::CAPABILITY_MISMATCH, "STARTTLS", why),
+                ),
+            );
+            return Err(format!("STARTTLS: {why}"));
+        }
+        let Some(config) = shared.tls.clone() else {
+            return Err("STARTTLS: the listener's certificate is gone".into());
+        };
+        stream = match stream.start_tls(config, handshake_timeout) {
+            Ok(stream) => stream,
+            Err(e) => {
+                tracing::warn!(
+                    target: "latticedb::security",
+                    event = "security.tls_handshake_failed",
+                    source,
+                    reason = %e,
+                    "STARTTLS did not complete"
+                );
+                return Err(e);
+            }
+        };
+        first = read_handshake_frame(&mut stream, max_frame, handshake_timeout)?;
+        if first.frame_type == FrameType::StartTls {
+            let why = "the connection already carries TLS";
+            let _ = send(
+                &mut stream,
+                &Frame::new(
+                    FrameType::Error,
+                    error_payload(0, codes::CAPABILITY_MISMATCH, "STARTTLS", why),
+                ),
+            );
+            return Err(format!("STARTTLS: {why}"));
+        }
+    }
+
     // -- A reconnect offers its token between PARAMS and AUTH; it is
     // evaluated once AUTH has admitted the connection (§5, §12.23).
     let mut offered: Option<String> = None;
-    let mut first = read_handshake_frame(&mut stream, max_frame, handshake_timeout)?;
     if first.frame_type == FrameType::Resume {
         if !negotiated.capabilities.contains(Capabilities::RESUME) {
             let text = "RESUME without the RESUME capability";
@@ -1558,6 +2013,16 @@ fn session_body(
                     "RESUME belongs to the handshake, between PARAMS and AUTH",
                 ),
             ),
+            // §12.25: STARTTLS after AUTH is CAPABILITY_MISMATCH.
+            FrameType::StartTls => Frame::new(
+                FrameType::Error,
+                error_payload(
+                    request_id,
+                    codes::CAPABILITY_MISMATCH,
+                    "STARTTLS",
+                    "STARTTLS belongs to the handshake, after PARAMS and before AUTH",
+                ),
+            ),
             FrameType::TxnBegin | FrameType::TxnCommit | FrameType::TxnRollback => {
                 let begin = match frame.frame_type {
                     FrameType::TxnBegin => Some(true),
@@ -1757,12 +2222,14 @@ fn ceiling_of(names: &[String]) -> Vec<RequiredScope> {
 
 /// AUTH (SPEC-02 §4, §12.19). The policy table decides the method for the
 /// listener, database, source and — for SCRAM — the subject named in the
-/// client-first; the connection's own TLS state is part of the match, so a
-/// rule requiring TLS admits no plaintext TCP connection (TLS itself is
-/// T-402: every connection here is `TlsState::None`). `uds_peer` maps the
-/// kernel's credentials through the host map; `scram_sha_256` is the
-/// two-step exchange, the server-first and the server-final sent as AUTH
-/// frames; `trust` is library mode only. A failure is the generic
+/// client-first; the connection's own TLS state is part of the match
+/// (§12.25), so a rule requiring TLS admits no plaintext TCP connection
+/// and one requiring channel binding admits a client without it nowhere.
+/// `uds_peer` maps the kernel's credentials through the host map;
+/// `scram_sha_256` is the two-step exchange, the server-first and the
+/// server-final sent as AUTH frames; `client_cert` reads the subject from
+/// the certificate the TLS layer verified, through the identity map; and
+/// `trust` is library mode only. A failure is the generic
 /// `AUTH_FAILED` — never a user-existence oracle — and counts toward the
 /// source's cooldown. Returns the session's subject and the READY's
 /// request_id.
@@ -1796,6 +2263,8 @@ fn authenticate(
         .unwrap_or(1);
     let data = tlv.get_str(AUTH_DATA).unwrap_or("").to_string();
     let database = shared.database.clone();
+    // The connection's own TLS state (§12.25): part of every policy match.
+    let tls = stream.tls_state();
     // The decision, and for SCRAM the server-final still to send — only
     // once the policy admits the connection as it actually is.
     let (decision, server_final) = {
@@ -1810,9 +2279,27 @@ fn authenticate(
                     .map_err(|_| refused(stream, auth_id, ""))?;
                 Ok((decision, None))
             }
-            "scram_sha_256" if step == 1 => {
+            "client_cert" => {
+                // §4: the certificate the TLS layer verified names its
+                // subject through the identity map — the first of its names
+                // the map knows.
+                let identities = stream.tls_identities();
+                let Some(identity) = identities
+                    .iter()
+                    .find(|name| engine.cert_map.contains_key(*name))
+                    .cloned()
+                else {
+                    drop(engine);
+                    return Err(refused(stream, auth_id, ""));
+                };
+                let decision = engine
+                    .authenticate_cert(listener, &database, source, &identity)
+                    .map_err(|_| refused(stream, auth_id, ""))?;
+                Ok((decision, None))
+            }
+            "scram_sha_256" | "scram_sha_256_plus" if step == 1 => {
                 let (server_first, server) = engine
-                    .authenticate_scram(listener, &database, source, TlsState::None, &data, None)
+                    .authenticate_scram(listener, &database, source, tls, &data, None)
                     .map_err(|_| refused(stream, auth_id, ""))?;
                 // The engine is released while the client computes: a
                 // sibling connection authenticates meanwhile.
@@ -1842,37 +2329,29 @@ fn authenticate(
                 let client_final = t2.get_str(AUTH_DATA).unwrap_or("").to_string();
                 let mut engine = locked(&shared.auth);
                 let (server_final, decision) = engine
-                    .complete_scram(
-                        listener,
-                        &database,
-                        source,
-                        TlsState::None,
-                        &server,
-                        &client_final,
-                    )
+                    .complete_scram(listener, &database, source, tls, &server, &client_final)
                     .map_err(|_| refused(stream, auth_id, ""))?;
                 Ok((decision, Some(server_final)))
             }
-            // `trust` is library mode only (SPEC-02 §4); the TLS-bound
-            // methods arrive with T-402.
+            // `trust` is library mode only (SPEC-02 §4).
             other => Err(lattice_wire::auth::AuthError::UnsupportedMethod {
                 method: other.to_string(),
             }),
         }
     }
     .map_err(|_| refused(stream, auth_id, ""))?;
-    // The connection's own TLS state gates the session.
+    // The connection's own TLS state gates the session — for `client_cert`
+    // it is `verify_full`, which cert auth implies (§4).
+    let state = if decision.method == lattice_wire::auth::AuthMethod::ClientCert {
+        TlsState::VerifyFull
+    } else {
+        tls
+    };
     let subject = {
         let engine = locked(&shared.auth);
         engine
             .policy
-            .resolve_scopes(
-                listener,
-                &database,
-                &decision.subject,
-                source,
-                TlsState::None,
-            )
+            .resolve_scopes(listener, &database, &decision.subject, source, state)
             .map(|(_, ceiling)| Subject::scoped(decision.subject.clone(), ceiling_of(&ceiling)))
     };
     let Some(subject) = subject else {
