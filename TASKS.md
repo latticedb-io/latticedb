@@ -64,6 +64,18 @@ corrected 2026-11-28 from the crate manifests and test imports — Supervisor ve
 
 ## M3 — kernel assembly + full CLI + wire
 
+> **M3 closed 2026-12-01 — tag `m3-kernel-cli-wire`.** Exit criteria (ARCHITECTURE §13)
+> against the evidence: the full CLI drives every command class on a real database
+> with restart/replay identity (T-316); every kernel-level SGT ID is tested through the
+> assembled kernel (T-313, T-315, T-317, T-318, T-321, T-324, T-325; the coverage audit
+> below); pipelined sessions and subtree-locked parallel writes (T-310 on the durable
+> kernel, T-319, T-320); the integration-level WPTs green over live connections for
+> everything the data plane carries without TLS and Arrow (T-319, T-320). The WPTs that
+> need TLS or Arrow — 1.1's TCP+mTLS leg, 3.3–3.4, 4.1 over mTLS, 5.5, 6.1, 7.1, 8.x —
+> are ARCHITECTURE §13's M4 row (TLS-at-origin, Arrow payloads): they close in T-402 and
+> T-406. The tasks sit in review for the Supervisor's sign-off (deferred to the V1 gate
+> at the owner's instruction, 2026-12-01).
+
 > **Re-cut 2026-11-28** (MANIFEST §10 "Sequence re-cut"): the core is assembled and proven
 > through the full CLI before the listeners; T-311/T-312 (Kotlin SDK, MCP gateway) moved to
 > M4. T-301–T-310 were accepted at codec/unit level against fakes (BACKLOG ED-12); the

@@ -281,3 +281,6 @@ no unplanned features. Every test is functional (data/state assertions), never "
   killed in all; 567 workspace tests green, three runs under 3x contention.
   ED-51 (WATCH_PAUSED notice → T-406), ED-52 (no reload trigger → T-401).
   Next: the M3 exit check and tag, then T-402.
+
+- **M3 closed (2026-12-01)** — tag `m3-kernel-cli-wire`: every M3 task done or in review;
+  the WPT IDs gated on TLS/Arrow close in M4's T-402/T-406 (ARCH §13's own mapping).
