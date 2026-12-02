@@ -204,6 +204,18 @@ Cursors compose the kernel set (scan → filter (zone-map pushdown) → aggregat
 merge-join-on-key / latest-per-node / top-k) over fixed vectorized batches; fetch frames
 carry Arrow IPC chunks. Subtree/blocker/schema reads traverse CSR in O(result).
 
+Over the wire (T-406, SPEC-02 §12.32): the listener turns a read frame into a
+`lattice_tx::read::Read` and runs it on the kernel thread as the session's subject (R11 by
+the kernel, §12.18); the reply is one `DATA_ARROW` frame — a TLV header and Arrow IPC
+streams built by `lattice_wire::arrow` from the kernel's shapes and `CellType` — or an
+inline ACK (NODE_READ, BLOCKERS, HISTORY). A cursor fetch is pull-shaped: the connection
+thread asks for one frame's worth at a time, each page bounded by the credit its window
+holds, so nothing is buffered beyond the window (§6) and a CANCEL drops nothing; fetches
+are served one at a time, in request order. The kernel owns the cursors' life (a session's
+go with it; idle ones are swept). `SCHEMA_READ` is the catalog's tables, narrowed to the
+subject's grants. `lattice_wire::value` is the one inline value codec (eleven type bytes),
+for `ATTR_SET`, the column commands, NODE_READ and cursor filters alike.
+
 ### 5.3 Recovery path
 
 MANIFEST (atomic pointer) → mmap snapshot + valid parts → journal replay from committed

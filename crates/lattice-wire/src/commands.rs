@@ -12,8 +12,10 @@
 //! [`CommandExecutor`] trait — the engine implements it; tests fake it).
 
 use crate::frame::FrameType;
+use crate::tlv::{TlvMap, decode_list};
 use lattice_core::ids::{AttrId, KeyIndex, Lsn, NodeId};
 use lattice_core::value::Value;
+use lattice_schema::key::Key;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -527,4 +529,286 @@ fn decode_inline(bytes: &[u8]) -> Result<Value, CommandError> {
 /// Edge kind constants (mirror of engine's registry — bytes only here).
 pub mod kinds {
     pub const GUARD: u8 = 4;
+}
+
+/// The column commands' tags (SPEC-02 §7, §12.32): with the inline value
+/// codec complete, rows and cells cross as lists of entries.
+pub mod column_tags {
+    /// `string` — ROW_APPEND: the table set the rows belong to.
+    pub const TABLE_SET: u16 = 0x0014;
+    /// `list<entry {k_skip?, cells}>` — ROW_APPEND: the rows, in key order.
+    pub const ROWS: u16 = 0x0015;
+    /// `u32` — a row's `k_skip`; omitted: none.
+    pub const K_SKIP: u16 = 0x0043;
+    /// `list<entry {attr, value}>` — a row's cells.
+    pub const ROW_CELLS: u16 = 0x0044;
+    /// `list<entry {k, value}>` — CELLS_APPEND: the cells, in key order.
+    pub const CELLS: u16 = 0x0045;
+}
+
+fn one_number<const N: usize>(
+    entry: &TlvMap,
+    tag: u16,
+    what: &'static str,
+) -> Result<u64, CommandError> {
+    let bytes = entry.get(tag).ok_or_else(|| CommandError {
+        code: codes::INVALID_KEY,
+        hint: format!("{what} is required"),
+        detail: format!("a column entry without {what}"),
+    })?;
+    let fixed: [u8; N] = bytes.try_into().map_err(|_| CommandError {
+        code: codes::INVALID_KEY,
+        hint: format!("{what}: {N} bytes"),
+        detail: format!("got {}", bytes.len()),
+    })?;
+    let mut wide = [0u8; 8];
+    wide[..N].copy_from_slice(&fixed);
+    Ok(u64::from_le_bytes(wide))
+}
+
+fn one_key(entry: &TlvMap, tag: u16, what: &'static str) -> Result<Key, CommandError> {
+    let bytes = entry.get(tag).ok_or_else(|| CommandError {
+        code: codes::INVALID_KEY,
+        hint: format!("{what} is required"),
+        detail: format!("a column entry without {what}"),
+    })?;
+    let text = std::str::from_utf8(bytes).map_err(|_| CommandError {
+        code: codes::INVALID_KEY,
+        hint: format!("{what}: a key"),
+        detail: "the bytes are not utf8".into(),
+    })?;
+    Key::parse(text).map_err(|e| CommandError {
+        code: codes::INVALID_KEY,
+        hint: format!("{what}: a key"),
+        detail: format!("{text:?}: {e}"),
+    })
+}
+
+fn one_value(entry: &TlvMap, tag: u16, what: &'static str) -> Result<Value, CommandError> {
+    let bytes = entry.get(tag).ok_or_else(|| CommandError {
+        code: codes::INVALID_KEY,
+        hint: format!("{what} is required"),
+        detail: format!("a column entry without {what}"),
+    })?;
+    decode_inline(bytes)
+}
+
+fn entries_of(payload: &TlvMap, tag: u16, what: &'static str) -> Result<Vec<TlvMap>, CommandError> {
+    let Some(bytes) = payload.get(tag) else {
+        return Ok(Vec::new());
+    };
+    decode_list(bytes)
+        .map_err(|e| CommandError {
+            code: codes::INVALID_KEY,
+            hint: format!("{what}: a list of entries"),
+            detail: e.to_string(),
+        })?
+        .into_iter()
+        .map(|entry| {
+            TlvMap::decode(entry).map_err(|e| CommandError {
+                code: codes::INVALID_KEY,
+                hint: format!("{what}: an entry is a TLV"),
+                detail: e.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// `ROW_APPEND {node, table_set, rows}` as the kernel takes it.
+pub fn decode_row_append(
+    payload: &TlvMap,
+) -> Result<(u32, Key, Vec<lattice_tx::records::Row>), CommandError> {
+    let node =
+        u32::try_from(one_number::<4>(payload, tags::NODE, "ROW_APPEND: node")?).map_err(|_| {
+            CommandError {
+                code: codes::INVALID_KEY,
+                hint: "ROW_APPEND: node is a u32".into(),
+                detail: String::new(),
+            }
+        })?;
+    let set = one_key(payload, column_tags::TABLE_SET, "ROW_APPEND: table_set")?;
+    let rows = entries_of(payload, column_tags::ROWS, "ROW_APPEND: rows")?
+        .into_iter()
+        .map(|row| {
+            let k_skip = match row.get(column_tags::K_SKIP) {
+                None => 0,
+                Some(_) => u32::try_from(one_number::<4>(
+                    &row,
+                    column_tags::K_SKIP,
+                    "a row's k_skip",
+                )?)
+                .map_err(|_| CommandError {
+                    code: codes::INVALID_KEY,
+                    hint: "a row's k_skip is a u32".into(),
+                    detail: String::new(),
+                })?,
+            };
+            let cells = entries_of(&row, column_tags::ROW_CELLS, "a row's cells")?
+                .into_iter()
+                .map(|cell| {
+                    Ok((
+                        one_key(&cell, tags::ATTR, "a cell's attr")?,
+                        one_value(&cell, tags::VALUE, "a cell's value")?,
+                    ))
+                })
+                .collect::<Result<_, _>>()?;
+            Ok(lattice_tx::records::Row { k_skip, cells })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((node, set, rows))
+}
+
+/// `CELLS_APPEND {node, attr, cells}` as the kernel takes it.
+pub fn decode_cells_append(
+    payload: &TlvMap,
+) -> Result<(u32, Key, Vec<lattice_tx::records::Cell>), CommandError> {
+    let node = u32::try_from(one_number::<4>(payload, tags::NODE, "CELLS_APPEND: node")?).map_err(
+        |_| CommandError {
+            code: codes::INVALID_KEY,
+            hint: "CELLS_APPEND: node is a u32".into(),
+            detail: String::new(),
+        },
+    )?;
+    let attr = one_key(payload, tags::ATTR, "CELLS_APPEND: attr")?;
+    let cells = entries_of(payload, column_tags::CELLS, "CELLS_APPEND: cells")?
+        .into_iter()
+        .map(|cell| {
+            Ok((
+                one_number::<8>(&cell, tags::K, "a cell's k")?,
+                one_value(&cell, tags::VALUE, "a cell's value")?,
+            ))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((node, attr, cells))
+}
+
+#[cfg(test)]
+mod column_tests {
+    use super::*;
+    use crate::tlv::{TlvMap, encode_list};
+    use lattice_core::value::{Decimal, RecordValue};
+
+    fn entry(pairs: &[(u16, Vec<u8>)]) -> Vec<u8> {
+        let mut map = TlvMap::new();
+        for (tag, value) in pairs {
+            map.put(*tag, value.clone());
+        }
+        map.encode()
+    }
+
+    /// WPT-7.1's shape at the codec: rows with gaps and three columns come
+    /// apart exactly as they went in, values of every kind included.
+    #[test]
+    fn rows_and_cells_cross_as_they_were_sent() {
+        let rows = vec![
+            entry(&[
+                (column_tags::K_SKIP, 2u32.to_le_bytes().to_vec()),
+                (
+                    column_tags::ROW_CELLS,
+                    encode_list(&[
+                        entry(&[
+                            (tags::ATTR, b"x".to_vec()),
+                            (tags::VALUE, vec![2, 7, 0, 0, 0, 0, 0, 0, 0]),
+                        ]),
+                        entry(&[(tags::ATTR, b"note".to_vec()), (tags::VALUE, vec![5, b'!'])]),
+                    ]),
+                ),
+            ]),
+            entry(&[(
+                column_tags::ROW_CELLS,
+                encode_list(&[entry(&[
+                    (tags::ATTR, b"price".to_vec()),
+                    (
+                        tags::VALUE,
+                        [
+                            vec![4, 10, 2],
+                            Decimal::new(-5, 10, 2)
+                                .expect("decimal")
+                                .unscaled
+                                .to_le_bytes()
+                                .to_vec(),
+                        ]
+                        .concat(),
+                    ),
+                ])]),
+            )]),
+        ];
+        let mut payload = TlvMap::new();
+        payload.put(tags::NODE, 9u32.to_le_bytes().to_vec());
+        payload.put_str(column_tags::TABLE_SET, "samples");
+        payload.put(column_tags::ROWS, encode_list(&rows));
+        let (node, set, decoded) = decode_row_append(&payload).expect("the rows");
+        assert_eq!(node, 9);
+        assert_eq!(set, Key::parse("samples").expect("key"));
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].k_skip, 2);
+        assert_eq!(decoded[0].cells.len(), 2);
+        assert_eq!(decoded[0].cells[0].0, Key::parse("x").expect("key"));
+        assert_eq!(decoded[0].cells[0].1, Value::I64(7));
+        assert_eq!(decoded[0].cells[1].1, Value::str("!").expect("string"));
+        assert_eq!(decoded[1].k_skip, 0, "no k_skip: none");
+        assert_eq!(
+            decoded[1].cells[0].1,
+            Value::Decimal(Decimal::new(-5, 10, 2).expect("decimal"))
+        );
+
+        let mut payload = TlvMap::new();
+        payload.put(tags::NODE, 9u32.to_le_bytes().to_vec());
+        payload.put_str(tags::ATTR, "temp");
+        payload.put(
+            column_tags::CELLS,
+            encode_list(&[
+                entry(&[
+                    (tags::K, 5u64.to_le_bytes().to_vec()),
+                    (tags::VALUE, vec![3, 0, 0, 0, 0, 0, 0, 0, 0x40]),
+                ]),
+                entry(&[
+                    (tags::K, 9u64.to_le_bytes().to_vec()),
+                    (
+                        tags::VALUE,
+                        crate::value::inline(&Value::Record(
+                            RecordValue::from_pairs(&[(0, Value::I64(1)), (1, Value::I64(2))])
+                                .expect("record"),
+                        )),
+                    ),
+                ]),
+            ]),
+        );
+        let (node, attr, cells) = decode_cells_append(&payload).expect("the cells");
+        assert_eq!((node, attr), (9, Key::parse("temp").expect("key")));
+        assert_eq!(cells[0], (5, Value::F64(2.0)));
+        assert_eq!(cells[1].0, 9);
+        assert!(matches!(cells[1].1, Value::Record(_)));
+        assert_eq!(
+            cells[1].1,
+            Value::Record(
+                RecordValue::from_pairs(&[(0, Value::I64(1)), (1, Value::I64(2))]).expect("record")
+            )
+        );
+    }
+
+    /// What is wrong with a column command is named.
+    #[test]
+    fn column_refusals_name_what_is_wrong() {
+        let refused = |payload: &TlvMap, hint: &str| {
+            let err = decode_row_append(payload).expect_err("refused");
+            assert_eq!(err.code, codes::INVALID_KEY);
+            assert!(err.hint.contains(hint), "{hint}: {err:?}");
+        };
+        refused(&TlvMap::new(), "node");
+        let mut p = TlvMap::new();
+        p.put(tags::NODE, 9u32.to_le_bytes().to_vec());
+        refused(&p, "table_set");
+        let mut p2 = p.clone();
+        p2.put_str(column_tags::TABLE_SET, "samples");
+        p2.put(column_tags::ROWS, vec![7, 0, 0, 0, 99]);
+        refused(&p2, "a list of entries");
+        p.put_str(column_tags::TABLE_SET, "samples");
+        let bare_cell = entry(&[(tags::ATTR, b"x".to_vec())]);
+        let one_cell = entry(&[(column_tags::ROW_CELLS, encode_list(&[bare_cell]))]);
+        p.put(column_tags::ROWS, encode_list(&[one_cell]));
+        refused(&p, "a cell's value");
+        let err = decode_cells_append(&TlvMap::new()).expect_err("refused");
+        assert!(err.hint.contains("node"));
+    }
 }

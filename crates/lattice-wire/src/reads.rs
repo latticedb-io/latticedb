@@ -1,887 +1,1470 @@
-//! Read commands, cursors, time travel (SPEC-02 §8, T-308).
+//! Read commands (SPEC-02 §8, §12.11–§12.14, §12.27, §12.32): the read
+//! plane's tags, the decoders from a frame to a `lattice_tx::read::Read`,
+//! and the inline replies — NODE_READ, BLOCKERS, HISTORY. The bulk answers
+//! are Arrow payloads ([`crate::arrow`]).
 //!
-//! Read surface over the [`ReadAdapter`] trait — the engine implements it;
-//! wire tests run against fakes. Result payloads are **Arrow IPC
-//! record-batch streams** (capability ARROW, SPEC-02 §2, §12.1): NODES /
-//! EDGES / CELLS batches. One DATA_ARROW frame carries three
-//! length-prefixed IPC sub-streams (one per schema); every batch of a
-//! given kind has an identical schema (WPT-8.3 stability).
+//! Tag numbers are scoped per family (§12.23): the read plane's requests and
+//! their inline replies live in `0x0060–0x006F`; what a cursor adds — its
+//! kernel, its window, its budget, its value ranges — in `0x0140–0x014F`;
+//! BLOCKERS and HISTORY entries in `0x0150–0x015F`; NODE_READ's entries in
+//! `0x00B0–0x00BF`; a DATA_ARROW frame's header in `0x0110–0x011F`; the
+//! data plane's notices in `0x0170–0x017F`.
 //!
-//! Reads see a consistent view as of one epoch (WPT-8.1): the adapter
-//! resolves `at_epoch` BEFORE row extraction — the wire layer takes a
-//! single row snapshot per dispatch and never interleaves mutations.
-//! Time travel (WPT-8.2) is adapter-side: `at_epoch ≤ current` returns
-//! the exact older view and leaves live state untouched.
+//! A list — an attribute list, a row of entries — is `[u32 count]` then, per
+//! item, `[u32 len][bytes]`.
 //!
-//! Cursors (idle TTL, default 60 s; an expired one is `NOT_FOUND`, §12.11) page
-//! CELLS batches by row budget with no dup/loss (WPT-8.3).
+//! A refusal is the registry's: a malformed request is `INVALID_KEY` naming
+//! what is wrong; an unknown index kind lists the known ones (the hint law).
 
 use crate::commands::{CommandError, codes};
 use crate::frame::FrameType;
-use arrow::array::{
-    Array, BooleanArray, Float64Array, Int64Array, LargeBinaryArray, StringArray, UInt8Array,
-    UInt16Array, UInt32Array, UInt64Array,
-};
-use arrow::datatypes::{DataType, Field, Schema};
-use arrow::ipc::reader::StreamReader;
-use arrow::ipc::writer::StreamWriter;
-use arrow::record_batch::RecordBatch;
+use crate::tlv::{TlvError, TlvMap, decode_list, encode_list};
+use crate::value;
 use lattice_core::value::Value;
+use lattice_schema::key::Key;
+use lattice_tx::read::{
+    AlignedFilter, BlockerEntry, CursorFilter, HistoryEvent, Kernel, NodeView, Read,
+};
 use std::collections::BTreeMap;
-use std::io::Cursor;
+use std::fmt;
 
-/// Read-side TLV tags (SPEC-02 §8; disjoint from §7 write tags).
+/// The read plane: requests and their inline replies.
 pub mod read_tags {
-    pub const CURSOR_ID: u16 = 0x0061;
-    pub const BUDGET: u16 = 0x0062;
-    pub const INDEX_KIND: u16 = 0x0063;
-    pub const PARAMS: u16 = 0x0064;
-    pub const STATE: u16 = 0x0065;
-    pub const TYPE_CODE: u16 = 0x0066;
-    pub const ATTR: u16 = 0x0067;
-    pub const SHARED_KEY: u16 = 0x0068;
-    pub const RANGE_FROM: u16 = 0x0069;
-    pub const RANGE_TO: u16 = 0x006A;
-    pub const OPS: u16 = 0x006B;
+    /// `u64` — SNAPSHOT, SCHEMA_READ: the epoch to read as (a COMMIT LSN).
     pub const AT_EPOCH: u16 = 0x0060;
+    /// `u64` — CURSOR_FETCH, CURSOR_CLOSE; the ACK of CURSOR_OPEN and every
+    /// DATA_ARROW of a fetch.
+    pub const CURSOR_ID: u16 = 0x0061;
+    /// `string` — SNAPSHOT's scope: one graph.
+    pub const GRAPH: u16 = 0x0062;
+    /// `u32` — SNAPSHOT's scope: a subtree's root; the root of a shared_key
+    /// cursor's `subtree` scope.
+    pub const SUBTREE: u16 = 0x0063;
+    /// `u32` — NODE_READ, BLOCKERS, HISTORY; the node of a `node` scope;
+    /// NODE_READ's reply.
+    pub const NODE: u16 = 0x0064;
+    /// `string` — CURSOR_OPEN: the column; the attribute a value range
+    /// applies to.
+    pub const ATTR: u16 = 0x0065;
+    /// `string` — a shared_key cursor's key type.
+    pub const KEY_TYPE: u16 = 0x0066;
+    /// `list<string>` — a shared_key cursor's attribute list.
+    pub const ATTRS: u16 = 0x0067;
+    /// `u8` — CURSOR_OPEN: 0 by_state, 1 attr_presence, 2 shared_key,
+    /// 3 type_scan, 4 set_presence.
+    pub const INDEX: u16 = 0x0068;
+    /// `string` — by_state's state; NODE_READ's reply: the node's state.
+    pub const STATE: u16 = 0x0069;
+    /// `string` — by_state's and type_scan's node type; NODE_READ's reply.
+    pub const TYPE_KEY: u16 = 0x006A;
+    /// `string` — set_presence's set.
+    pub const SET_KEY: u16 = 0x006B;
+    /// `u8` — a shared_key cursor's scope: 0 key_type (the default),
+    /// 1 subtree, 2 node.
+    pub const SCOPE: u16 = 0x006C;
+    /// Reserved: `order` — only ascending exists in v1, and a request that
+    /// carries one is `INVALID_KEY` (§12.13 a).
+    pub const ORDER: u16 = 0x006D;
+    /// `u64` — the filter's key range, inclusive; `k_from` and `k_to` come
+    /// together.
+    pub const K_FROM: u16 = 0x006E;
+    pub const K_TO: u16 = 0x006F;
 }
 
-/// One node row of a snapshot read.
+/// What a cursor adds (§12.13 b, §12.14).
+pub mod cursor_tags {
+    /// `u32` — CURSOR_OPEN: the largest page, in rows; omitted: the
+    /// profile's cursor window.
+    pub const WINDOW_ROWS: u16 = 0x0140;
+    /// `u64` — CURSOR_OPEN: the largest page, in bytes.
+    pub const WINDOW_BYTES: u16 = 0x0141;
+    /// `u32` — CURSOR_FETCH: this fetch's allowance, in rows; omitted: the
+    /// cursor's window. More than the window is `LIMIT_EXCEEDED`.
+    pub const BUDGET_ROWS: u16 = 0x0142;
+    /// `u64` — CURSOR_FETCH: this fetch's allowance, in bytes.
+    pub const BUDGET_BYTES: u16 = 0x0143;
+    /// `u8` — CURSOR_OPEN: 1 latest_per_node, 2 top_k, 3 aggregate;
+    /// omitted: the cells themselves.
+    pub const KERNEL: u16 = 0x0144;
+    /// `u32` — top_k's k.
+    pub const KERNEL_K: u16 = 0x0145;
+    /// `u8` — top_k: 0 greatest, 1 least.
+    pub const KERNEL_DIRECTION: u16 = 0x0146;
+    /// `string` — aggregate: sum, avg, min, max, count, first, latest.
+    pub const KERNEL_FN: u16 = 0x0147;
+    /// An inline value — the filter's value range, inclusive; on the
+    /// cursor's column, or on the attribute `attr` names.
+    pub const VALUE_FROM: u16 = 0x0148;
+    pub const VALUE_TO: u16 = 0x0149;
+    /// `list<entry>` — a shared_key cursor's value ranges, one per
+    /// attribute: an entry is `{attr, value_from, value_to}`.
+    pub const VALUE_RANGES: u16 = 0x014A;
+}
+
+/// BLOCKERS and HISTORY entries (an ACK's `entry` tags).
+pub mod result_tags {
+    /// `u64` — HISTORY: the LSN range, inclusive; omitted: the whole
+    /// journal-derived history.
+    pub const RANGE_FROM: u16 = 0x0150;
+    pub const RANGE_TO: u16 = 0x0151;
+    /// `list<entry>` — BLOCKERS' and HISTORY's ACK: one entry per row.
+    pub const ENTRY: u16 = 0x0152;
+    /// `string` — an entry's kind.
+    pub const KIND: u16 = 0x0153;
+    /// `string` — a blocker's transition, when it names one.
+    pub const TRANSITION: u16 = 0x0154;
+    /// `string` — an entry's detail.
+    pub const DETAIL: u16 = 0x0155;
+    /// `u64` — a history event's LSN.
+    pub const LSN: u16 = 0x0156;
+    /// `string` — a history event's author, for an action.
+    pub const AUTHOR: u16 = 0x0157;
+}
+
+/// NODE_READ's reply (§8: "ACK + inline TLV").
+pub mod node_tags {
+    /// `u32` — the node's parent; omitted for a root.
+    pub const PARENT: u16 = 0x00BB;
+    /// `list<entry {attr, value}>` — every scalar at k = 0.
+    pub const SCALARS: u16 = 0x00B0;
+    /// `list<entry {attr, count, first_k, last_k, head, tail}>` — a head/tail
+    /// preview of every vector.
+    pub const VECTORS: u16 = 0x00B1;
+    /// An inline value — a scalar's, a previewed cell's.
+    pub const VALUE: u16 = 0x00B4;
+    /// `u64` — a vector's cell count.
+    pub const COUNT: u16 = 0x00B5;
+    /// `u64` — the first key a vector holds; omitted when it holds none.
+    pub const FIRST_K: u16 = 0x00B6;
+    /// `u64` — the last key a vector holds.
+    pub const LAST_K: u16 = 0x00B7;
+    /// `list<entry {k, value}>` — the first cells, in key order.
+    pub const HEAD: u16 = 0x00B8;
+    /// `list<entry {k, value}>` — the last cells, in key order.
+    pub const TAIL: u16 = 0x00B9;
+    /// `u64` — a previewed cell's key.
+    pub const K: u16 = 0x00BA;
+}
+
+/// A DATA_ARROW frame's header (the Arrow payload's metadata).
+pub mod arrow_tags {
+    /// `u64` — the epoch marker: the COMMIT LSN the read saw (DEC-10 a).
+    pub const EPOCH: u16 = 0x0110;
+    /// `u8` — a cursor page: rows are waiting in the cursor.
+    pub const REMAINING: u16 = 0x0111;
+    /// `u8` — a cursor fetch: this fetch has more frames.
+    pub const MORE: u16 = 0x0112;
+    /// `u64` — SCHEMA_READ: the catalog's schema epoch.
+    pub const SCHEMA_EPOCH: u16 = 0x0113;
+}
+
+/// The data plane's notices (§6's `WATCH_PAUSED`).
+pub mod notice_tags {
+    /// `u16` — what: 1 WATCH_PAUSED, 2 WATCH_RESUMED.
+    pub const NOTICE: u16 = 0x0170;
+    /// `u64` — the watch it is about.
+    pub const WATCH_ID: u16 = 0x0171;
+
+    pub const WATCH_PAUSED: u16 = 1;
+    pub const WATCH_RESUMED: u16 = 2;
+}
+
+/// The index kinds of CURSOR_OPEN.
+pub const INDEX_BY_STATE: u8 = 0;
+pub const INDEX_ATTR_PRESENCE: u8 = 1;
+pub const INDEX_SHARED_KEY: u8 = 2;
+pub const INDEX_TYPE_SCAN: u8 = 3;
+pub const INDEX_SET_PRESENCE: u8 = 4;
+
+/// A page's size, in rows and bytes (§12.13 b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Size {
+    pub rows: Option<u32>,
+    pub bytes: Option<u64>,
+}
+
+/// What a read frame carries beyond the read itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NodeRow {
-    pub node: u32,
-    pub graph: u16,
-    pub type_code: u16,
-    pub state: u8,
-    pub epoch: u64,
-    pub parent: Option<u32>,
-    pub alive: bool,
+pub enum Options {
+    /// Nothing: SNAPSHOT, NODE_READ, BLOCKERS, HISTORY, CURSOR_CLOSE,
+    /// SCHEMA_READ.
+    Plain,
+    /// CURSOR_OPEN: the largest page the cursor returns; a half that is
+    /// omitted is the profile's.
+    Open { window: Size },
+    /// CURSOR_FETCH: this fetch's allowance; omitted halves are the
+    /// cursor's window.
+    Fetch { budget: Size },
 }
 
-/// One edge row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EdgeRow {
-    pub edge_id: u64,
-    pub src: u32,
-    pub dst: u32,
-    pub kind: u8,
-    pub aux: u32,
-    pub alive: bool,
-}
-
-/// One cell row (attribute value at key k).
+/// One decoded read frame.
 #[derive(Debug, Clone, PartialEq)]
-pub struct CellRow {
-    pub node: u32,
-    pub attr: u16,
-    pub k: u64,
-    pub value: Value,
+pub struct ReadRequest {
+    pub read: Read,
+    pub options: Options,
 }
 
-/// Blocker entry (WPT-8.4: precise, named).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlockerEntry {
-    pub kind: String,
-    pub detail: String,
-}
-
-/// History event for HISTORY reads.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HistoryEvent {
-    pub lsn: u64,
-    pub kind: String,
-    pub detail: String,
-    pub author: String,
-}
-
-/// SCHEMA_PLAN dry-run outcome (SPEC-01 §16).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlanOutcome {
-    pub op_index: usize,
-    pub accepted: bool,
-    pub error: Option<String>,
-}
-
-/// Cursor index kinds (SPEC-02 §8 CURSOR_OPEN).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CursorKind {
-    ByState { graph: u16, state: u8 },
-    AttrPresence { attr: u16 },
-    SharedKey { key: String },
-    TypeScan { type_code: u16 },
-}
-
-impl CursorKind {
-    pub const BY_STATE: u8 = 0;
-    pub const ATTR_PRESENCE: u8 = 1;
-    pub const SHARED_KEY: u8 = 2;
-    pub const TYPE_SCAN: u8 = 3;
-
-    /// Decode from TLV params. Unknown kind ⇒ INVALID_KEY with the
-    /// known-kinds hint (hint law, §7 semantics carried to §8 params).
-    fn from_wire(kind: u8, params: &BTreeMap<u16, Vec<u8>>) -> Result<Self, CommandError> {
-        let le16 = |tag: u16| -> Option<u16> {
-            params.get(&tag).and_then(|b| {
-                if b.len() == 2 {
-                    Some(u16::from_le_bytes([b[0], b[1]]))
-                } else {
-                    None
-                }
-            })
-        };
-        match kind {
-            Self::BY_STATE => {
-                let state = params
-                    .get(&read_tags::PARAMS)
-                    .and_then(|b| b.first().copied())
-                    .ok_or_else(|| missing_param("params.state"))?;
-                Ok(Self::ByState {
-                    graph: le16(read_tags::STATE).unwrap_or(0),
-                    state,
-                })
-            }
-            Self::ATTR_PRESENCE => Ok(Self::AttrPresence {
-                attr: le16(read_tags::ATTR).ok_or_else(|| missing_param("attr"))?,
-            }),
-            Self::SHARED_KEY => Ok(Self::SharedKey {
-                key: params
-                    .get(&read_tags::SHARED_KEY)
-                    .map(|b| String::from_utf8_lossy(b).into_owned())
-                    .ok_or_else(|| missing_param("shared_key"))?,
-            }),
-            Self::TYPE_SCAN => Ok(Self::TypeScan {
-                type_code: le16(read_tags::TYPE_CODE).ok_or_else(|| missing_param("type_code"))?,
-            }),
-            _ => Err(CommandError {
-                code: codes::INVALID_KEY,
-                hint: "index kinds: 0=by_state 1=attr_presence 2=shared_key 3=type_scan".into(),
-                detail: format!("unknown index kind {kind}"),
-            }),
-        }
-    }
-}
-
-fn missing_param(what: &'static str) -> CommandError {
+fn invalid(hint: impl Into<String>, detail: impl Into<String>) -> CommandError {
     CommandError {
         code: codes::INVALID_KEY,
-        hint: format!("tag for {what} is required"),
-        detail: format!("CURSOR_OPEN missing {what}"),
+        hint: hint.into(),
+        detail: detail.into(),
     }
 }
 
-/// The engine read surface (mirror of the write-side CommandExecutor).
-pub trait ReadAdapter {
-    fn current_epoch(&self) -> u64;
-    /// Pin subsequent row extraction to `at_epoch` (None = live view).
-    /// WPT-8.2: `at_epoch ≤ current` returns the exact older view; the
-    /// live state is untouched. Pins reset per dispatch.
-    fn pin_epoch(&mut self, at_epoch: Option<u64>) -> Result<(), CommandError>;
-    fn node_count(&self) -> usize;
-    fn node_row(&self, idx: usize) -> Option<NodeRow>;
-    fn edge_count(&self) -> usize;
-    fn edge_row(&self, idx: usize) -> Option<EdgeRow>;
-    fn cell_count(&self) -> usize;
-    fn cell_row(&self, idx: usize) -> Option<CellRow>;
-    fn node_alive(&self, node: u32) -> bool;
-    /// Cells of one node ordered by (attr, k).
-    fn cells_of(&self, node: u32) -> Vec<CellRow>;
-    fn state_name(&self, node: u32) -> Option<String>;
-    fn blockers_of(&self, node: u32) -> Vec<BlockerEntry>;
-    fn history_of(&self, node: u32, from_lsn: u64, to_lsn: u64) -> Vec<HistoryEvent>;
-    /// Dry-run: validate ops, no commit (SPEC-01 §16). Never advances the
-    /// catalog epoch.
-    fn schema_plan(&mut self, ops: &[u8]) -> Result<Vec<PlanOutcome>, CommandError>;
-    /// Cursor row selection is engine-side: only the engine can filter by
-    /// node state / type / shared key. Rows ordered by (node, attr, k).
-    fn cursor_rows(&self, kind: &CursorKind) -> Vec<CellRow>;
+fn from_tlv(what: &str, e: TlvError) -> CommandError {
+    invalid(format!("{what}: a readable TLV"), e.to_string())
 }
 
-/// Server-side cursor registry (idle TTL, default 60 s, SPEC-02 §8).
-pub struct CursorTable {
-    next_id: u64,
-    open: BTreeMap<u64, OpenCursor>,
-    pub ttl_s: u64,
-}
-
-struct OpenCursor {
-    rows: Vec<CellRow>,
-    position: usize,
-    last_touch_us: u64,
-}
-
-impl CursorTable {
-    pub fn new(ttl_s: u64) -> Self {
-        Self {
-            next_id: 1,
-            open: BTreeMap::new(),
-            ttl_s,
-        }
-    }
-
-    /// Open on the adapter's CURRENT selection (consistent view at open;
-    /// later writes don't inject into an open cursor — §8 snapshot
-    /// semantics).
-    pub fn open(&mut self, kind: CursorKind, adapter: &dyn ReadAdapter, now_us: u64) -> u64 {
-        let rows = adapter.cursor_rows(&kind);
-        let id = self.next_id;
-        self.next_id += 1;
-        self.open.insert(
-            id,
-            OpenCursor {
-                rows,
-                position: 0,
-                last_touch_us: now_us,
-            },
-        );
-        id
-    }
-
-    /// Fetch one page: `budget_rows` rows, no dup/loss, schema stable.
-    pub fn fetch(
-        &mut self,
-        cursor_id: u64,
-        budget_rows: usize,
-        now_us: u64,
-    ) -> Result<Vec<u8>, CommandError> {
-        let Some(cur) = self.open.get_mut(&cursor_id) else {
-            return Err(CommandError {
-                code: codes::NOT_FOUND,
-                hint: "open a cursor first (CURSOR_OPEN)".into(),
-                detail: format!("cursor {cursor_id} not found"),
-            });
-        };
-        if now_us.saturating_sub(cur.last_touch_us) > self.ttl_s * 1_000_000 {
-            self.open.remove(&cursor_id);
-            return Err(CommandError {
-                code: codes::NOT_FOUND,
-                hint: format!("idle TTL is {}s — reopen with CURSOR_OPEN", self.ttl_s),
-                detail: format!("cursor {cursor_id} expired"),
-            });
-        }
-        cur.last_touch_us = now_us;
-        let end = (cur.position + budget_rows).min(cur.rows.len());
-        let page: Vec<CellRow> = cur.rows[cur.position..end].to_vec();
-        cur.position = end;
-        encode_cell_batches(&page)
-    }
-
-    pub fn close(&mut self, cursor_id: u64) -> Result<(), CommandError> {
-        self.open
-            .remove(&cursor_id)
-            .map(|_| ())
-            .ok_or_else(|| CommandError {
-                code: codes::NOT_FOUND,
-                hint: String::new(),
-                detail: format!("cursor {cursor_id} not found"),
-            })
-    }
-
-    /// Server-side GC of idle cursors (returns dropped ids).
-    pub fn gc_idle(&mut self, now_us: u64) -> Vec<u64> {
-        let ttl = self.ttl_s * 1_000_000;
-        let expired: Vec<u64> = self
-            .open
-            .iter()
-            .filter(|(_, c)| now_us.saturating_sub(c.last_touch_us) > ttl)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in &expired {
-            self.open.remove(id);
-        }
-        expired
-    }
-
-    pub fn is_open(&self, cursor_id: u64) -> bool {
-        self.open.contains_key(&cursor_id)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Arrow IPC encoding (SPEC-02 §2 bulk reads, §12.1)
-// ---------------------------------------------------------------------------
-
-fn arrow_err(what: &'static str) -> impl Fn(arrow::error::ArrowError) -> CommandError {
-    move |e| CommandError {
-        code: codes::INTERNAL,
-        hint: String::new(),
-        detail: format!("arrow {what}: {e}"),
-    }
-}
-
-fn cell_schema() -> std::sync::Arc<Schema> {
-    std::sync::Arc::new(Schema::new(vec![
-        Field::new("node", DataType::UInt32, false),
-        Field::new("attr", DataType::UInt16, false),
-        Field::new("k", DataType::UInt64, false),
-        Field::new("v_bool", DataType::Boolean, true),
-        Field::new("v_i64", DataType::Int64, true),
-        Field::new("v_f64", DataType::Float64, true),
-        Field::new("v_str", DataType::Utf8, true),
-        Field::new("v_ts", DataType::Int64, true),
-        Field::new("v_bytes", DataType::LargeBinary, true),
-    ]))
-}
-
-fn nodes_schema() -> std::sync::Arc<Schema> {
-    std::sync::Arc::new(Schema::new(vec![
-        Field::new("node", DataType::UInt32, false),
-        Field::new("graph", DataType::UInt16, false),
-        Field::new("type", DataType::UInt16, false),
-        Field::new("state", DataType::UInt8, false),
-        Field::new("epoch", DataType::UInt64, false),
-        Field::new("parent", DataType::UInt32, true),
-        Field::new("alive", DataType::Boolean, false),
-    ]))
-}
-
-fn edges_schema() -> std::sync::Arc<Schema> {
-    std::sync::Arc::new(Schema::new(vec![
-        Field::new("edge_id", DataType::UInt64, false),
-        Field::new("src", DataType::UInt32, false),
-        Field::new("dst", DataType::UInt32, false),
-        Field::new("kind", DataType::UInt8, false),
-        Field::new("aux", DataType::UInt32, false),
-        Field::new("alive", DataType::Boolean, false),
-    ]))
-}
-
-fn cell_batch(rows: &[CellRow]) -> Result<RecordBatch, CommandError> {
-    let n = rows.len();
-    let mut v_bool: Vec<Option<bool>> = Vec::with_capacity(n);
-    let mut v_i64: Vec<Option<i64>> = Vec::with_capacity(n);
-    let mut v_f64: Vec<Option<f64>> = Vec::with_capacity(n);
-    let mut v_str: Vec<Option<&str>> = Vec::with_capacity(n);
-    let mut v_ts: Vec<Option<i64>> = Vec::with_capacity(n);
-    let mut v_bytes: Vec<Option<&[u8]>> = Vec::with_capacity(n);
-    for c in rows {
-        v_bool.push(match c.value {
-            Value::Bool(b) => Some(b),
-            _ => None,
-        });
-        v_i64.push(match c.value {
-            Value::I64(v) => Some(v),
-            _ => None,
-        });
-        v_f64.push(match c.value {
-            Value::F64(v) => Some(v),
-            _ => None,
-        });
-        v_str.push(match &c.value {
-            Value::Str(s) => Some(s.as_ref()),
-            _ => None,
-        });
-        v_ts.push(match c.value {
-            Value::Timestamp(v) => Some(v),
-            _ => None,
-        });
-        v_bytes.push(match &c.value {
-            Value::Bytes(b) => Some(b.as_ref()),
-            _ => None,
-        });
-    }
-    RecordBatch::try_new(
-        cell_schema(),
-        vec![
-            std::sync::Arc::new(UInt32Array::from(
-                rows.iter().map(|c| c.node).collect::<Vec<_>>(),
-            )),
-            std::sync::Arc::new(UInt16Array::from(
-                rows.iter().map(|c| c.attr).collect::<Vec<_>>(),
-            )),
-            std::sync::Arc::new(UInt64Array::from(
-                rows.iter().map(|c| c.k).collect::<Vec<_>>(),
-            )),
-            std::sync::Arc::new(BooleanArray::from(v_bool)),
-            std::sync::Arc::new(Int64Array::from(v_i64)),
-            std::sync::Arc::new(Float64Array::from(v_f64)),
-            std::sync::Arc::new(StringArray::from(v_str)),
-            std::sync::Arc::new(Int64Array::from(v_ts)),
-            std::sync::Arc::new(LargeBinaryArray::from(v_bytes)),
-        ],
-    )
-    .map_err(arrow_err("cells batch"))
-}
-
-/// CELLS batches → one IPC stream.
-pub fn encode_cell_batches(rows: &[CellRow]) -> Result<Vec<u8>, CommandError> {
-    let batch = cell_batch(rows)?;
-    let mut buf = Vec::new();
-    {
-        let mut w =
-            StreamWriter::try_new(&mut buf, batch.schema().as_ref()).map_err(arrow_err("ipc"))?;
-        w.write(&batch).map_err(arrow_err("ipc"))?;
-        w.finish().map_err(arrow_err("ipc"))?;
-    }
-    Ok(buf)
-}
-
-/// Length-prefixed sub-stream container: [u32 len][bytes] × 3
-/// (nodes, edges, cells). One DATA_ARROW frame.
-fn pack3(nodes: Vec<u8>, edges: Vec<u8>, cells: Vec<u8>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + nodes.len() + edges.len() + cells.len());
-    for part in [nodes, edges, cells] {
-        out.extend_from_slice(&(part.len() as u32).to_le_bytes());
-        out.extend_from_slice(&part);
-    }
-    out
-}
-
-/// Unpack the 3-sub-stream container.
-pub fn unpack3(bytes: &[u8]) -> Result<[&[u8]; 3], CommandError> {
-    let mut parts = Vec::with_capacity(3);
-    let mut pos = 0usize;
-    for _ in 0..3 {
-        if pos + 4 > bytes.len() {
-            return Err(CommandError {
-                code: codes::INTERNAL,
-                hint: "DATA_ARROW framing".into(),
-                detail: "truncated sub-stream length".into(),
-            });
-        }
-        let len = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-            as usize;
-        pos += 4;
-        let end = pos + len;
-        if end > bytes.len() {
-            return Err(CommandError {
-                code: codes::INTERNAL,
-                hint: "DATA_ARROW framing".into(),
-                detail: format!(
-                    "sub-stream declares {len} bytes, frame has {}",
-                    bytes.len() - pos
-                ),
-            });
-        }
-        parts.push(&bytes[pos..end]);
-        pos = end;
-    }
-    let [a, b, c] = parts[..] else {
-        return Err(CommandError {
-            code: codes::INTERNAL,
-            hint: "DATA_ARROW framing".into(),
-            detail: "expected 3 sub-streams".into(),
-        });
+fn string(tlv: &TlvMap, tag: u16, what: &'static str) -> Result<Option<Key>, CommandError> {
+    let Some(bytes) = tlv.get(tag) else {
+        return Ok(None);
     };
-    Ok([a, b, c])
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        invalid(
+            format!("{what}: a key"),
+            "the bytes are not utf8".to_string(),
+        )
+    })?;
+    let key = Key::parse(text)
+        .map_err(|e| invalid(format!("{what}: a key"), format!("{text:?}: {e}")))?;
+    Ok(Some(key))
 }
 
-/// Full snapshot read: nodes → edges → cells, consistent as of the
-/// adapter's view at dispatch time (WPT-8.1).
-pub fn encode_snapshot(
-    nodes: &[NodeRow],
-    edges: &[EdgeRow],
-    cells: &[CellRow],
-) -> Result<Vec<u8>, CommandError> {
-    let node_batch = RecordBatch::try_new(
-        nodes_schema(),
-        vec![
-            std::sync::Arc::new(UInt32Array::from(
-                nodes.iter().map(|r| r.node).collect::<Vec<_>>(),
-            )),
-            std::sync::Arc::new(UInt16Array::from(
-                nodes.iter().map(|r| r.graph).collect::<Vec<_>>(),
-            )),
-            std::sync::Arc::new(UInt16Array::from(
-                nodes.iter().map(|r| r.type_code).collect::<Vec<_>>(),
-            )),
-            std::sync::Arc::new(UInt8Array::from(
-                nodes.iter().map(|r| r.state).collect::<Vec<_>>(),
-            )),
-            std::sync::Arc::new(UInt64Array::from(
-                nodes.iter().map(|r| r.epoch).collect::<Vec<_>>(),
-            )),
-            std::sync::Arc::new(UInt32Array::from(
-                nodes.iter().map(|r| r.parent).collect::<Vec<_>>(),
-            )),
-            std::sync::Arc::new(BooleanArray::from(
-                nodes.iter().map(|r| r.alive).collect::<Vec<_>>(),
-            )),
-        ],
-    )
-    .map_err(arrow_err("nodes batch"))?;
-    let edge_batch = RecordBatch::try_new(
-        edges_schema(),
-        vec![
-            std::sync::Arc::new(UInt64Array::from(
-                edges.iter().map(|r| r.edge_id).collect::<Vec<_>>(),
-            )),
-            std::sync::Arc::new(UInt32Array::from(
-                edges.iter().map(|r| r.src).collect::<Vec<_>>(),
-            )),
-            std::sync::Arc::new(UInt32Array::from(
-                edges.iter().map(|r| r.dst).collect::<Vec<_>>(),
-            )),
-            std::sync::Arc::new(UInt8Array::from(
-                edges.iter().map(|r| r.kind).collect::<Vec<_>>(),
-            )),
-            std::sync::Arc::new(UInt32Array::from(
-                edges.iter().map(|r| r.aux).collect::<Vec<_>>(),
-            )),
-            std::sync::Arc::new(BooleanArray::from(
-                edges.iter().map(|r| r.alive).collect::<Vec<_>>(),
-            )),
-        ],
-    )
-    .map_err(arrow_err("edges batch"))?;
-    let cells_stream = encode_cell_batches(cells)?;
-    let mut nodes_buf = Vec::new();
-    {
-        let mut w = StreamWriter::try_new(&mut nodes_buf, node_batch.schema().as_ref())
-            .map_err(arrow_err("ipc"))?;
-        w.write(&node_batch).map_err(arrow_err("ipc"))?;
-        w.finish().map_err(arrow_err("ipc"))?;
-    }
-    let mut edges_buf = Vec::new();
-    {
-        let mut w = StreamWriter::try_new(&mut edges_buf, edge_batch.schema().as_ref())
-            .map_err(arrow_err("ipc"))?;
-        w.write(&edge_batch).map_err(arrow_err("ipc"))?;
-        w.finish().map_err(arrow_err("ipc"))?;
-    }
-    Ok(pack3(nodes_buf, edges_buf, cells_stream))
+fn need(tlv: &TlvMap, tag: u16, what: &'static str) -> Result<Key, CommandError> {
+    string(tlv, tag, what)?
+        .ok_or_else(|| invalid(format!("{what} is required"), format!("the tag for {what}")))
 }
 
-/// Decode a CELLS IPC stream back into rows (tests + host glue).
-pub fn decode_cell_stream(bytes: &[u8]) -> Result<Vec<CellRow>, CommandError> {
-    let reader = StreamReader::try_new(Cursor::new(bytes), None).map_err(arrow_err("read"))?;
-    let mut out = Vec::new();
-    for batch in reader {
-        let batch = batch.map_err(arrow_err("read"))?;
-        push_batch_cells(&batch, &mut out)?;
-    }
-    Ok(out)
-}
-
-fn push_batch_cells(batch: &RecordBatch, out: &mut Vec<CellRow>) -> Result<(), CommandError> {
-    let cols = batch.columns();
-    if cols.len() != 9 {
-        return Err(schema_drift(format!(
-            "expected 9 columns, got {}",
-            cols.len()
-        )));
-    }
-    let (
-        Some(node),
-        Some(attr),
-        Some(k),
-        Some(vb),
-        Some(vi),
-        Some(vf),
-        Some(vs),
-        Some(vt),
-        Some(vy),
-    ) = (
-        cols[0].as_any().downcast_ref::<UInt32Array>(),
-        cols[1].as_any().downcast_ref::<UInt16Array>(),
-        cols[2].as_any().downcast_ref::<UInt64Array>(),
-        cols[3].as_any().downcast_ref::<BooleanArray>(),
-        cols[4].as_any().downcast_ref::<Int64Array>(),
-        cols[5].as_any().downcast_ref::<Float64Array>(),
-        cols[6].as_any().downcast_ref::<StringArray>(),
-        cols[7].as_any().downcast_ref::<Int64Array>(),
-        cols[8].as_any().downcast_ref::<LargeBinaryArray>(),
-    )
-    else {
-        return Err(schema_drift("column type mismatch".into()));
+fn number<const N: usize>(
+    tlv: &TlvMap,
+    tag: u16,
+    what: &'static str,
+) -> Result<Option<u64>, CommandError> {
+    let Some(bytes) = tlv.get(tag) else {
+        return Ok(None);
     };
-    for i in 0..batch.num_rows() {
-        let value = if vb.is_valid(i) {
-            Value::Bool(vb.value(i))
-        } else if vi.is_valid(i) {
-            Value::I64(vi.value(i))
-        } else if vf.is_valid(i) {
-            Value::F64(vf.value(i))
-        } else if vs.is_valid(i) {
-            Value::Str(vs.value(i).into())
-        } else if vt.is_valid(i) {
-            Value::Timestamp(vt.value(i))
-        } else if vy.is_valid(i) {
-            Value::Bytes(vy.value(i).to_vec().into_boxed_slice())
-        } else {
-            Value::Bool(false)
-        };
-        out.push(CellRow {
-            node: node.value(i),
-            attr: attr.value(i),
-            k: k.value(i),
-            value,
-        });
-    }
-    Ok(())
+    let fixed: [u8; N] = bytes
+        .try_into()
+        .map_err(|_| invalid(format!("{what}: {N} bytes"), format!("got {}", bytes.len())))?;
+    let mut wide = [0u8; 8];
+    wide[..N].copy_from_slice(&fixed);
+    Ok(Some(u64::from_le_bytes(wide)))
 }
 
-fn schema_drift(detail: String) -> CommandError {
+fn byte(tlv: &TlvMap, tag: u16, what: &'static str) -> Result<Option<u8>, CommandError> {
+    match tlv.get(tag) {
+        None => Ok(None),
+        Some([one]) => Ok(Some(*one)),
+        Some(bytes) => Err(invalid(
+            format!("{what}: one byte"),
+            format!("got {}", bytes.len()),
+        )),
+    }
+}
+
+fn node(
+    tlv: &TlvMap,
+    tag: u16,
+    what: &'static str,
+) -> Result<Option<lattice_core::ids::NodeId>, CommandError> {
+    Ok(number::<4>(tlv, tag, what)?
+        .map(|n| lattice_core::ids::NodeId(u32::try_from(n).unwrap_or(u32::MAX))))
+}
+
+fn inline(tlv: &TlvMap, tag: u16, what: &'static str) -> Result<Option<Value>, CommandError> {
+    tlv.get(tag)
+        .map(|bytes| value::decode_inline(bytes).map_err(|e| invalid(what, e.to_string())))
+        .transpose()
+}
+
+fn list(tlv: &TlvMap, tag: u16, what: &'static str) -> Result<Vec<TlvMap>, CommandError> {
+    let Some(bytes) = tlv.get(tag) else {
+        return Ok(Vec::new());
+    };
+    decode_list(bytes)
+        .map_err(|e| invalid(format!("{what}: a list"), e.to_string()))?
+        .into_iter()
+        .map(|entry| TlvMap::decode(entry).map_err(|e| from_tlv(what, e)))
+        .collect()
+}
+
+fn keys(tlv: &TlvMap, tag: u16, what: &'static str) -> Result<Vec<Key>, CommandError> {
+    let Some(bytes) = tlv.get(tag) else {
+        return Ok(Vec::new());
+    };
+    decode_list(bytes)
+        .map_err(|e| invalid(format!("{what}: a list of keys"), e.to_string()))?
+        .into_iter()
+        .map(|item| {
+            let text = std::str::from_utf8(item).map_err(|_| {
+                invalid(
+                    format!("{what}: a key"),
+                    "the bytes are not utf8".to_string(),
+                )
+            })?;
+            Key::parse(text)
+                .map_err(|e| invalid(format!("{what}: a key"), format!("{text:?}: {e}")))
+        })
+        .collect()
+}
+
+fn size(rows: u16, bytes: u16, tlv: &TlvMap, what: &'static str) -> Result<Size, CommandError> {
+    let rows = number::<4>(tlv, rows, what)?.map(|r| u32::try_from(r).unwrap_or(u32::MAX));
+    let bytes = number::<8>(tlv, bytes, what)?;
+    if rows == Some(0) || (rows.is_none() && bytes == Some(0)) {
+        return Err(invalid(
+            format!("{what}: at least one row"),
+            "a page of zero rows carries nothing",
+        ));
+    }
+    Ok(Size { rows, bytes })
+}
+
+/// The filter of a column cursor: a key range, a value range.
+fn column_filter(tlv: &TlvMap) -> Result<CursorFilter, CommandError> {
+    let k = match (
+        number::<8>(tlv, read_tags::K_FROM, "k_from")?,
+        number::<8>(tlv, read_tags::K_TO, "k_to")?,
+    ) {
+        (None, None) => None,
+        (Some(from), Some(to)) => Some((from, to)),
+        _ => {
+            return Err(invalid(
+                "k_from and k_to come together",
+                "a key range names both ends",
+            ));
+        }
+    };
+    let value = match (
+        inline(tlv, cursor_tags::VALUE_FROM, "value_from")?,
+        inline(tlv, cursor_tags::VALUE_TO, "value_to")?,
+    ) {
+        (None, None) => None,
+        (Some(from), Some(to)) => Some((from, to)),
+        _ => {
+            return Err(invalid(
+                "value_from and value_to come together",
+                "a value range names both ends",
+            ));
+        }
+    };
+    Ok(CursorFilter { k, value })
+}
+
+/// The filter of a key-aligned cursor: the key range, and a value range per
+/// One attribute's inclusive value range, as a `shared_key` cursor filters.
+pub type AttributeRange = (Key, (Value, Value));
+
+/// attribute — the cursor's `attr`, or one entry per attribute.
+fn aligned_filter(tlv: &TlvMap) -> Result<AlignedFilter, CommandError> {
+    let k = match (
+        number::<8>(tlv, read_tags::K_FROM, "k_from")?,
+        number::<8>(tlv, read_tags::K_TO, "k_to")?,
+    ) {
+        (None, None) => None,
+        (Some(from), Some(to)) => Some((from, to)),
+        _ => {
+            return Err(invalid(
+                "k_from and k_to come together",
+                "a key range names both ends",
+            ));
+        }
+    };
+    let mut values: BTreeMap<Key, (Value, Value)> = BTreeMap::new();
+    let one =
+        |entry: &TlvMap, what: &'static str| -> Result<Option<AttributeRange>, CommandError> {
+            let from = inline(entry, cursor_tags::VALUE_FROM, what)?;
+            let to = inline(entry, cursor_tags::VALUE_TO, what)?;
+            match (from, to) {
+                (None, None) => Ok(None),
+                (Some(from), Some(to)) => {
+                    let attr = need(
+                        entry,
+                        read_tags::ATTR,
+                        "attr: the attribute a value range names",
+                    )?;
+                    Ok(Some((attr, (from, to))))
+                }
+                _ => Err(invalid(
+                    "value_from and value_to come together",
+                    "a value range names both ends",
+                )),
+            }
+        };
+    if let Some((attr, range)) = one(tlv, "value_from")? {
+        values.insert(attr, range);
+    }
+    for entry in list(tlv, cursor_tags::VALUE_RANGES, "value_ranges")? {
+        if let Some((attr, range)) = one(&entry, "value_ranges: value_from")? {
+            values.insert(attr, range);
+        }
+    }
+    Ok(AlignedFilter { k, values })
+}
+
+fn kernel(tlv: &TlvMap) -> Result<Option<Kernel>, CommandError> {
+    let Some(kind) = byte(tlv, cursor_tags::KERNEL, "kernel")? else {
+        return Ok(None);
+    };
+    let k = || {
+        number::<4>(tlv, cursor_tags::KERNEL_K, "kernel_k")?
+            .map(|k| u32::try_from(k).unwrap_or(u32::MAX))
+            .ok_or_else(|| invalid("kernel_k is required", "top_k takes k"))
+    };
+    let direction = || match byte(tlv, cursor_tags::KERNEL_DIRECTION, "kernel_direction")? {
+        None => Ok(lattice_tx::read::Direction::Greatest),
+        Some(0) => Ok(lattice_tx::read::Direction::Greatest),
+        Some(1) => Ok(lattice_tx::read::Direction::Least),
+        Some(other) => Err(invalid(
+            "kernel_direction: 0 greatest, 1 least",
+            format!("got {other}"),
+        )),
+    };
+    let function = || {
+        let name = need(tlv, cursor_tags::KERNEL_FN, "kernel_fn: an aggregate")?;
+        lattice_tx::read::AggFn::parse(name.as_str()).ok_or_else(|| {
+            invalid(
+                "kernel_fn: sum, avg, min, max, count, first, latest",
+                format!("unknown aggregate `{name}`"),
+            )
+        })
+    };
+    Ok(Some(match kind {
+        1 => Kernel::LatestPerNode,
+        2 => Kernel::TopK {
+            k: k()?,
+            direction: direction()?,
+        },
+        3 => Kernel::Aggregate { f: function()? },
+        other => {
+            return Err(invalid(
+                "kernel: 1 latest_per_node, 2 top_k, 3 aggregate",
+                format!("unknown kernel {other}"),
+            ));
+        }
+    }))
+}
+
+/// Decode one read frame. `SCHEMA_PLAN` and `SCHEMA_TXN` are the schema
+/// plane's (their op encoding is its own decision) and are refused here.
+pub fn decode_read(frame_type: FrameType, tlv: &TlvMap) -> Result<ReadRequest, CommandError> {
+    use lattice_tx::read::{KeyScope, Selector};
+    if tlv.get(read_tags::ORDER).is_some() {
+        return Err(invalid(
+            "only ascending exists in v1",
+            "CURSOR_OPEN carries an order; the field is reserved for a minor version",
+        ));
+    }
+    let read = match frame_type {
+        FrameType::Snapshot => {
+            let subtree = node(tlv, read_tags::SUBTREE, "subtree")?;
+            let graph = string(tlv, read_tags::GRAPH, "graph")?;
+            if subtree.is_some() && graph.is_some() {
+                return Err(invalid(
+                    "subtree or graph, not both",
+                    "a snapshot's scope is one of them, or every node",
+                ));
+            }
+            Read::Snapshot {
+                graph,
+                subtree,
+                at_epoch: number::<8>(tlv, read_tags::AT_EPOCH, "at_epoch")?,
+            }
+        }
+        FrameType::NodeRead => Read::NodeRead {
+            node: node(tlv, read_tags::NODE, "node")?
+                .ok_or_else(|| invalid("node is required", "NODE_READ names a node"))?,
+        },
+        FrameType::Blockers => Read::Blockers {
+            node: node(tlv, read_tags::NODE, "node")?
+                .ok_or_else(|| invalid("node is required", "BLOCKERS names a node"))?,
+        },
+        FrameType::History => {
+            let node = node(tlv, read_tags::NODE, "node")?
+                .ok_or_else(|| invalid("node is required", "HISTORY names a node"))?;
+            let range = match (
+                number::<8>(tlv, result_tags::RANGE_FROM, "range_from")?,
+                number::<8>(tlv, result_tags::RANGE_TO, "range_to")?,
+            ) {
+                (None, None) => None,
+                (Some(from), Some(to)) => Some((from, to)),
+                _ => {
+                    return Err(invalid(
+                        "range_from and range_to come together",
+                        "a range names both ends",
+                    ));
+                }
+            };
+            Read::History { node, range }
+        }
+        FrameType::SchemaRead => Read::SchemaRead {
+            at_epoch: number::<8>(tlv, read_tags::AT_EPOCH, "at_epoch")?,
+        },
+        FrameType::CursorClose => Read::CursorClose {
+            cursor: number::<8>(tlv, read_tags::CURSOR_ID, "cursor_id")?
+                .ok_or_else(|| invalid("cursor_id is required", "CURSOR_CLOSE names a cursor"))?,
+        },
+        FrameType::CursorFetch => {
+            let read = Read::CursorFetch {
+                cursor: number::<8>(tlv, read_tags::CURSOR_ID, "cursor_id")?.ok_or_else(|| {
+                    invalid("cursor_id is required", "CURSOR_FETCH names a cursor")
+                })?,
+                // The allowance is checked against the cursor's window by
+                // the listener, which knows it; the kernel's page is a
+                // placeholder until then.
+                budget: lattice_tx::read::Budget { rows: 1, bytes: 0 },
+            };
+            return Ok(ReadRequest {
+                read,
+                options: Options::Fetch {
+                    budget: size(
+                        cursor_tags::BUDGET_ROWS,
+                        cursor_tags::BUDGET_BYTES,
+                        tlv,
+                        "budget",
+                    )?,
+                },
+            });
+        }
+        FrameType::CursorOpen => {
+            let index = byte(tlv, read_tags::INDEX, "index")?;
+            let subtree = node(tlv, read_tags::SUBTREE, "subtree")?;
+            let graph = string(tlv, read_tags::GRAPH, "graph")?;
+            let window = size(
+                cursor_tags::WINDOW_ROWS,
+                cursor_tags::WINDOW_BYTES,
+                tlv,
+                "window",
+            )?;
+            if index == Some(INDEX_SHARED_KEY) {
+                if graph.is_some() {
+                    return Err(invalid(
+                        "a shared_key cursor is scoped by key_type, subtree or node",
+                        "a graph is not a shared_key cursor's scope",
+                    ));
+                }
+                let scope =
+                    match byte(tlv, read_tags::SCOPE, "scope")? {
+                        None | Some(0) => KeyScope::KeyType,
+                        Some(1) => KeyScope::Subtree(subtree.ok_or_else(|| {
+                            invalid("subtree is required", "a subtree scope names its root")
+                        })?),
+                        Some(2) => KeyScope::Node(node(tlv, read_tags::NODE, "node")?.ok_or_else(
+                            || invalid("node is required", "a node scope names its node"),
+                        )?),
+                        Some(other) => {
+                            return Err(invalid(
+                                "scope: 0 key_type, 1 subtree, 2 node",
+                                format!("got {other}"),
+                            ));
+                        }
+                    };
+                return Ok(ReadRequest {
+                    read: Read::SharedCursorOpen {
+                        key_type: need(tlv, read_tags::KEY_TYPE, "key_type")?,
+                        attrs: match tlv.get(read_tags::ATTRS) {
+                            None => None,
+                            Some(_) => Some(keys(tlv, read_tags::ATTRS, "attrs")?),
+                        },
+                        scope,
+                        filter: aligned_filter(tlv)?,
+                    },
+                    options: Options::Open { window },
+                });
+            }
+            let attr = need(tlv, read_tags::ATTR, "attr: the column")?;
+            let selector = match (index, subtree, graph) {
+                (None, None, None) => Selector::All,
+                (None, Some(root), None) => Selector::Subtree(root),
+                (None, None, Some(graph)) => Selector::Graph(graph),
+                (Some(INDEX_BY_STATE), None, None) => Selector::ByState {
+                    node_type: need(tlv, read_tags::TYPE_KEY, "type_key")?,
+                    state: need(tlv, read_tags::STATE, "state")?,
+                },
+                (Some(INDEX_ATTR_PRESENCE), None, None) => {
+                    Selector::AttrPresence { attr: attr.clone() }
+                }
+                (Some(INDEX_TYPE_SCAN), None, None) => Selector::TypeScan {
+                    node_type: need(tlv, read_tags::TYPE_KEY, "type_key")?,
+                },
+                (Some(INDEX_SET_PRESENCE), None, None) => Selector::SetPresence {
+                    set: need(tlv, read_tags::SET_KEY, "set_key")?,
+                },
+                (Some(other), None, None) => {
+                    return Err(invalid(
+                        "index: 0 by_state, 1 attr_presence, 2 shared_key, 3 type_scan, 4 set_presence",
+                        format!("unknown index kind {other}"),
+                    ));
+                }
+                (Some(_), _, _) | (None, Some(_), Some(_)) => {
+                    return Err(invalid(
+                        "an index, a subtree or a graph — one of them",
+                        "a column cursor's node set comes from one selector",
+                    ));
+                }
+            };
+            return Ok(ReadRequest {
+                read: Read::CursorOpen {
+                    attr,
+                    selector,
+                    filter: column_filter(tlv)?,
+                    kernel: kernel(tlv)?,
+                },
+                options: Options::Open { window },
+            });
+        }
+        FrameType::SchemaPlan | FrameType::SchemaTxn => {
+            return Err(CommandError {
+                code: codes::CAPABILITY_MISMATCH,
+                hint: "SCHEMA_PLAN and SCHEMA_TXN over the wire are not carried yet".into(),
+                detail: "the schema plane's op encoding is its own decision (SPEC-02 §12.23)"
+                    .into(),
+            });
+        }
+        _ => {
+            return Err(CommandError {
+                code: codes::CAPABILITY_MISMATCH,
+                hint: "read frames: SNAPSHOT NODE_READ CURSOR_OPEN CURSOR_FETCH CURSOR_CLOSE BLOCKERS HISTORY SCHEMA_READ".into(),
+                detail: "the frame is not a read command".into(),
+            });
+        }
+    };
+    Ok(ReadRequest {
+        read,
+        options: Options::Plain,
+    })
+}
+
+fn entry(pairs: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let mut map = TlvMap::new();
+    for (tag, value) in pairs {
+        map.put(*tag, value.clone());
+    }
+    map.encode()
+}
+
+/// CURSOR_OPEN's ACK: the cursor, and the window it pages by.
+pub fn cursor_open_payload(cursor: u64, window: (u32, u64)) -> Vec<u8> {
+    let mut t = TlvMap::new();
+    t.put_u64(read_tags::CURSOR_ID, cursor);
+    t.put(cursor_tags::WINDOW_ROWS, window.0.to_le_bytes().to_vec());
+    t.put_u64(cursor_tags::WINDOW_BYTES, window.1);
+    t.encode()
+}
+
+/// NODE_READ's ACK: the node's row, its scalars, a preview of every vector.
+pub fn node_read_payload(view: &NodeView) -> Result<Vec<u8>, CommandError> {
+    let mut t = TlvMap::new();
+    t.put_u64(read_tags::NODE, u64::from(view.node.node));
+    if let Some(graph) = &view.graph {
+        t.put_str(read_tags::GRAPH, graph.as_str());
+    }
+    if let Some(ty) = &view.node.type_key {
+        t.put_str(read_tags::TYPE_KEY, ty.as_str());
+    }
+    if let Some(state) = &view.node.state_key {
+        t.put_str(read_tags::STATE, state.as_str());
+    }
+    if let Some(parent) = view.node.parent {
+        t.put_u64(node_tags::PARENT, u64::from(parent));
+    }
+    let mut scalars = Vec::new();
+    for (attr, value) in &view.scalars {
+        let mut one = TlvMap::new();
+        one.put_str(read_tags::ATTR, attr.as_str());
+        one.put(node_tags::VALUE, value::inline(value));
+        scalars.push(one.encode());
+    }
+    t.put(node_tags::SCALARS, encode_list(&scalars));
+    let mut vectors = Vec::new();
+    for vector in &view.vectors {
+        let mut one = TlvMap::new();
+        one.put_str(read_tags::ATTR, vector.attr.as_str());
+        one.put_u64(node_tags::COUNT, vector.count);
+        if let Some(k) = vector.first_k {
+            one.put_u64(node_tags::FIRST_K, k);
+        }
+        if let Some(k) = vector.last_k {
+            one.put_u64(node_tags::LAST_K, k);
+        }
+        for (tag, cells) in [
+            (node_tags::HEAD, &vector.head),
+            (node_tags::TAIL, &vector.tail),
+        ] {
+            let cells: Vec<Vec<u8>> = cells
+                .iter()
+                .map(|(k, value)| {
+                    entry(&[
+                        (node_tags::K, k.to_le_bytes().to_vec()),
+                        (node_tags::VALUE, value::inline(value)),
+                    ])
+                })
+                .collect();
+            one.put(tag, encode_list(&cells));
+        }
+        vectors.push(one.encode());
+    }
+    t.put(node_tags::VECTORS, encode_list(&vectors));
+    Ok(t.encode())
+}
+
+/// BLOCKERS' ACK: one entry per blocker.
+pub fn blockers_payload(entries: &[BlockerEntry]) -> Vec<u8> {
+    let rows: Vec<Vec<u8>> = entries
+        .iter()
+        .map(|b| {
+            let mut one = TlvMap::new();
+            one.put_str(result_tags::KIND, b.kind);
+            if let Some(transition) = &b.transition {
+                one.put_str(result_tags::TRANSITION, transition.as_str());
+            }
+            one.put_str(result_tags::DETAIL, &b.detail);
+            one.encode()
+        })
+        .collect();
+    let mut t = TlvMap::new();
+    t.put(result_tags::ENTRY, encode_list(&rows));
+    t.encode()
+}
+
+/// HISTORY's ACK: one entry per event, in LSN order.
+pub fn history_payload(events: &[HistoryEvent]) -> Vec<u8> {
+    let rows: Vec<Vec<u8>> = events
+        .iter()
+        .map(|e| {
+            let mut one = TlvMap::new();
+            one.put_u64(result_tags::LSN, e.lsn);
+            one.put_str(result_tags::KIND, e.kind);
+            one.put_str(result_tags::DETAIL, &e.detail);
+            if let Some(author) = &e.author {
+                one.put_str(result_tags::AUTHOR, author);
+            }
+            one.encode()
+        })
+        .collect();
+    let mut t = TlvMap::new();
+    t.put(result_tags::ENTRY, encode_list(&rows));
+    t.encode()
+}
+
+/// What a DATA_ARROW header says besides the request it answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArrowMeta {
+    /// SNAPSHOT, SCHEMA_READ: the epoch marker.
+    pub epoch: Option<u64>,
+    /// SCHEMA_READ: the catalog's schema epoch.
+    pub schema_epoch: Option<u64>,
+    /// A cursor page: the cursor, whether rows wait, whether the fetch goes on.
+    pub page: Option<(u64, bool, bool)>,
+}
+
+impl ArrowMeta {
+    pub const EMPTY: ArrowMeta = ArrowMeta {
+        epoch: None,
+        schema_epoch: None,
+        page: None,
+    };
+}
+
+/// A DATA_ARROW frame's header: the request it answers, and what it carries.
+pub fn arrow_header(request_id: u64, meta: ArrowMeta) -> TlvMap {
+    let mut t = TlvMap::new();
+    t.put_u64(crate::tlv::TAG_REQUEST_ID, request_id);
+    if let Some(epoch) = meta.epoch {
+        t.put_u64(arrow_tags::EPOCH, epoch);
+    }
+    if let Some(epoch) = meta.schema_epoch {
+        t.put_u64(arrow_tags::SCHEMA_EPOCH, epoch);
+    }
+    if let Some((cursor, remaining, more)) = meta.page {
+        t.put_u64(read_tags::CURSOR_ID, cursor);
+        t.put(arrow_tags::REMAINING, vec![u8::from(remaining)]);
+        t.put(arrow_tags::MORE, vec![u8::from(more)]);
+    }
+    t
+}
+
+/// A NOTICE: a watch paused or resumed (§6, §12.21).
+pub fn notice_payload(watch: u64, what: u16) -> Vec<u8> {
+    let mut t = TlvMap::new();
+    t.put_u64(notice_tags::WATCH_ID, watch);
+    t.put(notice_tags::NOTICE, what.to_le_bytes().to_vec());
+    t.encode()
+}
+
+/// The error of a payload that cannot be built: internal, named.
+pub fn payload_error(what: &'static str, e: impl fmt::Display) -> CommandError {
     CommandError {
         code: codes::INTERNAL,
-        hint: "cells schema drift".into(),
-        detail,
+        hint: String::new(),
+        detail: format!("{what}: {e}"),
     }
 }
 
-/// Per-stream schema fingerprint (WPT-8.3: stable across batches) —
-/// `name:type;` per field, deterministic order.
-pub fn schema_fingerprint(bytes: &[u8]) -> Result<Vec<u8>, CommandError> {
-    let reader = StreamReader::try_new(Cursor::new(bytes), None).map_err(arrow_err("read"))?;
-    let mut buf = Vec::new();
-    for f in reader.schema().fields() {
-        buf.extend_from_slice(format!("{}:{:?};", f.name(), f.data_type()).as_bytes());
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lattice_core::value::{Decimal, RecordValue};
+    use lattice_tx::read::{AggFn, Budget, Direction, KeyScope, Selector, VectorPreview};
+
+    fn map(pairs: &[(u16, Vec<u8>)]) -> TlvMap {
+        let mut t = TlvMap::new();
+        for (tag, value) in pairs {
+            t.put(*tag, value.clone());
+        }
+        t
     }
-    Ok(buf)
-}
 
-/// Read dispatch outcome.
-#[derive(Debug)]
-pub enum ReadReply {
-    /// ACK payload (TLV).
-    Ack(Vec<u8>),
-    /// DATA_ARROW payload (IPC bytes).
-    Data(Vec<u8>),
-}
+    fn s(text: &str) -> Vec<u8> {
+        text.as_bytes().to_vec()
+    }
 
-/// Route one read frame to its handler (SPEC-02 §8).
-pub struct ReadDispatch;
+    fn n(v: u64) -> Vec<u8> {
+        v.to_le_bytes().to_vec()
+    }
 
-impl ReadDispatch {
-    pub fn dispatch(
-        adapter: &mut dyn ReadAdapter,
-        cursors: &mut CursorTable,
-        frame_type: FrameType,
-        payload: &BTreeMap<u16, Vec<u8>>,
-        now_us: u64,
-    ) -> Result<ReadReply, CommandError> {
-        let le16 = |tag: u16| -> Option<u16> {
-            payload.get(&tag).and_then(|b| {
-                if b.len() == 2 {
-                    Some(u16::from_le_bytes([b[0], b[1]]))
-                } else {
-                    None
+    /// A node id is a `u32` on the wire.
+    fn node_id(v: u32) -> Vec<u8> {
+        v.to_le_bytes().to_vec()
+    }
+
+    fn decode(ft: FrameType, pairs: &[(u16, Vec<u8>)]) -> Result<ReadRequest, CommandError> {
+        decode_read(ft, &map(pairs))
+    }
+
+    /// Every read frame decodes to the read it names.
+    #[test]
+    fn every_read_frame_decodes() {
+        let plain = ReadRequest {
+            options: Options::Plain,
+            read: Read::Snapshot {
+                graph: None,
+                subtree: None,
+                at_epoch: None,
+            },
+        };
+        assert_eq!(decode(FrameType::Snapshot, &[]), Ok(plain));
+        assert_eq!(
+            decode(
+                FrameType::Snapshot,
+                &[(read_tags::GRAPH, s("pm")), (read_tags::AT_EPOCH, n(42))]
+            ),
+            Ok(ReadRequest {
+                options: Options::Plain,
+                read: Read::Snapshot {
+                    graph: Some(Key::parse("pm").expect("key")),
+                    subtree: None,
+                    at_epoch: Some(42)
                 }
             })
-        };
-        let le32 = |tag: u16| -> Option<u32> {
-            payload.get(&tag).and_then(|b| {
-                if b.len() == 4 {
-                    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                } else {
-                    None
+        );
+        assert_eq!(
+            decode(FrameType::Snapshot, &[(read_tags::SUBTREE, node_id(7))]).expect("a subtree"),
+            ReadRequest {
+                options: Options::Plain,
+                read: Read::Snapshot {
+                    graph: None,
+                    subtree: Some(lattice_core::ids::NodeId(7)),
+                    at_epoch: None
+                }
+            }
+        );
+        assert_eq!(
+            decode(FrameType::SchemaRead, &[(read_tags::AT_EPOCH, n(9))]),
+            Ok(ReadRequest {
+                options: Options::Plain,
+                read: Read::SchemaRead { at_epoch: Some(9) }
+            })
+        );
+        assert_eq!(
+            decode(FrameType::NodeRead, &[(read_tags::NODE, node_id(3))]),
+            Ok(ReadRequest {
+                options: Options::Plain,
+                read: Read::NodeRead {
+                    node: lattice_core::ids::NodeId(3)
                 }
             })
-        };
-        let le64 = |tag: u16| -> Option<u64> {
-            payload
-                .get(&tag)
-                .and_then(|b| b.first_chunk::<8>().copied().map(u64::from_le_bytes))
-        };
-        let need_node = || CommandError {
-            code: codes::INVALID_KEY,
-            hint: "tag 0x0020 (node) required".into(),
-            detail: "read command without node".into(),
-        };
-        match frame_type {
-            FrameType::Snapshot => {
-                // graph (0x0010) + at_epoch (0x0060) → adapter-resolved view
-                let _graph = le16(0x0010);
-                let at_epoch = le64(read_tags::AT_EPOCH);
-                adapter.pin_epoch(at_epoch)?;
-                let nodes: Vec<NodeRow> = (0..adapter.node_count())
-                    .filter_map(|i| adapter.node_row(i))
-                    .collect();
-                let edges: Vec<EdgeRow> = (0..adapter.edge_count())
-                    .filter_map(|i| adapter.edge_row(i))
-                    .collect();
-                let cells: Vec<CellRow> = (0..adapter.cell_count())
-                    .filter_map(|i| adapter.cell_row(i))
-                    .collect();
-                Ok(ReadReply::Data(encode_snapshot(&nodes, &edges, &cells)?))
-            }
-            FrameType::NodeRead => {
-                let node = le32(0x0020).ok_or_else(need_node)?;
-                if !adapter.node_alive(node) {
-                    return Err(CommandError {
-                        code: codes::NOT_FOUND,
-                        hint: "node must exist".into(),
-                        detail: format!("node {node} not found"),
-                    });
+        );
+        assert_eq!(
+            decode(FrameType::Blockers, &[(read_tags::NODE, node_id(3))]),
+            Ok(ReadRequest {
+                options: Options::Plain,
+                read: Read::Blockers {
+                    node: lattice_core::ids::NodeId(3)
                 }
-                let cells = adapter.cells_of(node);
-                let mut ack = Vec::new();
-                if let Some(state) = adapter.state_name(node) {
-                    ack.extend_from_slice(&read_tags::STATE.to_le_bytes());
-                    ack.extend_from_slice(&(state.len() as u32).to_le_bytes());
-                    ack.extend_from_slice(state.as_bytes());
+            })
+        );
+        assert_eq!(
+            decode(
+                FrameType::History,
+                &[
+                    (read_tags::NODE, node_id(3)),
+                    (result_tags::RANGE_FROM, n(10)),
+                    (result_tags::RANGE_TO, n(20))
+                ]
+            ),
+            Ok(ReadRequest {
+                options: Options::Plain,
+                read: Read::History {
+                    node: lattice_core::ids::NodeId(3),
+                    range: Some((10, 20))
                 }
-                // Inline TLV: latest cells — scalars + record presence +
-                // vector head/tail previews ride as plain (node, attr, k,
-                // value) tuples at this layer.
-                ack.extend_from_slice(&READ_CELL_COUNT_TAG.to_le_bytes());
-                ack.extend_from_slice(&4u32.to_le_bytes());
-                ack.extend_from_slice(&(cells.len() as u32).to_le_bytes());
-                for c in &cells {
-                    ack.extend_from_slice(&c.node.to_le_bytes());
-                    ack.extend_from_slice(&c.attr.to_le_bytes());
-                    ack.extend_from_slice(&c.k.to_le_bytes());
-                    encode_value_tlv(&c.value, &mut ack);
-                }
-                Ok(ReadReply::Ack(ack))
-            }
-            FrameType::CursorOpen => {
-                let kind_byte = payload
-                    .get(&read_tags::INDEX_KIND)
-                    .and_then(|b| b.first().copied())
-                    .ok_or_else(|| missing_param("index_kind"))?;
-                let kind = CursorKind::from_wire(kind_byte, payload)?;
-                let id = cursors.open(kind, adapter, now_us);
-                let mut ack = Vec::new();
-                ack.extend_from_slice(&read_tags::CURSOR_ID.to_le_bytes());
-                ack.extend_from_slice(&8u32.to_le_bytes());
-                ack.extend_from_slice(&id.to_le_bytes());
-                Ok(ReadReply::Ack(ack))
-            }
-            FrameType::CursorFetch => {
-                let id = le64(read_tags::CURSOR_ID).ok_or_else(|| missing_param("cursor_id"))?;
-                let budget = le64(read_tags::BUDGET).unwrap_or(4096) as usize;
-                Ok(ReadReply::Data(cursors.fetch(id, budget, now_us)?))
-            }
-            FrameType::CursorClose => {
-                let id = le64(read_tags::CURSOR_ID).ok_or_else(|| missing_param("cursor_id"))?;
-                cursors.close(id)?;
-                Ok(ReadReply::Ack(Vec::new()))
-            }
-            FrameType::Blockers => {
-                let node = le32(0x0020).ok_or_else(need_node)?;
-                let entries = adapter.blockers_of(node);
-                let mut ack = Vec::new();
-                ack.extend_from_slice(&READ_COUNT_TAG.to_le_bytes());
-                ack.extend_from_slice(&4u32.to_le_bytes());
-                ack.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-                for b in &entries {
-                    ack.extend_from_slice(&(b.kind.len() as u32).to_le_bytes());
-                    ack.extend_from_slice(b.kind.as_bytes());
-                    ack.extend_from_slice(&(b.detail.len() as u32).to_le_bytes());
-                    ack.extend_from_slice(b.detail.as_bytes());
-                }
-                Ok(ReadReply::Ack(ack))
-            }
-            FrameType::History => {
-                let node = le32(0x0020).ok_or_else(need_node)?;
-                let from = le64(read_tags::RANGE_FROM).unwrap_or(0);
-                let to = le64(read_tags::RANGE_TO).unwrap_or(u64::MAX);
-                let events = adapter.history_of(node, from, to);
-                let mut ack = Vec::new();
-                ack.extend_from_slice(&READ_COUNT_TAG.to_le_bytes());
-                ack.extend_from_slice(&4u32.to_le_bytes());
-                ack.extend_from_slice(&(events.len() as u32).to_le_bytes());
-                for e in &events {
-                    ack.extend_from_slice(&e.lsn.to_le_bytes());
-                    ack.extend_from_slice(&(e.kind.len() as u32).to_le_bytes());
-                    ack.extend_from_slice(e.kind.as_bytes());
-                    ack.extend_from_slice(&(e.detail.len() as u32).to_le_bytes());
-                    ack.extend_from_slice(e.detail.as_bytes());
-                    ack.extend_from_slice(&(e.author.len() as u32).to_le_bytes());
-                    ack.extend_from_slice(e.author.as_bytes());
-                }
-                Ok(ReadReply::Ack(ack))
-            }
-            FrameType::SchemaPlan => {
-                let ops = payload
-                    .get(&read_tags::OPS)
-                    .map(|b| b.as_slice())
-                    .unwrap_or(&[]);
-                let outcomes = adapter.schema_plan(ops)?;
-                let mut ack = Vec::new();
-                ack.extend_from_slice(&READ_COUNT_TAG.to_le_bytes());
-                ack.extend_from_slice(&4u32.to_le_bytes());
-                ack.extend_from_slice(&(outcomes.len() as u32).to_le_bytes());
-                for o in &outcomes {
-                    ack.extend_from_slice(&(o.op_index as u32).to_le_bytes());
-                    ack.push(u8::from(o.accepted));
-                    match &o.error {
-                        Some(e) => {
-                            ack.extend_from_slice(&(e.len() as u32).to_le_bytes());
-                            ack.extend_from_slice(e.as_bytes());
-                        }
-                        None => ack.extend_from_slice(&0u32.to_le_bytes()),
-                    }
-                }
-                Ok(ReadReply::Ack(ack))
-            }
-            _ => Err(CommandError {
-                code: codes::CAPABILITY_MISMATCH,
-                hint: "read frames: SNAPSHOT NODE_READ CURSOR_* BLOCKERS HISTORY SCHEMA_PLAN"
-                    .into(),
-                detail: "frame is not a read command".into(),
-            }),
-        }
+            })
+        );
+        assert_eq!(
+            decode(FrameType::CursorClose, &[(read_tags::CURSOR_ID, n(5))]),
+            Ok(ReadRequest {
+                options: Options::Plain,
+                read: Read::CursorClose { cursor: 5 }
+            })
+        );
     }
-}
 
-/// Generic count tag for read ACKs (entry count follows as [len][u32]).
-pub const READ_COUNT_TAG: u16 = 0x006C;
-/// NODE_READ cell-count tag.
-pub const READ_CELL_COUNT_TAG: u16 = 0x006D;
+    /// CURSOR_OPEN: every index kind, the two scopes, a filter, a kernel, a
+    /// window; the shared_key cursor with its attribute list and scope.
+    #[test]
+    fn cursor_open_decodes_its_every_form() {
+        let key = |s: &str| Key::parse(s).expect("key");
+        let open = |pairs: &[(u16, Vec<u8>)]| decode(FrameType::CursorOpen, pairs).expect("open");
+        let whole = open(&[(read_tags::ATTR, s("amount"))]);
+        assert_eq!(
+            whole.read,
+            Read::CursorOpen {
+                attr: key("amount"),
+                selector: Selector::All,
+                filter: CursorFilter::default(),
+                kernel: None
+            }
+        );
+        assert_eq!(
+            whole.options,
+            Options::Open {
+                window: Size {
+                    rows: None,
+                    bytes: None
+                }
+            },
+            "the window defaults to the profile's"
+        );
+        let by_state = open(&[
+            (read_tags::ATTR, s("amount")),
+            (read_tags::INDEX, vec![INDEX_BY_STATE]),
+            (read_tags::TYPE_KEY, s("task")),
+            (read_tags::STATE, s("open")),
+        ]);
+        assert_eq!(
+            by_state.read,
+            Read::CursorOpen {
+                attr: key("amount"),
+                selector: Selector::ByState {
+                    node_type: key("task"),
+                    state: key("open")
+                },
+                filter: CursorFilter::default(),
+                kernel: None
+            }
+        );
+        let presence = open(&[
+            (read_tags::ATTR, s("amount")),
+            (read_tags::INDEX, vec![INDEX_ATTR_PRESENCE]),
+        ]);
+        assert_eq!(
+            presence.read,
+            Read::CursorOpen {
+                attr: key("amount"),
+                selector: Selector::AttrPresence {
+                    attr: key("amount")
+                },
+                filter: CursorFilter::default(),
+                kernel: None
+            }
+        );
+        let scan = open(&[
+            (read_tags::ATTR, s("amount")),
+            (read_tags::INDEX, vec![INDEX_TYPE_SCAN]),
+            (read_tags::TYPE_KEY, s("task")),
+        ]);
+        assert!(matches!(
+            scan.read,
+            Read::CursorOpen {
+                selector: Selector::TypeScan { .. },
+                ..
+            }
+        ));
+        let set = open(&[
+            (read_tags::ATTR, s("amount")),
+            (read_tags::INDEX, vec![INDEX_SET_PRESENCE]),
+            (read_tags::SET_KEY, s("task_meta")),
+        ]);
+        assert!(matches!(
+            set.read,
+            Read::CursorOpen {
+                selector: Selector::SetPresence { .. },
+                ..
+            }
+        ));
+        let under = open(&[
+            (read_tags::ATTR, s("amount")),
+            (read_tags::SUBTREE, node_id(4)),
+        ]);
+        assert!(matches!(
+            under.read,
+            Read::CursorOpen {
+                selector: Selector::Subtree(lattice_core::ids::NodeId(4)),
+                ..
+            }
+        ));
+        let in_graph = open(&[(read_tags::ATTR, s("amount")), (read_tags::GRAPH, s("pm"))]);
+        assert!(matches!(
+            in_graph.read,
+            Read::CursorOpen {
+                selector: Selector::Graph(_),
+                ..
+            }
+        ));
 
-/// Value → inline TLV ([tag 1B][len 4B][bytes]) — §8 NODE_READ inline form.
-/// Tags mirror the §7 inline-value convention (1=Bool 2=I64 3=F64 5=Str
-/// 6=Timestamp 7=Bytes); record/enum values degrade to their presence
-/// prefix at this layer.
-fn encode_value_tlv(value: &Value, out: &mut Vec<u8>) {
-    match value {
-        Value::Bool(b) => {
-            out.push(1);
-            out.extend_from_slice(&1u32.to_le_bytes());
-            out.push(u8::from(*b));
-        }
-        Value::I64(v) => {
-            out.push(2);
-            out.extend_from_slice(&8u32.to_le_bytes());
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        Value::F64(v) => {
-            out.push(3);
-            out.extend_from_slice(&8u32.to_le_bytes());
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        Value::Str(s) => {
-            out.push(5);
-            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            out.extend_from_slice(s.as_bytes());
-        }
-        Value::Timestamp(v) => {
-            out.push(6);
-            out.extend_from_slice(&8u32.to_le_bytes());
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        Value::Bytes(b) => {
-            out.push(7);
-            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-            out.extend_from_slice(b);
-        }
-        Value::Enum(v) => {
-            out.push(10);
-            out.extend_from_slice(&1u32.to_le_bytes());
-            out.push(*v);
-        }
-        Value::Decimal(d) => {
-            let s = d.to_fixed_string();
-            out.push(4);
-            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            out.extend_from_slice(s.as_bytes());
-        }
-        Value::Duration(v) => {
-            out.push(8);
-            out.extend_from_slice(&8u32.to_le_bytes());
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        Value::NodeRef(n) => {
-            out.push(9);
-            out.extend_from_slice(&4u32.to_le_bytes());
-            out.extend_from_slice(&n.0.to_le_bytes());
-        }
-        Value::Record(r) => {
-            out.push(11);
-            let presence = r.presence_mask().to_le_bytes();
-            out.extend_from_slice(&(presence.len() as u32).to_le_bytes());
-            out.extend_from_slice(&presence);
-        }
+        let filtered = open(&[
+            (read_tags::ATTR, s("temp")),
+            (read_tags::K_FROM, n(10)),
+            (read_tags::K_TO, n(20)),
+            (cursor_tags::VALUE_FROM, value::inline(&Value::I64(5))),
+            (cursor_tags::VALUE_TO, value::inline(&Value::I64(9))),
+            (cursor_tags::KERNEL, vec![2]),
+            (cursor_tags::KERNEL_K, 3u32.to_le_bytes().to_vec()),
+            (cursor_tags::KERNEL_DIRECTION, vec![1]),
+            (cursor_tags::WINDOW_ROWS, 100u32.to_le_bytes().to_vec()),
+            (cursor_tags::WINDOW_BYTES, n(4096)),
+        ]);
+        assert_eq!(
+            filtered.read,
+            Read::CursorOpen {
+                attr: key("temp"),
+                selector: Selector::All,
+                filter: CursorFilter {
+                    k: Some((10, 20)),
+                    value: Some((Value::I64(5), Value::I64(9)))
+                },
+                kernel: Some(Kernel::TopK {
+                    k: 3,
+                    direction: Direction::Least
+                })
+            }
+        );
+        assert_eq!(
+            filtered.options,
+            Options::Open {
+                window: Size {
+                    rows: Some(100),
+                    bytes: Some(4096)
+                }
+            }
+        );
+        let aggregate = open(&[
+            (read_tags::ATTR, s("temp")),
+            (cursor_tags::KERNEL, vec![3]),
+            (cursor_tags::KERNEL_FN, s("avg")),
+        ]);
+        assert!(matches!(
+            aggregate.read,
+            Read::CursorOpen {
+                kernel: Some(Kernel::Aggregate { f: AggFn::Avg }),
+                ..
+            }
+        ));
+        let latest = open(&[(read_tags::ATTR, s("temp")), (cursor_tags::KERNEL, vec![1])]);
+        assert!(matches!(
+            latest.read,
+            Read::CursorOpen {
+                kernel: Some(Kernel::LatestPerNode),
+                ..
+            }
+        ));
+
+        let shared = open(&[
+            (read_tags::INDEX, vec![INDEX_SHARED_KEY]),
+            (read_tags::KEY_TYPE, s("ordinal")),
+            (read_tags::ATTRS, encode_list(&[s("temp"), s("label")])),
+            (read_tags::SCOPE, vec![1]),
+            (read_tags::SUBTREE, node_id(4)),
+            (read_tags::K_FROM, n(1)),
+            (read_tags::K_TO, n(2)),
+            (
+                cursor_tags::VALUE_RANGES,
+                encode_list(&[entry(&[
+                    (read_tags::ATTR, s("temp")),
+                    (cursor_tags::VALUE_FROM, value::inline(&Value::F64(0.5))),
+                    (cursor_tags::VALUE_TO, value::inline(&Value::F64(1.5))),
+                ])]),
+            ),
+        ]);
+        assert_eq!(
+            shared.read,
+            Read::SharedCursorOpen {
+                key_type: key("ordinal"),
+                attrs: Some(vec![key("temp"), key("label")]),
+                scope: KeyScope::Subtree(lattice_core::ids::NodeId(4)),
+                filter: AlignedFilter {
+                    k: Some((1, 2)),
+                    values: BTreeMap::from([(key("temp"), (Value::F64(0.5), Value::F64(1.5)))])
+                }
+            }
+        );
+        let one_node = open(&[
+            (read_tags::INDEX, vec![INDEX_SHARED_KEY]),
+            (read_tags::KEY_TYPE, s("ordinal")),
+            (read_tags::SCOPE, vec![2]),
+            (read_tags::NODE, node_id(8)),
+        ]);
+        assert!(matches!(
+            one_node.read,
+            Read::SharedCursorOpen {
+                scope: KeyScope::Node(lattice_core::ids::NodeId(8)),
+                attrs: None,
+                ..
+            }
+        ));
+    }
+
+    /// CURSOR_FETCH: the allowance, whole or in halves; omitted, it is the
+    /// cursor's window.
+    #[test]
+    fn cursor_fetch_takes_its_allowance() {
+        let fetch = decode(
+            FrameType::CursorFetch,
+            &[
+                (read_tags::CURSOR_ID, n(5)),
+                (cursor_tags::BUDGET_ROWS, 10u32.to_le_bytes().to_vec()),
+                (cursor_tags::BUDGET_BYTES, n(2048)),
+            ],
+        )
+        .expect("fetch");
+        assert!(matches!(fetch.read, Read::CursorFetch { cursor: 5, .. }));
+        assert_eq!(
+            fetch.options,
+            Options::Fetch {
+                budget: Size {
+                    rows: Some(10),
+                    bytes: Some(2048)
+                }
+            }
+        );
+        let bare =
+            decode(FrameType::CursorFetch, &[(read_tags::CURSOR_ID, n(5))]).expect("a bare fetch");
+        assert_eq!(
+            bare.options,
+            Options::Fetch {
+                budget: Size {
+                    rows: None,
+                    bytes: None
+                }
+            }
+        );
+        let rows_only = decode(
+            FrameType::CursorFetch,
+            &[
+                (read_tags::CURSOR_ID, n(5)),
+                (cursor_tags::BUDGET_ROWS, 1u32.to_le_bytes().to_vec()),
+            ],
+        )
+        .expect("rows only");
+        assert_eq!(
+            rows_only.options,
+            Options::Fetch {
+                budget: Size {
+                    rows: Some(1),
+                    bytes: None
+                }
+            }
+        );
+        let _ = Budget { rows: 1, bytes: 0 };
+    }
+
+    /// What is wrong is `INVALID_KEY`, and the hint names it; an unknown
+    /// index kind lists the known ones.
+    #[test]
+    fn read_refusals_name_what_is_wrong() {
+        let refused = |ft: FrameType, pairs: &[(u16, Vec<u8>)], hint: &str| {
+            let err = decode(ft, pairs).expect_err("refused");
+            assert_eq!(err.code, codes::INVALID_KEY, "{err:?}");
+            assert!(err.hint.contains(hint), "{hint}: {err:?}");
+        };
+        refused(
+            FrameType::CursorOpen,
+            &[(read_tags::ATTR, s("amount")), (read_tags::ORDER, s("asc"))],
+            "only ascending exists in v1",
+        );
+        refused(
+            FrameType::CursorOpen,
+            &[(read_tags::ATTR, s("amount")), (read_tags::INDEX, vec![9])],
+            "0 by_state, 1 attr_presence, 2 shared_key",
+        );
+        refused(
+            FrameType::CursorOpen,
+            &[
+                (read_tags::ATTR, s("amount")),
+                (read_tags::INDEX, vec![INDEX_TYPE_SCAN]),
+                (read_tags::TYPE_KEY, s("task")),
+                (read_tags::SUBTREE, node_id(4)),
+            ],
+            "one of them",
+        );
+        refused(FrameType::CursorOpen, &[], "attr: the column");
+        refused(
+            FrameType::CursorOpen,
+            &[(read_tags::ATTR, s("temp")), (cursor_tags::KERNEL, vec![2])],
+            "kernel_k is required",
+        );
+        refused(
+            FrameType::CursorOpen,
+            &[
+                (read_tags::ATTR, s("temp")),
+                (cursor_tags::KERNEL, vec![3]),
+                (cursor_tags::KERNEL_FN, s("median")),
+            ],
+            "sum, avg, min, max, count, first, latest",
+        );
+        refused(
+            FrameType::CursorOpen,
+            &[(read_tags::ATTR, s("temp")), (read_tags::K_FROM, n(1))],
+            "k_from and k_to come together",
+        );
+        refused(
+            FrameType::CursorOpen,
+            &[
+                (read_tags::ATTR, s("temp")),
+                (cursor_tags::WINDOW_ROWS, 0u32.to_le_bytes().to_vec()),
+            ],
+            "at least one row",
+        );
+        refused(
+            FrameType::CursorOpen,
+            &[(read_tags::INDEX, vec![INDEX_SHARED_KEY])],
+            "key_type",
+        );
+        refused(
+            FrameType::CursorOpen,
+            &[
+                (read_tags::INDEX, vec![INDEX_SHARED_KEY]),
+                (read_tags::KEY_TYPE, s("ordinal")),
+                (read_tags::SCOPE, vec![7]),
+            ],
+            "0 key_type, 1 subtree, 2 node",
+        );
+        refused(
+            FrameType::Snapshot,
+            &[
+                (read_tags::GRAPH, s("pm")),
+                (read_tags::SUBTREE, node_id(4)),
+            ],
+            "not both",
+        );
+        refused(
+            FrameType::Snapshot,
+            &[(read_tags::GRAPH, s("not a key!"))],
+            "a key",
+        );
+        let err =
+            decode(FrameType::Snapshot, &[(read_tags::GRAPH, vec![0xFF])]).expect_err("not utf8");
+        assert_eq!(err.code, codes::INVALID_KEY);
+        assert!(err.detail.contains("not utf8"), "{err:?}");
+        let err = decode(FrameType::NodeRead, &[(read_tags::NODE, n(3))]).expect_err("a u64 node");
+        assert!(
+            err.hint.contains("node: 4 bytes"),
+            "a node id is a u32: {err:?}"
+        );
+        refused(FrameType::NodeRead, &[], "node is required");
+        refused(
+            FrameType::History,
+            &[(read_tags::NODE, node_id(1)), (result_tags::RANGE_TO, n(9))],
+            "come together",
+        );
+        refused(FrameType::CursorFetch, &[], "cursor_id is required");
+
+        // The schema plane is not carried yet: by name, not by silence.
+        let err = decode(FrameType::SchemaPlan, &[]).expect_err("not carried");
+        assert_eq!(err.code, codes::CAPABILITY_MISMATCH);
+        assert!(err.hint.contains("SCHEMA_PLAN"));
+        let err = decode(FrameType::Ping, &[]).expect_err("not a read");
+        assert_eq!(err.code, codes::CAPABILITY_MISMATCH);
+        assert!(err.hint.contains("read frames"));
+    }
+
+    /// A list is a count and length-prefixed items; it comes back apart,
+    /// and a cut one is refused.
+    #[test]
+    fn lists_cross_and_are_checked() {
+        let items = vec![s("one"), Vec::new(), s("three"), vec![0, 255]];
+        let bytes = encode_list(&items);
+        assert_eq!(
+            decode_list(&bytes),
+            Ok(vec![&b"one"[..], &b""[..], &b"three"[..], &[0u8, 255][..]])
+        );
+        assert!(decode_list(&bytes[..bytes.len() - 1]).is_err());
+        assert!(decode_list(&[1, 0, 0, 0]).is_err());
+        assert!(decode_list(&[]).is_err());
+    }
+
+    /// NODE_READ's inline TLV: the node's row, every scalar with its value,
+    /// a preview of every vector.
+    #[test]
+    fn node_read_crosses_inline() {
+        let view = NodeView {
+            node: lattice_tx::read::NodeRow {
+                node: 7,
+                graph: 1,
+                type_code: 0,
+                state: 0,
+                epoch: 3,
+                parent: Some(2),
+                type_key: Some(Key::parse("task").expect("key")),
+                state_key: Some(Key::parse("open").expect("key")),
+            },
+            graph: Some(Key::parse("pm").expect("key")),
+            scalars: vec![
+                (
+                    Key::parse("title").expect("key"),
+                    Value::str("a title").expect("string"),
+                ),
+                (
+                    Key::parse("price").expect("key"),
+                    Value::Decimal(Decimal::new(1999, 10, 2).expect("decimal")),
+                ),
+                (
+                    Key::parse("point").expect("key"),
+                    Value::Record(
+                        RecordValue::from_pairs(&[(0, Value::F64(1.5)), (1, Value::Enum(1))])
+                            .expect("record"),
+                    ),
+                ),
+            ],
+            vectors: vec![VectorPreview {
+                attr: Key::parse("temp").expect("key"),
+                count: 1000,
+                first_k: Some(0),
+                last_k: Some(999),
+                head: vec![(0, Value::F64(1.0)), (1, Value::F64(2.0))],
+                tail: vec![(999, Value::F64(3.0))],
+            }],
+        };
+        let t = TlvMap::decode(&node_read_payload(&view).expect("the payload")).expect("tlv");
+        assert_eq!(t.get_u64(read_tags::NODE), Some(7));
+        assert_eq!(t.get_str(read_tags::GRAPH), Some("pm"));
+        assert_eq!(t.get_str(read_tags::TYPE_KEY), Some("task"));
+        assert_eq!(t.get_str(read_tags::STATE), Some("open"));
+        assert_eq!(t.get_u64(node_tags::PARENT), Some(2));
+        let scalars = list(&t, node_tags::SCALARS, "scalars").expect("the scalars");
+        assert_eq!(scalars.len(), 3);
+        assert_eq!(scalars[0].get_str(read_tags::ATTR), Some("title"));
+        assert_eq!(
+            scalars[0].get(node_tags::VALUE).map(value::decode_inline),
+            Some(Ok(Value::str("a title").expect("string")))
+        );
+        assert_eq!(
+            scalars[2].get(node_tags::VALUE).map(value::decode_inline),
+            Some(Ok(view.scalars[2].1.clone())),
+            "a record crosses whole"
+        );
+        let vectors = list(&t, node_tags::VECTORS, "vectors").expect("the vectors");
+        assert_eq!(vectors.len(), 1);
+        let vector = &vectors[0];
+        assert_eq!(vector.get_str(read_tags::ATTR), Some("temp"));
+        assert_eq!(vector.get_u64(node_tags::COUNT), Some(1000));
+        assert_eq!(vector.get_u64(node_tags::FIRST_K), Some(0));
+        assert_eq!(vector.get_u64(node_tags::LAST_K), Some(999));
+        let head = list(vector, node_tags::HEAD, "head").expect("the head");
+        assert_eq!(
+            (
+                head.len(),
+                head[1].get_u64(node_tags::K),
+                head[1].get(node_tags::VALUE).map(value::decode_inline)
+            ),
+            (2, Some(1), Some(Ok(Value::F64(2.0))))
+        );
+    }
+
+    /// BLOCKERS and HISTORY answer one entry per row; a notice names its
+    /// watch; a DATA_ARROW header says what it carries.
+    #[test]
+    fn entries_headers_and_notices() {
+        let t = TlvMap::decode(&blockers_payload(&[
+            BlockerEntry {
+                kind: "unmet_rule",
+                transition: Some(Key::parse("finish").expect("key")),
+                detail: "has_title is unmet".into(),
+            },
+            BlockerEntry {
+                kind: "inhibited",
+                transition: None,
+                detail: "INHIBIT from 4".into(),
+            },
+        ]))
+        .expect("tlv");
+        let entries = list(&t, result_tags::ENTRY, "entries").expect("entries");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].get_str(result_tags::KIND), Some("unmet_rule"));
+        assert_eq!(entries[0].get_str(result_tags::TRANSITION), Some("finish"));
+        assert_eq!(entries[1].get_str(result_tags::TRANSITION), None);
+
+        let t = TlvMap::decode(&history_payload(&[
+            HistoryEvent {
+                lsn: 12,
+                kind: "action",
+                detail: "fired finish".into(),
+                author: Some("alice".into()),
+            },
+            HistoryEvent {
+                lsn: 13,
+                kind: "attr",
+                detail: "title set".into(),
+                author: None,
+            },
+        ]))
+        .expect("tlv");
+        let events = list(&t, result_tags::ENTRY, "entries").expect("entries");
+        assert_eq!(
+            (
+                events[0].get_u64(result_tags::LSN),
+                events[0].get_str(result_tags::AUTHOR),
+                events[1].get_str(result_tags::AUTHOR),
+                events[1].get_str(result_tags::KIND)
+            ),
+            (Some(12), Some("alice"), None, Some("attr"))
+        );
+
+        let open = TlvMap::decode(&cursor_open_payload(9, (64, 8192))).expect("tlv");
+        assert_eq!(open.get_u64(read_tags::CURSOR_ID), Some(9));
+        assert_eq!(
+            open.get(cursor_tags::WINDOW_ROWS),
+            Some(&64u32.to_le_bytes()[..])
+        );
+        assert_eq!(open.get_u64(cursor_tags::WINDOW_BYTES), Some(8192));
+
+        let header = arrow_header(
+            77,
+            ArrowMeta {
+                epoch: Some(5),
+                schema_epoch: None,
+                page: Some((9, true, false)),
+            },
+        );
+        assert_eq!(header.request_id_value(), Some(77));
+        assert_eq!(header.get_u64(arrow_tags::EPOCH), Some(5));
+        assert_eq!(header.get_u64(read_tags::CURSOR_ID), Some(9));
+        assert_eq!(header.get(arrow_tags::REMAINING), Some(&[1][..]));
+        assert_eq!(header.get(arrow_tags::MORE), Some(&[0][..]));
+        let bare = arrow_header(1, ArrowMeta::EMPTY);
+        assert_eq!(
+            bare.len(),
+            1,
+            "a header without a page carries only the request"
+        );
+
+        let notice = TlvMap::decode(&notice_payload(3, notice_tags::WATCH_PAUSED)).expect("tlv");
+        assert_eq!(notice.get_u64(notice_tags::WATCH_ID), Some(3));
+        assert_eq!(
+            notice.get(notice_tags::NOTICE),
+            Some(&1u16.to_le_bytes()[..])
+        );
     }
 }

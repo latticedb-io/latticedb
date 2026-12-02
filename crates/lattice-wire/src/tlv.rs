@@ -165,3 +165,53 @@ impl TlvMap {
         Ok(map)
     }
 }
+
+/// A list — an attribute list, a row of entries: `[u32 count]` then, per
+/// item, `[u32 len][bytes]` (SPEC-02 §12.32).
+pub fn encode_list(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = (items.len() as u32).to_le_bytes().to_vec();
+    for item in items {
+        out.extend_from_slice(&(item.len() as u32).to_le_bytes());
+        out.extend_from_slice(item);
+    }
+    out
+}
+
+/// The items of a list; a cut one, or one with bytes after its last item,
+/// is refused.
+pub fn decode_list(mut bytes: &[u8]) -> Result<Vec<&[u8]>, TlvError> {
+    fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8], TlvError> {
+        let (head, rest) = bytes.split_at_checked(n).ok_or(TlvError::Truncated {
+            need: n,
+            have: bytes.len(),
+        })?;
+        *bytes = rest;
+        Ok(head)
+    }
+    fn u32_at(bytes: &mut &[u8]) -> Result<u32, TlvError> {
+        Ok(u32::from_le_bytes(
+            take(bytes, 4)?
+                .try_into()
+                .map_err(|_| TlvError::Truncated { need: 4, have: 0 })?,
+        ))
+    }
+    let count = u32_at(&mut bytes)? as usize;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let len = u32_at(&mut bytes)? as usize;
+        if len > bytes.len() {
+            return Err(TlvError::Truncated {
+                need: len,
+                have: bytes.len(),
+            });
+        }
+        out.push(take(&mut bytes, len)?);
+    }
+    if !bytes.is_empty() {
+        return Err(TlvError::Truncated {
+            need: 0,
+            have: bytes.len(),
+        });
+    }
+    Ok(out)
+}

@@ -36,14 +36,18 @@ use lattice_core::ids::NodeId;
 use lattice_core::value::Value;
 use lattice_schema::entities::{ActorClass, Grant, GrantTarget};
 use lattice_schema::key::Key;
+use lattice_tx::read::Read as ReadOp;
+use lattice_tx::read::{Budget, ReadReply};
 use lattice_tx::{Command, Kernel, KernelError, Reply, Subject, WatchEvent, codes};
 use lattice_validate::RequiredScope;
+use lattice_wire::arrow::{self, ArrowFrame, PayloadError};
 use lattice_wire::auth::{AuthEngine, TlsState};
 use lattice_wire::commands::tags as wire;
 use lattice_wire::control::tags::{
     AUTH_DATA, AUTH_METHOD, AUTH_STEP, CAPABILITIES, CREDIT, CREDIT_BYTES, DATABASE, EDGE_ID,
     ERROR_CODE, ERROR_DETAIL, ERROR_HINT, FIRST_LSN, LAST_LSN, MAX_FRAME, NODE, NONCE,
     PROTOCOL_VERSION, REQUEST_ID, RESUME_TOKEN, RESUME_TTL, SESSION_ID, SESSION_SECRET, STATE,
+    TARGET_REQUEST_ID,
 };
 use lattice_wire::frame::{
     Frame, FrameError, FrameType, HEADER_LEN, check_frame_bound, parse_frame,
@@ -51,6 +55,7 @@ use lattice_wire::frame::{
 use lattice_wire::handshake::{
     Capabilities, PROXY_V2_SIGNATURE, WIRE_PROTOCOL_VERSION, process_hello, strip_proxy_v2,
 };
+use lattice_wire::reads::{self, ArrowMeta, Options, notice_tags};
 use lattice_wire::tlv::TlvMap;
 use lattice_wire::watches::watch_tags::{
     CURRENT_EPOCH, EVENT_ENABLED, EVENT_EPOCH, EVENT_KIND, EVENT_NODE, EVENT_TRANSITION, KINDS,
@@ -119,6 +124,11 @@ pub struct ServeOptions {
     pub session_cap_per_subject: u32,
     /// Requests waiting for the kernel thread at once.
     pub queue_bound: usize,
+    /// The largest page a cursor returns, in rows and in bytes
+    /// (`network.cursor_window_rows`, `network.cursor_window_bytes`;
+    /// SPEC-02 §12.13 b). A `CURSOR_OPEN` that names a window overrides it.
+    pub cursor_window_rows: u32,
+    pub cursor_window_bytes: u64,
     /// A microsecond clock for session bookkeeping.
     pub clock: lattice_tx::Clock,
     /// READY's `session_secret` (CANCEL checks it).
@@ -295,6 +305,10 @@ impl ServeHandle {
     }
 }
 
+/// A read's answer from the kernel thread: the reply, and for a fetch's
+/// first frame the allowance it resolved (§12.13 b).
+type ReadAnswer = Result<(ReadReply, Option<Budget>), Vec<u8>>;
+
 /// One served database's line to its kernel thread.
 struct Db {
     key: String,
@@ -309,6 +323,8 @@ enum Request {
         /// The session's resume token (empty: the client negotiated no
         /// RESUME, so a disconnect ends the session).
         token: String,
+        /// The session's secret — what a CANCEL proves its right with.
+        secret: Vec<u8>,
         queue: Arc<Mutex<WatchQueue>>,
         /// The session's id once admitted.
         reply: SyncSender<Result<u64, Vec<u8>>>,
@@ -318,6 +334,8 @@ enum Request {
     Resume {
         offered: String,
         fresh: String,
+        /// The reattached session's fresh secret.
+        secret: Vec<u8>,
         subject: Subject,
         listener: &'static str,
         queue: Arc<Mutex<WatchQueue>>,
@@ -372,6 +390,24 @@ enum Request {
     AdvanceTime {
         to_us: u64,
         reply: SyncSender<Result<Reply, String>>,
+    },
+    /// A read (SPEC-02 §8): run as the session's subject, answered with the
+    /// reply or the refusal. For a `CURSOR_FETCH` whose budget was omitted,
+    /// the second element is the cursor's window — the allowance the fetch
+    /// runs on from its next frames on.
+    Read {
+        session: u64,
+        read: ReadOp,
+        options: Options,
+        reply: SyncSender<ReadAnswer>,
+    },
+    /// CANCEL names a request of a session (§5): the session's connection
+    /// is flagged and woken; the secret proves the caller may.
+    Cancel {
+        session: u64,
+        secret: Vec<u8>,
+        target: u64,
+        reply: SyncSender<Result<(), Vec<u8>>>,
     },
     Shutdown,
 }
@@ -1222,6 +1258,12 @@ impl Outbox {
         self.queue.pop_front()
     }
 
+    /// Whether the window can take this frame whole, bytes and all.
+    fn accepts(&self, frame: &Frame) -> bool {
+        let cost = frame.encode().len() as u64;
+        self.frames >= 1 && self.bytes >= cost
+    }
+
     /// The client's grant (§6): the window is the client's to set.
     fn grant(&mut self, frames: u32, bytes: u64) {
         self.frames = self.frames.saturating_add(frames);
@@ -1262,6 +1304,11 @@ struct WatchQueue {
     /// Watches the cache could no longer continue: the connection is told
     /// `RESUME_EXPIRED` for each, by name.
     lost: Vec<u64>,
+    /// Notices for the connection (§6's `WATCH_PAUSED`): the watch, and
+    /// what happened to it. Control frames: they go out whatever the credit.
+    notices: VecDeque<(u64, u16)>,
+    /// The request a CANCEL named (§5), once read by the connection.
+    cancel: Option<u64>,
     /// The write end of the connection's wakeup pipe (nonblocking): a byte
     /// whenever events arrive for an idle connection.
     wake: Option<UnixStream>,
@@ -1273,8 +1320,16 @@ impl WatchQueue {
             events: VecDeque::new(),
             room,
             lost: Vec::new(),
+            notices: VecDeque::new(),
+            cancel: None,
             wake,
         }
+    }
+
+    /// Flag a CANCEL for the connection and wake it (§5).
+    fn flag_cancel(&mut self, target: u64) {
+        self.cancel = Some(target);
+        self.wake();
     }
 
     /// Tell the connection something waits for it.
@@ -1452,6 +1507,12 @@ fn serve_connection(
             return Err(text);
         }
     };
+    if hello.frame_type == FrameType::Cancel {
+        // A control connection (§5): CANCEL may come on a connection of its
+        // own — either transport — proving its right with the session's
+        // secret.
+        return bare_cancel(&mut stream, &shared, hello);
+    }
     if hello.frame_type != FrameType::Hello {
         let _ = send(
             &mut stream,
@@ -1488,12 +1549,13 @@ fn serve_connection(
         return Err("unknown database".into());
     };
     // The host advertises what it carries: pipelining, watches and resume
-    // across connections (§12.23), and STARTTLS on a TCP listener that
+    // across connections (§12.23), Arrow bulk reads (§12.13), and STARTTLS on a TCP listener that
     // carries a certificate (§12.25); Arrow waits for T-406.
     let server_caps = Capabilities(
         Capabilities::PIPELINE
             | Capabilities::WATCH
             | Capabilities::RESUME
+            | Capabilities::ARROW
             | if listener == "tcp" && shared.tls.is_some() {
                 Capabilities::STARTTLS
             } else {
@@ -1648,6 +1710,8 @@ fn serve_connection(
     // -- AUTH, then the session and READY: the one the token reattaches, or
     // a fresh one after `RESUME_EXPIRED`.
     let (subject, request_id) = authenticate(&mut stream, &shared, listener, &source, first)?;
+    // The session's secret (§5): READY carries it, CANCEL proves with it.
+    let secret = (shared.secret_fn)().map_err(|e| format!("os entropy: {e}"))?;
     let resumable = negotiated.capabilities.contains(Capabilities::RESUME);
     // A token is 32 opaque bytes from the host's entropy; the kernel thread
     // keys resumable sessions by their hex.
@@ -1667,6 +1731,7 @@ fn serve_connection(
                 .send(Request::Resume {
                     offered: token_offered.clone(),
                     fresh: hex(&fresh),
+                    secret: secret.to_vec(),
                     subject: subject.clone(),
                     listener,
                     queue: Arc::clone(&queue),
@@ -1699,6 +1764,7 @@ fn serve_connection(
                 .send(Request::Open {
                     subject,
                     token: hex(&token_bytes),
+                    secret: secret.to_vec(),
                     queue: Arc::clone(&queue),
                     reply: tx,
                 })
@@ -1720,6 +1786,7 @@ fn serve_connection(
         queue: Arc::clone(&queue),
         db,
         wake,
+        arrow: negotiated.capabilities.contains(Capabilities::ARROW),
     };
     let (delivery, ended) = match session_loop(
         &mut stream,
@@ -1728,6 +1795,7 @@ fn serve_connection(
         max_frame,
         request_id,
         token_bytes,
+        &secret,
     ) {
         Ok((delivery, bye)) => (delivery, Ok(bye)),
         Err((delivery, e)) => (delivery, Err(e)),
@@ -1744,6 +1812,85 @@ fn serve_connection(
         }
     });
     ended.map(|_| ())
+}
+
+/// A CANCEL on a connection of its own (§5: "MAY be sent on a dedicated
+/// control connection"): it names the session by id and proves its right
+/// with the secret, and is acknowledged — or, with another session's
+/// secret, ignored and logged, never answered.
+fn bare_cancel(stream: &mut Stream, shared: &Arc<Shared>, frame: Frame) -> Result<(), String> {
+    let refused = |stream: &mut Stream, what: &str| -> Result<(), String> {
+        let _ = send(
+            stream,
+            &Frame::new(
+                FrameType::Error,
+                error_payload(0, codes::INVALID_KEY, "CANCEL", what),
+            ),
+        );
+        Err(format!("a bare CANCEL: {what}"))
+    };
+    let Ok(tlv) = TlvMap::decode_request(&frame.payload) else {
+        return refused(stream, "the payload does not decode");
+    };
+    let request_id = tlv.request_id_value().unwrap_or(0);
+    let (Some(session), Some(secret)) = (tlv.get_u64(SESSION_ID), tlv.get(SESSION_SECRET)) else {
+        return refused(stream, "session_id and session_secret are required");
+    };
+    let target = tlv.get_u64(TARGET_REQUEST_ID).unwrap_or(0);
+    // The session lives on one of the databases' kernel threads; each
+    // answers for the sessions it holds.
+    let mut acked = false;
+    let mut refused_secret = false;
+    for db in shared.databases.values() {
+        let (tx, rx) = sync_channel(1);
+        if db
+            .requests
+            .send(Request::Cancel {
+                session,
+                secret: secret.to_vec(),
+                target,
+                reply: tx,
+            })
+            .is_err()
+        {
+            continue;
+        }
+        match rx.recv() {
+            Ok(Ok(())) => acked = true,
+            Ok(Err(payload)) => {
+                let code = TlvMap::decode(&payload).ok().and_then(|t| {
+                    t.get(ERROR_CODE)
+                        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+                        .map(u16::from_le_bytes)
+                });
+                if code == Some(codes::AUTH_FAILED) {
+                    refused_secret = true;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    if acked {
+        let mut r = TlvMap::new();
+        r.put_u64(REQUEST_ID, request_id);
+        send(stream, &Frame::new(FrameType::Ack, r.encode()))
+    } else if refused_secret {
+        // Logged by the kernel thread that checked it; nothing is answered.
+        Ok(())
+    } else {
+        send(
+            stream,
+            &Frame::new(
+                FrameType::Error,
+                error_payload(
+                    request_id,
+                    codes::NOT_FOUND,
+                    "CANCEL",
+                    "no session of that id",
+                ),
+            ),
+        )
+    }
 }
 
 /// A session token: 32 opaque bytes from the host's entropy.
@@ -1798,6 +1945,8 @@ struct Line {
     /// The read end of the session's wakeup pipe (the kernel holds the
     /// write end in the queue).
     wake: UnixStream,
+    /// Whether the client negotiated ARROW (§3): an Arrow answer needs it.
+    arrow: bool,
 }
 
 /// What a connection delivered — for the resume it may get (§5): the last
@@ -1838,9 +1987,9 @@ fn session_loop(
     request_id: u64,
     // The raw token READY carries (empty: the client negotiated no RESUME).
     token: Vec<u8>,
+    secret: &[u8],
 ) -> Result<(Delivery, bool), (Delivery, String)> {
     let failed = |e: String| (Delivery::default(), e);
-    let secret = (shared.secret_fn)().map_err(failed)?;
     let mut ready = TlvMap::new();
     ready.put_u64(REQUEST_ID, request_id);
     ready.put_u64(SESSION_ID, line.session);
@@ -1862,7 +2011,7 @@ fn session_loop(
         line,
         &mut outbox,
         max_frame,
-        &secret,
+        secret,
         &mut delivery.sent,
     );
     // What never left this connection is pending for the resume.
@@ -1900,7 +2049,10 @@ fn session_body(
     secret: &[u8],
     sent: &mut BTreeMap<u64, u64>,
 ) -> Result<bool, String> {
+    let arrow = line.arrow;
     let mut misses = 0u32;
+    // The fetches in hand (§12.13 b), served one at a time.
+    let mut pulls: VecDeque<Pull> = VecDeque::new();
     loop {
         // Read at every turn: a reload reaches this session at its next tick.
         let hot = shared.hot();
@@ -1930,9 +2082,14 @@ fn session_body(
                 drain_events(stream, line, outbox, sent)?;
                 continue;
             }
-            // Events the kernel pushed while this connection was idle.
+            // Events the kernel pushed while this connection was idle — or
+            // a CANCEL from another connection (§5).
             Err(ReadFault::Woken) => {
+                if let Some(target) = take_cancel(line) {
+                    cancel_pull(stream, &mut pulls, target)?;
+                }
                 drain_events(stream, line, outbox, sent)?;
+                pump_pulls(stream, line, outbox, &mut pulls, max_frame)?;
                 flush(stream, outbox, sent)?;
                 continue;
             }
@@ -1948,6 +2105,14 @@ fn session_body(
         misses = 0;
         let tlv = TlvMap::decode_request(&frame.payload).ok();
         let request_id = tlv.as_ref().and_then(TlvMap::request_id_value).unwrap_or(0);
+        if is_read(frame.frame_type) {
+            serve_read(
+                stream, line, outbox, &mut pulls, max_frame, arrow, &frame, tlv, request_id,
+            )?;
+            drain_events(stream, line, outbox, sent)?;
+            flush(stream, outbox, sent)?;
+            continue;
+        }
         let reply = match frame.frame_type {
             FrameType::WindowUpdate => {
                 let frames = tlv.as_ref().and_then(|t| le_u32(t, CREDIT)).unwrap_or(0);
@@ -1968,8 +2133,10 @@ fn session_body(
                     let _ = rx.recv();
                 }
                 // Credit is also what a stalled watch waited for: its units
-                // are in the queue now.
+                // are in the queue now — and what a stalled fetch waited
+                // for.
                 drain_events(stream, line, outbox, sent)?;
+                pump_pulls(stream, line, outbox, &mut pulls, max_frame)?;
                 flush(stream, outbox, sent)?;
                 continue;
             }
@@ -1998,8 +2165,16 @@ fn session_body(
                     );
                     continue;
                 }
-                // Nothing of this session is in flight beyond the frame
-                // being answered: the CANCEL is accepted.
+                // What the CANCEL names — a fetch in hand — ends here and
+                // is answered `CANCELLED` (§5); nothing else of this session
+                // is ever in flight beyond the frame being answered.
+                let target = tlv
+                    .as_ref()
+                    .and_then(|t| t.get_u64(TARGET_REQUEST_ID))
+                    .unwrap_or(0);
+                if target != 0 {
+                    cancel_pull(stream, &mut pulls, target)?;
+                }
                 let mut r = TlvMap::new();
                 r.put_u64(REQUEST_ID, request_id);
                 Frame::new(FrameType::Ack, r.encode())
@@ -2048,7 +2223,11 @@ fn session_body(
                     min_epoch,
                     subtree.map(NodeId),
                 ) {
-                    Ok(t) => Frame::new(FrameType::Ack, t.encode()),
+                    Ok(mut t) => {
+                        // Every reply carries its request's id (§12.19).
+                        t.put_u64(REQUEST_ID, request_id);
+                        Frame::new(FrameType::Ack, t.encode())
+                    }
                     Err(e) => Frame::new(FrameType::Error, error_from(request_id, &e)),
                 }
             }
@@ -2084,32 +2263,6 @@ fn session_body(
                 };
                 Frame::new(kind, payload)
             }
-            FrameType::Snapshot
-            | FrameType::NodeRead
-            | FrameType::CursorOpen
-            | FrameType::CursorFetch
-            | FrameType::CursorClose
-            | FrameType::Blockers
-            | FrameType::History
-            | FrameType::SchemaPlan
-            | FrameType::SchemaTxn => Frame::new(
-                FrameType::Error,
-                error_payload(
-                    request_id,
-                    codes::CAPABILITY_MISMATCH,
-                    "reads over the wire",
-                    "Arrow payloads arrive with T-406; until then reads are library-mode only",
-                ),
-            ),
-            FrameType::RowAppend | FrameType::CellsAppend => Frame::new(
-                FrameType::Error,
-                error_payload(
-                    request_id,
-                    codes::CAPABILITY_MISMATCH,
-                    "ROW_APPEND and CELLS_APPEND",
-                    "the column value codec over the wire waits for ED-18's decision",
-                ),
-            ),
             _ => Frame::new(
                 FrameType::Error,
                 error_payload(
@@ -2132,7 +2285,9 @@ fn session_body(
 fn is_write(ft: FrameType) -> bool {
     matches!(
         ft,
-        FrameType::CreateNode
+        FrameType::RowAppend
+            | FrameType::CellsAppend
+            | FrameType::CreateNode
             | FrameType::DeleteNode
             | FrameType::Link
             | FrameType::Unlink
@@ -2152,10 +2307,22 @@ fn drain_events(
     outbox: &mut Outbox,
     sent: &mut BTreeMap<u64, u64>,
 ) -> Result<(), String> {
-    let (lost, events) = {
+    let (lost, events, notices) = {
         let mut q = locked(&line.queue);
-        (std::mem::take(&mut q.lost), std::mem::take(&mut q.events))
+        (
+            std::mem::take(&mut q.lost),
+            std::mem::take(&mut q.events),
+            std::mem::take(&mut q.notices),
+        )
     };
+    // A notice is control (§6): it goes out whatever the credit — the
+    // subscriber it tells has none.
+    for (watch, what) in notices {
+        send(
+            stream,
+            &Frame::new(FrameType::Notice, reads::notice_payload(watch, what)),
+        )?;
+    }
     for (watch_id, ev) in events {
         let mut r = TlvMap::new();
         r.put_u64(REQUEST_ID, 0);
@@ -2409,6 +2576,429 @@ fn kernel_watch(
         .map_err(|p| error_of(&p))
 }
 
+/// A read through the queue: the kernel thread runs it as the session's
+/// subject (SPEC-02 §8, §12.18) and answers with the reply, or the refusal.
+fn kernel_read(
+    db: &Db,
+    session: u64,
+    read: ReadOp,
+    options: Options,
+) -> Result<(ReadReply, Option<Budget>), KernelError> {
+    let (tx, rx) = sync_channel(1);
+    db.requests
+        .send(Request::Read {
+            session,
+            read,
+            options,
+            reply: tx,
+        })
+        .map_err(|_| KernelError::new(codes::INTERNAL, "", "the kernel thread is gone"))?;
+    rx.recv()
+        .map_err(|_| KernelError::new(codes::INTERNAL, "", "no reply"))?
+        .map_err(|p| error_of(&p))
+}
+
+/// A `DATA_ARROW` frame: the header, then the record batches as IPC streams.
+fn data_arrow_frame(header: TlvMap, streams: Vec<Vec<u8>>) -> Frame {
+    Frame::new(
+        FrameType::DataArrow,
+        ArrowFrame { header, streams }.encode(),
+    )
+}
+
+/// The frame, if it fits the clamp; else `LIMIT_EXCEEDED` naming the size
+/// and the way out (the hint law).
+fn within_clamp(
+    frame: Frame,
+    max_frame: u64,
+    what: &str,
+    way_out: &str,
+) -> Result<Frame, KernelError> {
+    let size = frame.encode().len() as u64;
+    if size <= max_frame {
+        return Ok(frame);
+    }
+    Err(KernelError::new(
+        codes::LIMIT_EXCEEDED,
+        what,
+        format!("{what} is {size} bytes; the frame clamp is {max_frame} — {way_out}"),
+    ))
+}
+
+/// A refusal goes out as it is, whatever the credit: an ERROR frame is
+/// control, not data.
+fn refuse(stream: &mut Stream, request_id: u64, e: &KernelError) -> Result<(), String> {
+    send(
+        stream,
+        &Frame::new(FrameType::Error, error_from(request_id, e)),
+    )
+}
+
+fn payload_fault(what: &'static str, e: PayloadError) -> KernelError {
+    KernelError::new(codes::INTERNAL, "", format!("{what}: {e}"))
+}
+
+/// A cursor fetch in progress (SPEC-02 §12.13 b): the allowance left, the
+/// frame credit could not take yet, and whether the last frame is made.
+struct Pull {
+    request_id: u64,
+    cursor: u64,
+    /// The client's budget until the kernel resolved it into `rows_left`
+    /// and `bytes_left`.
+    start: Option<Options>,
+    rows_left: u64,
+    bytes_left: u64,
+    finished: bool,
+    pending: Option<Frame>,
+}
+
+/// A read frame: one request, its frames (SPEC-02 §8). `pulls` is where a
+/// `CURSOR_FETCH` goes — it is answered frame by frame as credit allows.
+#[allow(clippy::too_many_arguments)]
+fn serve_read(
+    stream: &mut Stream,
+    line: &Line,
+    outbox: &mut Outbox,
+    pulls: &mut VecDeque<Pull>,
+    max_frame: u64,
+    arrow: bool,
+    frame: &Frame,
+    tlv: Option<TlvMap>,
+    request_id: u64,
+) -> Result<(), String> {
+    let Some(tlv) = tlv else {
+        return refuse(
+            stream,
+            request_id,
+            &KernelError::new(codes::INVALID_KEY, "the payload does not decode", ""),
+        );
+    };
+    // An Arrow answer needs the capability (§3: both sides MUST NOT use an
+    // unset one) — said before anything else about the request.
+    if !arrow
+        && matches!(
+            frame.frame_type,
+            FrameType::Snapshot | FrameType::SchemaRead | FrameType::CursorFetch
+        )
+    {
+        return refuse(
+            stream,
+            request_id,
+            &KernelError::new(
+                codes::CAPABILITY_MISMATCH,
+                "the ARROW capability",
+                "this answer is an Arrow payload; ask for ARROW in HELLO",
+            ),
+        );
+    }
+    let request = match reads::decode_read(frame.frame_type, &tlv) {
+        Ok(request) => request,
+        Err(e) => {
+            return refuse(
+                stream,
+                request_id,
+                &KernelError::new(e.code, &e.hint, &e.detail),
+            );
+        }
+    };
+    if let Options::Fetch { .. } = request.options {
+        // Fetches are served one at a time, in request order.
+        let ReadOp::CursorFetch { cursor, .. } = request.read else {
+            return refuse(
+                stream,
+                request_id,
+                &KernelError::new(codes::INTERNAL, "CURSOR_FETCH", "not a fetch"),
+            );
+        };
+        pulls.push_back(Pull {
+            request_id,
+            cursor,
+            start: Some(request.options),
+            rows_left: 0,
+            bytes_left: 0,
+            finished: false,
+            pending: None,
+        });
+        return pump_pulls(stream, line, outbox, pulls, max_frame);
+    }
+    let (reply, allowance) =
+        match kernel_read(&line.db, line.session, request.read, request.options) {
+            Ok(answer) => answer,
+            Err(e) => return refuse(stream, request_id, &e),
+        };
+    let frame = read_frame_of(request_id, &reply, allowance, max_frame);
+    let frame = match frame {
+        Ok(frame) => frame,
+        Err(e) => return refuse(stream, request_id, &e),
+    };
+    if let Some(f) = outbox.push(frame) {
+        send(stream, &f)?;
+    }
+    Ok(())
+}
+
+/// The one frame a read answers with, under the frame clamp.
+fn read_frame_of(
+    request_id: u64,
+    reply: &ReadReply,
+    allowance: Option<Budget>,
+    max_frame: u64,
+) -> Result<Frame, KernelError> {
+    let ack = |body: Vec<u8>| -> Result<Frame, KernelError> {
+        let mut t = TlvMap::decode(&body)
+            .map_err(|e| payload_fault("a read's reply", PayloadError::Tlv(e)))?;
+        t.put_u64(REQUEST_ID, request_id);
+        Ok(Frame::new(FrameType::Ack, t.encode()))
+    };
+    let frame = match reply {
+        ReadReply::Snapshot(view) => {
+            let [nodes, edges, scalars] =
+                arrow::snapshot_batches(view).map_err(|e| payload_fault("SNAPSHOT", e))?;
+            let streams = [nodes, edges, scalars]
+                .into_iter()
+                .map(|batch| arrow::stream(&batch))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| payload_fault("SNAPSHOT", e))?;
+            let meta = ArrowMeta {
+                epoch: Some(view.epoch),
+                ..ArrowMeta::EMPTY
+            };
+            within_clamp(
+                data_arrow_frame(reads::arrow_header(request_id, meta), streams),
+                max_frame,
+                "this snapshot",
+                "scope it by graph or subtree, or raise max_frame",
+            )?
+        }
+        ReadReply::Schema(view) => {
+            let streams = arrow::catalog_batches(view)
+                .map_err(|e| payload_fault("SCHEMA_READ", e))?
+                .iter()
+                .map(arrow::stream)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| payload_fault("SCHEMA_READ", e))?;
+            let meta = ArrowMeta {
+                epoch: Some(view.epoch),
+                schema_epoch: Some(view.schema_epoch),
+                page: None,
+            };
+            within_clamp(
+                data_arrow_frame(reads::arrow_header(request_id, meta), streams),
+                max_frame,
+                "this catalog",
+                "raise max_frame",
+            )?
+        }
+        ReadReply::Node(view) => {
+            let body = reads::node_read_payload(view)
+                .map_err(|e| KernelError::new(e.code, &e.hint, &e.detail))?;
+            within_clamp(
+                ack(body)?,
+                max_frame,
+                "this node",
+                "raise max_frame, or lower engine.node_read_preview_cells",
+            )?
+        }
+        ReadReply::Blockers(entries) => ack(reads::blockers_payload(entries))?,
+        ReadReply::History(events) => ack(reads::history_payload(events))?,
+        ReadReply::Cursor(cursor) => {
+            // The window the cursor pages by, resolved (§12.13 b).
+            let window = allowance.ok_or_else(|| {
+                KernelError::new(
+                    codes::INTERNAL,
+                    "CURSOR_OPEN",
+                    "the window was not resolved",
+                )
+            })?;
+            within_clamp(
+                ack(reads::cursor_open_payload(
+                    *cursor,
+                    (window.rows as u32, window.bytes as u64),
+                ))?,
+                max_frame,
+                "CURSOR_OPEN",
+                "",
+            )?
+        }
+        ReadReply::Closed => ack(Vec::new())?,
+        ReadReply::Batch(_) | ReadReply::AlignedBatch(_) => {
+            return Err(KernelError::new(
+                codes::INTERNAL,
+                "a page outside a fetch",
+                "",
+            ));
+        }
+    };
+    Ok(frame)
+}
+
+/// Answer the fetches in order, each as frames as credit allows (§6, §12.13
+/// b): a frame is made only when the window can take it, so nothing is
+/// buffered beyond the window; the rest waits for the next renewal.
+fn pump_pulls(
+    stream: &mut Stream,
+    line: &Line,
+    outbox: &mut Outbox,
+    pulls: &mut VecDeque<Pull>,
+    max_frame: u64,
+) -> Result<(), String> {
+    while let Some(pull) = pulls.front_mut() {
+        if let Some(frame) = pull.pending.take() {
+            if outbox.accepts(&frame) {
+                let frame = outbox.push(frame).ok_or("credit changed under a frame")?;
+                send(stream, &frame)?;
+            } else {
+                // The window is full: this one frame waits, nothing more is
+                // made until credit comes.
+                pull.pending = Some(frame);
+                return Ok(());
+            }
+        }
+        if pull.finished {
+            pulls.pop_front();
+            continue;
+        }
+        // A page is made only when the window can take it: its byte bound is
+        // the smaller of the frame clamp, what the fetch has left and the
+        // credit's bytes. The kernel's byte estimate is at least the Arrow
+        // encoding's, so a page so bounded always leaves. Nothing is made
+        // that cannot go — and a CANCEL drops nothing the client was owed.
+        let frame_cap = max_frame.saturating_sub(FRAME_SLACK);
+        let mut room = outbox.bytes.saturating_sub(FRAME_SLACK);
+        if pull.start.is_none() {
+            room = room.min(pull.bytes_left);
+        }
+        if outbox.frames == 0 || room < MIN_PAGE_BYTES {
+            // The window is full: wait for credit; nothing is pending.
+            return Ok(());
+        }
+        let page_bytes = frame_cap.min(room) as usize;
+        let (read, options) = match &pull.start {
+            Some(options) => (
+                ReadOp::CursorFetch {
+                    cursor: pull.cursor,
+                    budget: Budget {
+                        rows: usize::MAX,
+                        bytes: page_bytes,
+                    },
+                },
+                options.clone(),
+            ),
+            None => (
+                ReadOp::CursorFetch {
+                    cursor: pull.cursor,
+                    budget: Budget {
+                        rows: pull.rows_left.min(usize::MAX as u64) as usize,
+                        bytes: page_bytes,
+                    },
+                },
+                Options::Plain,
+            ),
+        };
+        let (reply, allowance) = match kernel_read(&line.db, line.session, read, options) {
+            Ok(answer) => answer,
+            Err(e) => {
+                refuse(stream, pull.request_id, &e)?;
+                pulls.pop_front();
+                continue;
+            }
+        };
+        if let Some(allowance) = allowance {
+            pull.rows_left = allowance.rows as u64;
+            pull.bytes_left = allowance.bytes as u64;
+            pull.start = None;
+        }
+        let page = match reply {
+            ReadReply::Batch(page) => arrow::column_batch(&page)
+                .and_then(|batch| arrow::stream(&batch))
+                .map(|bytes| (page.rows.len(), page.remaining, bytes)),
+            ReadReply::AlignedBatch(page) => arrow::aligned_batch(&page)
+                .and_then(|batch| arrow::stream(&batch))
+                .map(|bytes| (page.rows.len(), page.remaining, bytes)),
+            _ => Err(PayloadError::Frame(
+                "a fetch was answered with another read's reply",
+            )),
+        };
+        let (rows, remaining, stream_bytes) = match page {
+            Ok(page) => page,
+            Err(e) => {
+                refuse(stream, pull.request_id, &payload_fault("the page", e))?;
+                pulls.pop_front();
+                continue;
+            }
+        };
+        // This fetch goes on only while the cursor has more and the
+        // allowance is not spent.
+        let more = remaining && rows > 0 && (rows as u64) < pull.rows_left;
+        pull.rows_left = pull.rows_left.saturating_sub(rows as u64);
+        pull.bytes_left = pull.bytes_left.saturating_sub(stream_bytes.len() as u64);
+        let meta = ArrowMeta {
+            epoch: None,
+            schema_epoch: None,
+            page: Some((pull.cursor, remaining, more)),
+        };
+        let frame = match within_clamp(
+            data_arrow_frame(
+                reads::arrow_header(pull.request_id, meta),
+                vec![stream_bytes],
+            ),
+            max_frame,
+            "one row of this page",
+            "a single row does not fit max_frame: raise max_frame, or read the node by NODE_READ",
+        ) {
+            Ok(frame) => frame,
+            Err(e) => {
+                refuse(stream, pull.request_id, &e)?;
+                pulls.pop_front();
+                continue;
+            }
+        };
+        if !more {
+            pull.finished = true;
+        }
+        pull.pending = Some(frame);
+    }
+    Ok(())
+}
+
+/// The request a CANCEL named, once (§5).
+fn take_cancel(line: &Line) -> Option<u64> {
+    locked(&line.queue).cancel.take()
+}
+
+/// A CANCEL's target: a fetch in progress or waiting ends here, and the
+/// target is answered `CANCELLED` (§5). What already left stays sent.
+fn cancel_pull(stream: &mut Stream, pulls: &mut VecDeque<Pull>, target: u64) -> Result<(), String> {
+    let Some(at) = pulls.iter().position(|pull| pull.request_id == target) else {
+        // Nothing of that request is in hand: it was answered, or never
+        // came.
+        return Ok(());
+    };
+    pulls.remove(at);
+    refuse(
+        stream,
+        target,
+        &KernelError::new(codes::CANCELLED, "cancelled by the client", ""),
+    )
+}
+
+/// The read frame types (SPEC-02 §8), the schema plane's included.
+fn is_read(ft: FrameType) -> bool {
+    matches!(
+        ft,
+        FrameType::Snapshot
+            | FrameType::NodeRead
+            | FrameType::Blockers
+            | FrameType::History
+            | FrameType::SchemaRead
+            | FrameType::CursorOpen
+            | FrameType::CursorClose
+            | FrameType::CursorFetch
+            | FrameType::SchemaPlan
+            | FrameType::SchemaTxn
+    )
+}
+
 // -- the kernel thread -----------------------------------------------------------
 
 struct Watch {
@@ -2422,6 +3012,9 @@ struct Watch {
     cursor: u64,
     /// Only events of nodes under this root.
     subtree: Option<NodeId>,
+    /// The window could not hold the next unit: the subscriber was told
+    /// `WATCH_PAUSED`, and is told when delivery resumes (§6).
+    paused: bool,
 }
 
 impl Watch {
@@ -2445,6 +3038,11 @@ struct SessionState {
     watches: BTreeMap<u64, Watch>,
     next_watch: u64,
     queue: Arc<Mutex<WatchQueue>>,
+    /// The session's secret: what a CANCEL from another connection proves
+    /// its right with (§5).
+    secret: Vec<u8>,
+    /// Each open cursor's window, in rows and bytes (§12.13 b).
+    cursor_windows: BTreeMap<u64, (u32, u64)>,
 }
 
 /// The kernel thread: the only owner of the database while the listener
@@ -2476,6 +3074,7 @@ fn kernel_thread(
             Request::Open {
                 subject,
                 token,
+                secret,
                 queue,
                 reply,
             } => {
@@ -2503,6 +3102,8 @@ fn kernel_thread(
                             watches: BTreeMap::new(),
                             next_watch: 1,
                             queue,
+                            secret,
+                            cursor_windows: BTreeMap::new(),
                         },
                     );
                     Ok(session)
@@ -2512,6 +3113,7 @@ fn kernel_thread(
             Request::Resume {
                 offered,
                 fresh,
+                secret,
                 subject,
                 listener,
                 queue,
@@ -2544,6 +3146,9 @@ fn kernel_thread(
                     }
                     Some(mut found) => {
                         let session = found.session;
+                        // A reattached session authenticates its CANCELs with
+                        // the fresh secret the READY carries.
+                        found.state.secret = secret;
                         // The token is single-use: the next one is the READY's.
                         // (A watch the cache can no longer continue is
                         // dropped and named by the fan-out that follows —
@@ -2698,6 +3303,24 @@ fn kernel_thread(
                 subtree,
                 reply,
             } => {
+                // A named root is a node the subject names: no grant covering
+                // it is `FORBIDDEN` by name — never an empty watch (§12.18 b).
+                if let Some(root) = subtree {
+                    let Some(state) = sessions.get(&session) else {
+                        let _ = reply.send(Err(error_payload(
+                            0,
+                            codes::NOT_FOUND,
+                            "WATCH_SUB",
+                            "the session is gone",
+                        )));
+                        continue;
+                    };
+                    let subject = state.subject.clone();
+                    if let Err(e) = kernel.authorize_watch(&subject, root) {
+                        let _ = reply.send(Err(error_payload(0, e.code, &e.hint, &e.detail)));
+                        continue;
+                    }
+                }
                 let floor = kernel.watch_cache_floor();
                 let answer = 'admit: {
                     let Some(state) = sessions.get_mut(&session) else {
@@ -2726,6 +3349,7 @@ fn kernel_thread(
                                     from: from.unwrap_or(current),
                                     cursor: from.unwrap_or(current),
                                     subtree,
+                                    paused: false,
                                 },
                             );
                             let mut t = TlvMap::new();
@@ -2764,6 +3388,97 @@ fn kernel_thread(
                     finalize(&mut kernel, &shared, session, &state);
                 }
             }
+            Request::Read {
+                session,
+                read,
+                options,
+                reply,
+            } => {
+                let answer = match sessions.get(&session) {
+                    None => Err(error_payload(
+                        0,
+                        codes::NOT_FOUND,
+                        "session",
+                        "the session is gone",
+                    )),
+                    Some(state) => {
+                        let subject = state.subject.clone();
+                        match frame_read(
+                            &read,
+                            &options,
+                            state,
+                            shared.max_frame_bytes,
+                            (shared.cursor_window_rows, shared.cursor_window_bytes),
+                        ) {
+                            Err(payload) => Err(payload),
+                            Ok((read, allowance)) => {
+                                let outcome = kernel
+                                    .read_as(session, &subject, &read)
+                                    .map(|reply| (reply, allowance));
+                                if let Some(state) = sessions.get_mut(&session) {
+                                    match (&outcome, &options, &read) {
+                                        (
+                                            Ok((ReadReply::Cursor(id), Some(window))),
+                                            Options::Open { .. },
+                                            _,
+                                        ) => {
+                                            state.cursor_windows.insert(
+                                                *id,
+                                                (window.rows as u32, window.bytes as u64),
+                                            );
+                                        }
+                                        (
+                                            Ok((ReadReply::Closed, _)),
+                                            _,
+                                            ReadOp::CursorClose { cursor },
+                                        ) => {
+                                            state.cursor_windows.remove(cursor);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                outcome.map_err(|e| error_payload(0, e.code, &e.hint, &e.detail))
+                            }
+                        }
+                    }
+                };
+                let _ = reply.send(answer);
+            }
+            Request::Cancel {
+                session,
+                secret,
+                target,
+                reply,
+            } => {
+                let answer = match sessions.get_mut(&session) {
+                    None => Err(error_payload(
+                        0,
+                        codes::NOT_FOUND,
+                        "CANCEL",
+                        "no session of that id",
+                    )),
+                    Some(state) if state.secret != secret[..] => {
+                        tracing::warn!(
+                            target: "latticedb::security",
+                            event = "security.cancel_secret_mismatch",
+                            session,
+                            "CANCEL with another session's secret refused"
+                        );
+                        Err(error_payload(
+                            0,
+                            codes::AUTH_FAILED,
+                            "CANCEL",
+                            "the secret is not this session's",
+                        ))
+                    }
+                    Some(state) => {
+                        let mut queue = locked(&state.queue);
+                        queue.flag_cancel(target);
+                        Ok(())
+                    }
+                };
+                let _ = reply.send(answer);
+            }
         }
     }
     // Shutdown: nothing unvalidated survives the listener.
@@ -2782,6 +3497,85 @@ fn kernel_thread(
 /// The subject the Host advances journal time under (SPEC-03 §9.12): time is
 /// a global fact the Host owns, never a session's private view.
 const TIME_SUBJECT: &str = "host";
+
+/// A read as the kernel runs it, with what a fetch's first frame resolved:
+/// the allowance it runs on from its next frames (§12.13 b). `None` for
+/// every other read.
+fn frame_read(
+    read: &ReadOp,
+    options: &Options,
+    state: &SessionState,
+    max_frame: u64,
+    default_window: (u32, u64),
+) -> Result<(ReadOp, Option<Budget>), Vec<u8>> {
+    match (options, read) {
+        (Options::Fetch { budget }, ReadOp::CursorFetch { cursor, .. }) => {
+            let Some((window_rows, window_bytes)) = state.cursor_windows.get(cursor) else {
+                return Err(error_payload(
+                    0,
+                    codes::NOT_FOUND,
+                    "cursor",
+                    &format!("cursor {cursor} is not open; open a cursor first (CURSOR_OPEN)"),
+                ));
+            };
+            let rows = budget.rows.unwrap_or(*window_rows);
+            let bytes = budget.bytes.unwrap_or(*window_bytes);
+            if rows > *window_rows || bytes > *window_bytes {
+                return Err(error_payload(
+                    0,
+                    codes::LIMIT_EXCEEDED,
+                    "budget",
+                    &format!(
+                        "the budget ({rows} rows, {bytes} bytes) is above the cursor's window \
+                         ({} rows, {} bytes): the window is the largest page, and a budget is \
+                         never clamped — ask for less",
+                        *window_rows, *window_bytes
+                    ),
+                ));
+            }
+            // The page is bounded by what the connection can send now
+            // (the byte bound it sent) and by what a frame can hold.
+            let ReadOp::CursorFetch { budget: page, .. } = read else {
+                return Err(error_payload(
+                    0,
+                    codes::INTERNAL,
+                    "CURSOR_FETCH",
+                    "not a fetch",
+                ));
+            };
+            let frame = max_frame.saturating_sub(FRAME_SLACK).min(page.bytes as u64);
+            Ok((
+                ReadOp::CursorFetch {
+                    cursor: *cursor,
+                    budget: Budget {
+                        rows: rows as usize,
+                        bytes: bytes.min(frame) as usize,
+                    },
+                },
+                Some(Budget {
+                    rows: rows as usize,
+                    bytes: bytes as usize,
+                }),
+            ))
+        }
+        (Options::Open { window }, _) => Ok((
+            read.clone(),
+            Some(Budget {
+                rows: window.rows.unwrap_or(default_window.0) as usize,
+                bytes: window.bytes.unwrap_or(default_window.1) as usize,
+            }),
+        )),
+        _ => Ok((read.clone(), None)),
+    }
+}
+
+/// What a frame's header and the record batch's framing take of
+/// `max_frame`: a page's kernel budget leaves it free.
+const FRAME_SLACK: u64 = 512;
+
+/// The least credit a page is made for, in bytes: under it the fetch waits
+/// for a renewal rather than page one row at a time.
+const MIN_PAGE_BYTES: u64 = 256;
 
 /// A session whose connection ended without BYE: resumable by its token
 /// until the TTL passes (SPEC-02 §5).
@@ -2803,6 +3597,8 @@ fn finalize(kernel: &mut Kernel, shared: &Shared, session: u64, state: &SessionS
     if kernel.in_txn(session) {
         let _ = kernel.rollback_txn(session);
     }
+    // The session's cursors go with it (§8: the server owns their life).
+    kernel.forget_cursors(session);
     let mut counts = locked(&shared.sessions_per_subject);
     if let Some(c) = counts.get_mut(&state.subject.id) {
         *c = c.saturating_sub(1);
@@ -2861,6 +3657,7 @@ fn fan_out(kernel: &Kernel, sessions: &mut BTreeMap<u64, SessionState>) {
                 continue;
             };
             let mut cursor = watch.cursor;
+            let mut paused = watch.paused;
             // A unit is read whole or not at all: a page that ends inside a
             // unit is re-read larger, so the cursor never steps into a unit
             // whose events continue past the page (they would be skipped
@@ -2888,8 +3685,20 @@ fn fan_out(kernel: &Kernel, sessions: &mut BTreeMap<u64, SessionState>) {
                         .collect();
                     if unit.len() > queue.room {
                         // The window cannot hold the unit whole: the watch
-                        // keeps its place until credit comes.
+                        // keeps its place until credit comes — and the
+                        // subscriber is told once per stall (§6).
+                        if !paused {
+                            paused = true;
+                            queue.notices.push_back((id, notice_tags::WATCH_PAUSED));
+                            pushed = true;
+                        }
                         break 'pages;
+                    }
+                    if paused {
+                        // Credit came: delivery resumes, and the subscriber
+                        // is told.
+                        paused = false;
+                        queue.notices.push_back((id, notice_tags::WATCH_RESUMED));
                     }
                     for ev in unit {
                         queue.push(id, ev);
@@ -2904,6 +3713,7 @@ fn fan_out(kernel: &Kernel, sessions: &mut BTreeMap<u64, SessionState>) {
             }
             if let Some(watch) = state.watches.get_mut(&id) {
                 watch.cursor = cursor;
+                watch.paused = paused;
             }
         }
         if pushed {
@@ -2938,8 +3748,8 @@ fn ack_payload(request_id: u64, reply: &Reply) -> Vec<u8> {
 }
 
 /// A §7 write command from its TLV payload (tags per `commands::tags`; the
-/// control tags above for the ids). The value codec is the provisional one
-/// (ED-18): `[type][bytes]`, 1 bool, 2 i64, 3 f64, 5 string.
+/// control tags above for the ids). Values cross with the one inline value
+/// codec (SPEC-02 §12.22, §12.32).
 fn decode_command(frame_type: FrameType, payload: &[u8]) -> Result<Command, KernelError> {
     let t = TlvMap::decode_request(payload).map_err(|e| {
         KernelError::new(
@@ -2989,10 +3799,12 @@ fn decode_command(frame_type: FrameType, payload: &[u8]) -> Result<Command, Kern
                 .get(wire::KIND)
                 .and_then(|b| b.first().copied())
                 .ok_or_else(|| invalid("LINK", "a kind (one byte)"))?;
-            // No `aux` tag = no params.
-            let aux = match t.get_u64(wire::AUX) {
+            // `aux` is a `u32` (§12.22) — LINK's params; no tag = none.
+            let aux = match t.get(wire::AUX) {
                 None => 0,
-                Some(v) => u32::try_from(v).map_err(|_| invalid("LINK", "aux is a u32"))?,
+                Some(bytes) => <[u8; 4]>::try_from(bytes)
+                    .map(u32::from_le_bytes)
+                    .map_err(|_| invalid("LINK", "aux is a u32 (4 bytes LE)"))?,
             };
             Command::Link {
                 src: node(wire::SRC)?,
@@ -3016,6 +3828,26 @@ fn decode_command(frame_type: FrameType, payload: &[u8]) -> Result<Command, Kern
                 node: node(wire::NODE)?,
                 attr: key(wire::ATTR)?,
                 value,
+            }
+        }
+        // Rows and cells cross as lists of entries with the one inline
+        // value codec (§7, §12.32).
+        FrameType::RowAppend => {
+            let (node, set, rows) = lattice_wire::commands::decode_row_append(&t)
+                .map_err(|e| KernelError::new(e.code, &e.hint, &e.detail))?;
+            Command::RowAppend {
+                node: NodeId(node),
+                set,
+                rows,
+            }
+        }
+        FrameType::CellsAppend => {
+            let (node, attr, cells) = lattice_wire::commands::decode_cells_append(&t)
+                .map_err(|e| KernelError::new(e.code, &e.hint, &e.detail))?;
+            Command::CellsAppend {
+                node: NodeId(node),
+                attr,
+                cells,
             }
         }
         FrameType::Action => {
@@ -3084,7 +3916,7 @@ fn decode_command(frame_type: FrameType, payload: &[u8]) -> Result<Command, Kern
 }
 
 /// `INITIAL_ATTRS`: repeated `[u32 name_len][name][u32 value_len][value]`
-/// with the provisional inline value codec (ED-18).
+/// with the one inline value codec (§12.32).
 fn initial_attrs(t: &TlvMap) -> Result<Vec<(Key, Value)>, KernelError> {
     let Some(bytes) = t.get(wire::INITIAL_ATTRS) else {
         return Ok(Vec::new());

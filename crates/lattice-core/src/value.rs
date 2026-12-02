@@ -247,6 +247,19 @@ impl RecordValue {
         self.values.len()
     }
 
+    /// The same record with `declared` field positions — the width its type
+    /// declares, so trailing absent fields keep their place (`get` reads
+    /// the same either way; `field_count` does not).
+    pub fn with_width(mut self, declared: usize) -> Result<Self, CellError> {
+        if declared > MAX_RECORD_FIELDS {
+            return Err(CellError::RecordTooWide { count: declared });
+        }
+        if declared >= self.values.len() {
+            self.values.resize(declared, Value::Bool(false));
+        }
+        Ok(self)
+    }
+
     /// Write one field: value + presence bit. Structurally bounded by u64.
     pub fn set(&mut self, idx: usize, v: Value) -> Result<(), CellError> {
         if idx >= MAX_RECORD_FIELDS {

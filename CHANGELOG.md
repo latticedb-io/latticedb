@@ -287,6 +287,49 @@ and, where a contract decision is involved, its DEC.
 - **The PROXY v2 footgun guard was codec-level only** (ED-54): the live
   listener parsed a proxy's header as a frame. It now peeks the first
   bytes and closes at once, by name.
+- **T-406, the reads over live sockets** (SPEC-02 §8, §12.27, §12.32):
+  `SNAPSHOT`, `NODE_READ`, `CURSOR_OPEN`/`FETCH`/`CLOSE`, `BLOCKERS`,
+  `HISTORY` and `SCHEMA_READ` are answered on the wire. Bulk answers are
+  `DATA_ARROW` frames — a TLV header and Arrow IPC streams whose fields
+  follow the types (an enum a dictionary in declaration order, a record a
+  struct, a decimal `Decimal128(p, s)`); a snapshot is three batches keyed
+  by `node_id`, with one typed field per attribute; the catalog crosses as
+  one table a stream. A fetch pages by a window (`network.cursor_window_*`,
+  or the one `CURSOR_OPEN` names): a budget above the window is
+  `LIMIT_EXCEEDED`, never clamped; a page is made only when the credit can
+  take it, so the window bounds what is buffered (§6); the kernel set
+  (`latest_per_node`, `top_k`, `aggregate`) and every filter and index
+  kind cross. `CANCEL` names its target and may come from a control
+  connection; a stalled subscriber is told `WATCH_PAUSED`/`WATCH_RESUMED`
+  (§6). `SCHEMA_READ` shows a subject what it holds a grant for.
+  **New host parameters:** none — the read plane is bound by
+  `network.cursor_window_rows`/`cursor_window_bytes`, which existed.
+  **New wire tags and frames:** the read plane `0x0060–0x006F`, the cursor
+  pool `0x0140–0x014A`, BLOCKERS/HISTORY `0x0150–0x0157`, NODE_READ
+  `0x00B0–0x00BB`, the Arrow header `0x0110–0x0113`, notices `0x0170`,
+  `CANCEL`'s `target_request_id 0x0025`, frame types `SCHEMA_READ 0x39`
+  and `NOTICE 0x0E` (SPEC-02 §12.32).
+- **The inline value codec is whole** (SPEC-02 §12.22, §12.32 e — ED-18's
+  enum shape decided): `4` decimal, `6` timestamp, `7` duration, `8`
+  bytes, `9` node_ref, `10` the enum's index, `11` a record. With it
+  **`ROW_APPEND` and `CELLS_APPEND` cross the wire** (WPT-7.1: a thousand
+  rows, gaps preserved, one journal record).
+  Tests: `latticedb` reads, 15 (WPT-8.1–8.4, 6.1, 5.5, 7.1 live); `lattice-tx`
+  read_plane_kernel, 5; `lattice-wire` arrow_payload 8, reads_wpt8 3, and
+  the codec's unit tests; 119 mutations killed in all.
+- **`LINK`'s `aux` was read as a `u64`** (ED-58): the spec's `u32` read as
+  0, silently. It is read as the `u32` it is, and a wrong width is
+  `INVALID_KEY`.
+- **`WATCH_SUB`'s ACK carried no `request_id`** (ED-59).
+- **A watch on a subtree the subject may not read was registered** (ED-60):
+  delivery was filtered, the refusal §12.18 requires was missing. It is
+  `FORBIDDEN` by name now, and journaled.
+- **Cursors outlived their session** (ED-61): a session that ended with
+  cursors open kept them for the process's life — §8's server-side GC had
+  no sweep. A session's cursors go with it, and idle ones are swept.
+- **An edge's kind was named one off in a snapshot**: the engine's kind bytes
+  are 1-based and the name was read as the byte's index. Found by the live
+  test before anything shipped (`docs/MODEL.md` §11).
 
 ## [0.1.0-alpha.1] — 2026-11-30
 

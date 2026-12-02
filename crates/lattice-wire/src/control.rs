@@ -39,6 +39,8 @@ pub mod tags {
     pub const CREDIT_BYTES: u16 = 0x0023;
     /// `u64` — READY: the session's id.
     pub const SESSION_ID: u16 = 0x0024;
+    /// `u64` — CANCEL: the request it aborts (§5). Omitted: nothing specific.
+    pub const TARGET_REQUEST_ID: u16 = 0x0025;
 
     /// `u64` — PING / PONG: the nonce the PONG echoes.
     pub const NONCE: u16 = 0x0030;

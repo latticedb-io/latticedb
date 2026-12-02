@@ -184,6 +184,50 @@ impl<'a> Authorizer<'a> {
         ))
     }
 
+    /// The graphs the subject holds a grant for (SPEC-02 §12.27): `None`
+    /// when a grant of its covers the database — every graph; else the
+    /// graphs its graph grants name and the ones its node grants stand in,
+    /// whatever scope the grants carry. Empty when it holds none.
+    pub fn readable_graphs(&self, subject: &Subject) -> Option<BTreeSet<Key>> {
+        if !subject.grant_checked {
+            return None;
+        }
+        let grants: Vec<&lattice_schema::entities::Grant> = self
+            .catalog
+            .grants
+            .iter()
+            .filter(|grant| {
+                grant.subject == subject.id
+                    && self
+                        .catalog
+                        .roles
+                        .get(&grant.role)
+                        .is_some_and(|role| !role.scopes.is_empty())
+            })
+            .collect();
+        if grants
+            .iter()
+            .any(|g| matches!(g.target, GrantTarget::Database))
+        {
+            return None;
+        }
+        let mut graphs: BTreeSet<Key> = grants
+            .iter()
+            .filter_map(|g| match &g.target {
+                GrantTarget::Graph(key) => Some(key.clone()),
+                GrantTarget::Node(root) => {
+                    let graph = self.graph_of(*root);
+                    (graph != u16::MAX)
+                        .then(|| self.graph_keys.get(&graph).cloned())
+                        .flatten()
+                }
+                GrantTarget::Database => None,
+            })
+            .collect();
+        graphs.retain(|key| self.catalog.graphs.contains_key(key));
+        Some(graphs)
+    }
+
     /// The nodes the subject may read: `None` when it may read every node
     /// (trusted, or a graph/database grant over all there is), else the
     /// covered set. Used to filter cursors, snapshots and watches.

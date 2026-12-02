@@ -21,6 +21,7 @@ use lattice_wire::frame::{Frame, FrameType};
 use lattice_wire::handshake::WIRE_PROTOCOL_VERSION;
 use latticedb::tls::TlsMaterial;
 
+use lattice_wire::arrow::{ArrowFrame, read_stream};
 use lattice_wire::tlv::TlvMap;
 
 use latticedb::serve::{ServeHandle, ServeOptions, serve};
@@ -37,6 +38,7 @@ use std::path::{Path, PathBuf};
 
 use std::sync::Arc;
 
+use arrow::record_batch::RecordBatch;
 use std::time::Duration;
 
 // -- the wire contract, as the specs number it ----------------------------------
@@ -52,6 +54,7 @@ const CAPABILITIES: u16 = 0x0011;
 const MAX_FRAME: u16 = 0x0012;
 
 const CREDIT: u16 = 0x0020;
+const CREDIT_BYTES: u16 = 0x0023;
 
 const SESSION_SECRET: u16 = 0x0021;
 
@@ -134,6 +137,8 @@ fn is_ours(bytes: &[u8]) -> bool {
 const RESUME_CAP: u64 = 1 << 2;
 /// `Capabilities::STARTTLS` (§12.25).
 const STARTTLS_CAP: u64 = 1 << 7;
+/// `Capabilities::ARROW` (§3): the bulk reads' answers (§12.13).
+const ARROW_CAP: u64 = 1 << 0;
 
 const RESUME_TTL: u16 = 0x0006;
 
@@ -154,6 +159,9 @@ struct Tune {
     tls: Option<Arc<rustls::ServerConfig>>,
     /// `network.proxy_protocol`: the TCP listener reads a PROXY v2 header first.
     proxy: bool,
+    /// The largest page a cursor returns (SPEC-02 §12.13 b).
+    cursor_window_rows: u32,
+    cursor_window_bytes: u64,
 }
 
 impl Default for Tune {
@@ -169,6 +177,8 @@ impl Default for Tune {
             clock: Arc::new(std::sync::atomic::AtomicU64::new(1_000)),
             tls: None,
             proxy: false,
+            cursor_window_rows: 1024,
+            cursor_window_bytes: 1 << 20,
         }
     }
 }
@@ -335,6 +345,8 @@ fn start(fx: &Fixture, tune: Tune, auth: AuthEngine, tcp: bool) -> ServeHandle {
             secret_fn: test_secret,
             tls: tune.tls.clone(),
             proxy_protocol: tune.proxy,
+            cursor_window_rows: tune.cursor_window_rows,
+            cursor_window_bytes: tune.cursor_window_bytes,
         },
     )
     .expect("listener")
@@ -569,7 +581,9 @@ impl Conn {
         self.timeout(Some(Duration::from_secs(10)));
         match self.read_frame() {
             Got::Frame(f) => Some(f),
-            Got::Eof => None,
+            Got::Eof => {
+                None
+            }
             Got::Idle => panic!("no frame within 10 s"),
         }
     }
@@ -634,6 +648,16 @@ struct Session {
     /// EVENT frames that came ahead of a reply: the server pushes events
     /// the moment the kernel commits them, not at the client's next request.
     early: Vec<TlvMap>,
+    /// NOTICE frames that came ahead of a reply (§6): the watch, and what
+    /// happened to it — 1 paused, 2 resumed.
+    notices: Vec<(u64, u16)>,
+    /// The frames the server may still send under the client's grant, and
+    /// the level under which the client renews (§6: "renews on consumption").
+    credit: u32,
+    credit_floor: u32,
+    /// Whether the client renews by itself; a test that pins the window
+    /// exactly turns it off and renews by hand.
+    auto_renew: bool,
 }
 
 impl Session {
@@ -661,6 +685,10 @@ impl Session {
             token: r.get(RESUME_TOKEN).unwrap_or(&[]).to_vec(),
             next: 1,
             early: Vec::new(),
+            notices: Vec::new(),
+            credit: granted_credit(&r),
+            credit_floor: granted_credit(&r) / 2,
+            auto_renew: true,
         }
     }
 
@@ -695,6 +723,7 @@ impl Session {
             "a resume token is issued whole or not at all"
         );
         assert_ne!(token, secret, "the token is not the secret");
+        let credit = granted_credit(r);
         Self {
             conn,
             session_id: expected_id,
@@ -702,6 +731,10 @@ impl Session {
             token,
             next: 1,
             early: Vec::new(),
+            notices: Vec::new(),
+            credit,
+            credit_floor: credit / 2,
+            auto_renew: true,
         }
     }
 
@@ -728,6 +761,10 @@ impl Session {
             if f.frame_type == FrameType::Pong && decode(&f).get_u64(REQUEST_ID) == Some(id) {
                 return events;
             }
+            if f.frame_type == FrameType::Notice {
+                self.notices.push(notice_of(&f));
+                continue;
+            }
             assert_eq!(f.frame_type, FrameType::Event, "{}", describe(&f));
             events.push(decode(&f));
         }
@@ -753,19 +790,58 @@ impl Session {
     }
 
     /// Send a request and read to its reply; EVENT frames pushed ahead of
-    /// the reply are kept in `early`.
+    /// the reply are kept in `early`. Like a consuming client, the session
+    /// renews its credit as it reads (§6): every [`RENEW_EVERY`] replies.
     fn request(&mut self, ft: FrameType, mut map: TlvMap) -> Frame {
         map.put_u64(REQUEST_ID, self.next);
         self.next += 1;
         self.conn.send(ft, &map);
+        self.reply_of()
+    }
+
+    /// Frames until this session's next reply, EVENT and NOTICE frames kept.
+    fn reply_of(&mut self) -> Frame {
         loop {
             let f = self.conn.recv().expect("a reply");
-            if f.frame_type == FrameType::Event {
-                self.early.push(decode(&f));
-                continue;
+            self.consumed();
+            match f.frame_type {
+                FrameType::Event => {
+                    self.early.push(decode(&f));
+                }
+                FrameType::Notice => self.notices.push(notice_of(&f)),
+                // The server's keepalive (§5): answered with its nonce, and
+                // the reply waited on.
+                FrameType::Ping => {
+                    let mut pong = TlvMap::new();
+                    pong.put_u64(REQUEST_ID, 0);
+                    pong.put_u64(NONCE, decode(&f).get_u64(NONCE).unwrap_or(0));
+                    self.conn.send(FrameType::Pong, &pong);
+                }
+                _ => return f,
             }
-            return f;
         }
+    }
+
+    /// A frame read is a frame of the grant spent: under the floor, the
+    /// client renews before the next one.
+    fn consumed(&mut self) {
+        self.credit = self.credit.saturating_sub(1);
+        if self.auto_renew && self.credit <= self.credit_floor {
+            self.renew();
+            self.credit += 64;
+        }
+    }
+
+    /// A credit renewal: frames and bytes, as §6's window has both.
+    fn renew(&mut self) {
+        self.conn.send(
+            FrameType::WindowUpdate,
+            &tlv(&[
+                (REQUEST_ID, u64le(0)),
+                (CREDIT, u32le(64)),
+                (CREDIT_BYTES, u64le(1 << 20)),
+            ]),
+        );
     }
 
     /// Send now, read later (pipelining).
@@ -860,6 +936,27 @@ fn error_of(frame: &Frame) -> (u16, String, String) {
     )
 }
 
+/// The frames a READY grants (§6): the client's window.
+fn granted_credit(ready: &TlvMap) -> u32 {
+    ready
+        .get(CREDIT)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+        .expect("the credit READY grants")
+}
+
+/// What a NOTICE says: the watch, and what happened to it.
+fn notice_of(frame: &Frame) -> (u64, u16) {
+    assert_eq!(frame.frame_type, FrameType::Notice, "{}", describe(frame));
+    let t = decode(frame);
+    let what = t
+        .get(0x0170)
+        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+        .map(u16::from_le_bytes)
+        .expect("a notice kind");
+    (t.get_u64(0x0171).expect("a watch id"), what)
+}
+
 fn describe(frame: &Frame) -> String {
     let payload = TlvMap::decode(&frame.payload)
         .map(|t| {
@@ -928,14 +1025,33 @@ fn connect_eventually(fx: &Fixture, expected_id: u64) -> Session {
 }
 
 /// Every EVENT frame waiting on the connection.
-/// Every EVENT already waiting on the connection — no renewal.
+/// Every EVENT already waiting on the connection — no renewal. A NOTICE
+/// (§6: a watch paused or resumed) is kept apart.
 fn raw_events(conn: &mut Conn) -> Vec<TlvMap> {
-    let mut out = Vec::new();
+    raw_frames(conn).0
+}
+
+/// The EVENT payloads and the NOTICE `(watch, what)` pairs waiting on the
+/// connection.
+fn raw_frames(conn: &mut Conn) -> (Vec<TlvMap>, Vec<(u64, u16)>) {
+    let mut events = Vec::new();
+    let mut notices = Vec::new();
     while let Some(f) = conn.recv_within(Duration::from_millis(200)) {
-        assert_eq!(f.frame_type, FrameType::Event, "{}", describe(&f));
-        out.push(decode(&f));
+        match f.frame_type {
+            FrameType::Event => events.push(decode(&f)),
+            FrameType::Notice => {
+                let t = decode(&f);
+                let what = t
+                    .get(0x0170)
+                    .and_then(|b| <[u8; 2]>::try_from(b).ok())
+                    .map(u16::from_le_bytes)
+                    .expect("a notice kind");
+                notices.push((t.get_u64(0x0171).expect("a watch id"), what));
+            }
+            other => panic!("{} on a watch stream", describe(&Frame::new(other, Vec::new())).split_whitespace().next().unwrap_or("a frame")),
+        }
     }
-    out
+    (events, notices)
 }
 
 // -- authentication ---------------------------------------------------------------
@@ -1175,6 +1291,190 @@ fn scram_with(
         }
         other => panic!("after AUTH: {other:?}"),
     }
+}
+
+// -- reads (SPEC-02 §8, §12.13, §12.32) -------------------------------------------
+
+/// The read plane's tags a client names.
+const R_AT_EPOCH: u16 = 0x0060;
+const R_CURSOR: u16 = 0x0061;
+const R_GRAPH: u16 = 0x0062;
+const R_SUBTREE: u16 = 0x0063;
+const R_NODE: u16 = 0x0064;
+const R_ATTR: u16 = 0x0065;
+const R_INDEX: u16 = 0x0068;
+const R_K_FROM: u16 = 0x006E;
+const R_K_TO: u16 = 0x006F;
+const C_WINDOW_ROWS: u16 = 0x0140;
+const C_WINDOW_BYTES: u16 = 0x0141;
+const C_BUDGET_ROWS: u16 = 0x0142;
+const C_BUDGET_BYTES: u16 = 0x0143;
+const C_KERNEL: u16 = 0x0144;
+const C_KERNEL_K: u16 = 0x0145;
+const C_KERNEL_FN: u16 = 0x0147;
+const A_EPOCH: u16 = 0x0110;
+const A_REMAINING: u16 = 0x0111;
+const A_MORE: u16 = 0x0112;
+const X_ENTRY: u16 = 0x0152;
+const X_KIND: u16 = 0x0153;
+const X_TRANSITION: u16 = 0x0154;
+const X_DETAIL: u16 = 0x0155;
+const X_LSN: u16 = 0x0156;
+const X_AUTHOR: u16 = 0x0157;
+const N_SCALARS: u16 = 0x00B0;
+const N_VECTORS: u16 = 0x00B1;
+const N_VALUE: u16 = 0x00B4;
+const N_COUNT: u16 = 0x00B5;
+const N_HEAD: u16 = 0x00B8;
+const N_TAIL: u16 = 0x00B9;
+const N_K: u16 = 0x00BA;
+
+/// A read's answer: an ACK, a `DATA_ARROW` frame (its header and every
+/// record batch of every stream), or a refusal.
+enum Answer {
+    Ack(TlvMap),
+    Arrow(TlvMap, Vec<Vec<RecordBatch>>),
+    Refused(Frame),
+}
+
+/// The entries of a list-valued tag, each a TLV of its own.
+fn entries_of(t: &TlvMap, tag: u16) -> Vec<TlvMap> {
+    let Some(bytes) = t.get(tag) else {
+        return Vec::new();
+    };
+    lattice_wire::tlv::decode_list(bytes)
+        .expect("a list")
+        .into_iter()
+        .map(|entry| TlvMap::decode(entry).expect("an entry is a TLV"))
+        .collect()
+}
+
+/// Whether a header's flag is set: a one-byte `1`.
+fn flag(t: &TlvMap, tag: u16) -> bool {
+    t.get(tag) == Some(&[1][..])
+}
+
+/// One `DATA_ARROW` frame apart.
+fn arrow_of(frame: &Frame) -> (TlvMap, Vec<Vec<RecordBatch>>) {
+    assert_eq!(frame.frame_type, FrameType::DataArrow, "{}", describe(frame));
+    let (header, streams) = ArrowFrame::decode(&frame.payload).expect("the frame");
+    let batches = streams
+        .iter()
+        .map(|s| read_stream(s).expect("the record batches"))
+        .collect();
+    (header, batches)
+}
+
+impl Session {
+    /// One read, read to its single answer.
+    fn read(&mut self, ft: FrameType, mut map: TlvMap) -> Answer {
+        map.put_u64(REQUEST_ID, self.next);
+        let id = self.next;
+        self.next += 1;
+        self.conn.send(ft, &map);
+        loop {
+            let f = self.conn.recv().expect("an answer");
+            match f.frame_type {
+                FrameType::Event => self.early.push(decode(&f)),
+                FrameType::Notice => self.notices.push(notice_of(&f)),
+                FrameType::Ack => {
+                    assert_eq!(decode(&f).get_u64(REQUEST_ID), Some(id), "{}", describe(&f));
+                    return Answer::Ack(decode(&f));
+                }
+                FrameType::DataArrow => {
+                    let (header, batches) = arrow_of(&f);
+                    assert_eq!(header.get_u64(REQUEST_ID), Some(id), "{}", describe(&f));
+                    return Answer::Arrow(header, batches);
+                }
+                FrameType::Error => return Answer::Refused(f),
+                other => panic!("{} to a read", describe(&Frame::new(other, Vec::new()))),
+            }
+        }
+    }
+
+    /// A `CURSOR_FETCH` answered whole: every page with its header, in
+    /// order, until the frame that says the fetch is over. Credit is
+    /// renewed as the pages are consumed (§6).
+    fn fetch(
+        &mut self,
+        cursor: u64,
+        rows: Option<u32>,
+        bytes: Option<u64>,
+    ) -> Result<Vec<(TlvMap, RecordBatch)>, Frame> {
+        let mut map = tlv(&[(R_CURSOR, u64le(cursor))]);
+        if let Some(rows) = rows {
+            map.put(C_BUDGET_ROWS, rows.to_le_bytes().to_vec());
+        }
+        if let Some(bytes) = bytes {
+            map.put_u64(C_BUDGET_BYTES, bytes);
+        }
+        let id = self.send(FrameType::CursorFetch, map);
+        let mut pages = Vec::new();
+        loop {
+            let f = self.conn.recv().expect("a page");
+            self.consumed();
+            match f.frame_type {
+                FrameType::Event => self.early.push(decode(&f)),
+                FrameType::Notice => self.notices.push(notice_of(&f)),
+                FrameType::DataArrow => {
+                    let (header, batches) = arrow_of(&f);
+                    assert_eq!(header.get_u64(REQUEST_ID), Some(id));
+                    assert_eq!(batches.len(), 1, "one stream per page");
+                    assert_eq!(batches[0].len(), 1, "one record batch per page");
+                    let more = flag(&header, A_MORE);
+                    pages.push((header, batches[0][0].clone()));
+                    if !more {
+                        return Ok(pages);
+                    }
+                }
+                FrameType::Error => return Err(f),
+                other => panic!("{} to a fetch", describe(&Frame::new(other, Vec::new()))),
+            }
+        }
+    }
+
+    /// Open a column cursor over `attr`, every node; the cursor id and the
+    /// window the ACK resolved.
+    fn open_column(&mut self, attr: &str, window: Option<(u32, u64)>) -> (u64, (u32, u64)) {
+        let mut map = tlv(&[(R_ATTR, attr.as_bytes().to_vec())]);
+        if let Some((rows, bytes)) = window {
+            map.put(C_WINDOW_ROWS, rows.to_le_bytes().to_vec());
+            map.put_u64(C_WINDOW_BYTES, bytes);
+        }
+        match self.read(FrameType::CursorOpen, map) {
+            Answer::Ack(t) => (
+                t.get_u64(R_CURSOR).expect("a cursor id"),
+                (
+                    t.get(C_WINDOW_ROWS)
+                        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                        .map(u32::from_le_bytes)
+                        .expect("rows"),
+                    t.get_u64(C_WINDOW_BYTES).expect("bytes"),
+                ),
+            ),
+            other => panic!("CURSOR_OPEN: {}", answer_describe(&other)),
+        }
+    }
+}
+
+fn answer_describe(answer: &Answer) -> String {
+    match answer {
+        Answer::Ack(t) => format!("an ACK {:?}", t),
+        Answer::Arrow(h, b) => format!("an Arrow frame {:?} ({} streams)", h, b.len()),
+        Answer::Refused(f) => describe(f),
+    }
+}
+
+/// The `(node, k)` pairs and the third column of a column page.
+fn page_of(batch: &RecordBatch) -> (Vec<(u32, u64)>, Vec<String>) {
+    use arrow::array::AsArray;
+    use arrow::array::types::{UInt32Type, UInt64Type};
+    let nodes = batch.column(0).as_primitive::<UInt32Type>();
+    let ks = batch.column(1).as_primitive::<UInt64Type>();
+    let keys: Vec<(u32, u64)> = (0..batch.num_rows())
+        .map(|i| (nodes.value(i), ks.value(i)))
+        .collect();
+    (keys, batch.schema().fields().iter().map(|f| format!("{}:{:?}", f.name(), f.data_type())).collect())
 }
 
 // -- what a test asserts on disk ------------------------------------------------

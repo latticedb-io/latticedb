@@ -1613,7 +1613,35 @@ impl Kernel {
         self.check_healthy()?;
         let readable = self.authorize_read(subject, read)?;
         let filtered = readable.as_ref().filter(|_| subject.grant_checked).cloned();
-        self.read_inner(session, read, filtered)
+        let graphs = self.authorize_schema_read(subject, read)?;
+        let graphs = graphs.filter(|_| subject.grant_checked);
+        self.read_inner(session, read, filtered, graphs)
+    }
+
+    /// The graphs a `SCHEMA_READ` shows (SPEC-02 §12.27, §12.32): `None`
+    /// for every graph, else the ones the subject holds a grant for.
+    fn authorize_schema_read(
+        &self,
+        subject: &Subject,
+        read: &Read,
+    ) -> Result<Option<BTreeSet<Key>>, KernelError> {
+        if !matches!(read, Read::SchemaRead { .. }) {
+            return Ok(None);
+        }
+        let auth = crate::authz::Authorizer::new(&self.state);
+        let graphs = auth.readable_graphs(subject);
+        if graphs.as_ref().is_some_and(BTreeSet::is_empty) {
+            return Err(KernelError::new(
+                codes::FORBIDDEN,
+                "the catalog is read by a subject with a grant",
+                format!(
+                    "subject `{}` holds no grant: an authenticated subject with no grant \
+                     sees nothing of the catalog",
+                    subject.id
+                ),
+            ));
+        }
+        Ok(graphs)
     }
 
     /// The read's authorization: what the subject may read (`None`: every
@@ -1624,7 +1652,6 @@ impl Kernel {
         read: &Read,
     ) -> Result<Option<BTreeSet<u32>>, KernelError> {
         use crate::authz::{Authorizer, Resource};
-        use lattice_validate::RequiredScope;
         let (name, named): (&str, Vec<Resource>) = match read {
             Read::NodeRead { node } => ("NODE_READ", vec![Resource::Node(*node)]),
             Read::Blockers { node } => ("BLOCKERS", vec![Resource::Node(*node)]),
@@ -1648,25 +1675,14 @@ impl Kernel {
             }),
             // The cursor belongs to the session that opened it, as checked.
             Read::CursorFetch { .. } | Read::CursorClose { .. } => return Ok(None),
+            // The catalog names no node: what it shows is decided by the
+            // subject's grants (`authorize_schema_read`).
+            Read::SchemaRead { .. } => return Ok(None),
         };
-        let auth = Authorizer::new(&self.state);
         for resource in &named {
-            if let Err(err) = auth.require(subject, RequiredScope::ReadSubtree, resource) {
-                let record = crate::authz::record(
-                    subject,
-                    false,
-                    &crate::authz::Checked {
-                        command: name,
-                        scopes: vec!["read_subtree"],
-                        targets: vec![resource.describe()],
-                    },
-                    Some("read_subtree"),
-                );
-                self.commit_unit(vec![record])
-                    .map_err(|e| KernelError::new(codes::INTERNAL, "", e.to_string()))?;
-                return Err(err);
-            }
+            self.require_readable(subject, name, resource)?;
         }
+        let auth = Authorizer::new(&self.state);
         // The key-aligned cursor reads by key type across graphs; without a
         // named scope it cannot be filtered node by node.
         if matches!(
@@ -1702,11 +1718,49 @@ impl Kernel {
         Ok(auth.readable_nodes(subject))
     }
 
+    /// One named resource a read needs: `FORBIDDEN` — by name, and
+    /// journaled like every denied decision — unless a grant covers it.
+    fn require_readable(
+        &mut self,
+        subject: &Subject,
+        name: &'static str,
+        resource: &crate::authz::Resource,
+    ) -> Result<(), KernelError> {
+        use crate::authz::Authorizer;
+        use lattice_validate::RequiredScope;
+        let auth = Authorizer::new(&self.state);
+        if let Err(err) = auth.require(subject, RequiredScope::ReadSubtree, resource) {
+            let record = crate::authz::record(
+                subject,
+                false,
+                &crate::authz::Checked {
+                    command: name,
+                    scopes: vec!["read_subtree"],
+                    targets: vec![resource.describe()],
+                },
+                Some("read_subtree"),
+            );
+            self.commit_unit(vec![record])
+                .map_err(|e| KernelError::new(codes::INTERNAL, "", e.to_string()))?;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// May `subject` watch the subtree rooted at `root` (SPEC-02 §12.18 b)?
+    /// A root no grant covers is `FORBIDDEN`, naming the node and the
+    /// scope — never an empty answer.
+    pub fn authorize_watch(&mut self, subject: &Subject, root: NodeId) -> Result<(), KernelError> {
+        self.check_healthy()?;
+        self.require_readable(subject, "WATCH_SUB", &crate::authz::Resource::Node(root))
+    }
+
     fn read_inner(
         &mut self,
         session: u64,
         read: &Read,
         readable: Option<BTreeSet<u32>>,
+        readable_graphs: Option<BTreeSet<Key>>,
     ) -> Result<ReadReply, KernelError> {
         match read {
             Read::Snapshot {
@@ -1731,6 +1785,8 @@ impl Kernel {
                     view.edges
                         .retain(|row| readable.contains(&row.src) && readable.contains(&row.dst));
                     view.scalars.retain(|row| readable.contains(&row.node));
+                    let shown: BTreeSet<u16> = view.nodes.iter().map(|row| row.graph).collect();
+                    view.graphs.retain(|id, _| shown.contains(id));
                 }
                 Ok(ReadReply::Snapshot(view))
             }
@@ -1772,7 +1828,37 @@ impl Kernel {
                 Ok(events) => Ok(ReadReply::History(events)),
                 Err(e) => Err(self.fatal(e)),
             },
+            Read::SchemaRead { at_epoch } => {
+                // As of one epoch — the live one, or the one `at_epoch`
+                // names; the tables are narrowed to the readable graphs.
+                if let Some(epoch) = at_epoch {
+                    let (state, marker) = self.state_at(*epoch)?;
+                    return schema_view(&state, marker, readable_graphs.as_ref());
+                }
+                let epoch = self.last_lsn();
+                let state = self.read_state(session);
+                schema_view(state, epoch, readable_graphs.as_ref())
+            }
         }
+    }
+
+    /// The cursors a session leaves open go with it (§8: the server owns
+    /// their life). How many went.
+    pub fn forget_cursors(&mut self, session: u64) -> usize {
+        let before = self.cursors.len();
+        self.cursors.retain(|_, cursor| cursor.session != session);
+        before - self.cursors.len()
+    }
+
+    /// Sweep every cursor idle past its TTL, whatever session opened it
+    /// (§8: "idle cursor TTL 60 s, server-side GC"). How many went.
+    pub fn gc_cursors(&mut self) -> usize {
+        let now = (self.options.clock)();
+        let before = self.cursors.len();
+        self.cursors.retain(|_, cursor| {
+            now.saturating_sub(cursor.last_touch_us) <= self.options.cursor_idle_ttl_us
+        });
+        before - self.cursors.len()
     }
 
     /// [`Kernel::cursor_open`] for a grant-checked subject: the cursor's
@@ -1820,9 +1906,11 @@ impl Kernel {
         filter: &CursorFilter,
         kernel: Option<CursorKernel>,
     ) -> Result<u64, KernelError> {
-        let (attr_id, schema) = column_schema(&self.state, attr)?;
+        self.gc_cursors();
+        let (attr_id, mut schema) = column_schema(&self.state, attr)?;
         if let Some(kernel) = &kernel {
             check_kernel(&self.state, attr, kernel)?;
+            schema.cell = schema.cell.folded(*kernel);
         }
         let elem = self
             .state
@@ -3523,4 +3611,37 @@ fn named_of(selector: &Selector) -> Vec<crate::authz::Resource> {
         Selector::Graph(key) => vec![crate::authz::Resource::Graph(key.clone())],
         _ => Vec::new(),
     }
+}
+
+/// The catalog as `SCHEMA_READ` shows it: the graphs the subject holds a
+/// grant for, and the grants on them (SPEC-02 §12.27).
+fn schema_view(
+    state: &EngineState,
+    epoch: u64,
+    readable_graphs: Option<&BTreeSet<Key>>,
+) -> Result<ReadReply, KernelError> {
+    use lattice_schema::entities::GrantTarget;
+    let mut catalog = state.schema.catalog.clone();
+    if let Some(readable) = readable_graphs {
+        let ids = state.schema.graph_ids();
+        let graph_key_of = |node: NodeId| -> Option<&Key> {
+            let id = state.arrays().graph_of(node);
+            ids.iter().find_map(|(key, g)| (*g == id.0).then_some(key))
+        };
+        catalog.graphs.retain(|key, _| readable.contains(key));
+        catalog.grants.retain(|grant| match &grant.target {
+            GrantTarget::Graph(key) => readable.contains(key),
+            GrantTarget::Node(root) => {
+                state.arrays().is_alive(*root)
+                    && graph_key_of(*root).is_some_and(|key| readable.contains(key))
+            }
+            GrantTarget::Database => false,
+        });
+    }
+    Ok(ReadReply::Schema(Box::new(crate::read::SchemaView {
+        epoch,
+        schema_epoch: catalog.schema_epoch,
+        catalog,
+        deprecations: state.schema.deprecations.clone(),
+    })))
 }

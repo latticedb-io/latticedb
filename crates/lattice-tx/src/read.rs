@@ -32,8 +32,10 @@ use lattice_core::arrays::GraphArrays;
 use lattice_core::ids::{AttrId, EdgeId, NodeId};
 use lattice_core::value::Value;
 use lattice_engine::blockers::Blocker;
+use lattice_schema::catalog::Catalog;
 use lattice_schema::entities::{AttrType, ElemType, IndexKind, ScalarType};
 use lattice_schema::key::Key;
+use lattice_schema::txn::Deprecations;
 use lattice_storage::part::Part;
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 
@@ -93,6 +95,69 @@ pub struct CursorFilter {
     pub value: Option<(Value, Value)>,
 }
 
+/// What a column's cells hold, for a wire that lays them out by type
+/// (SPEC-02 §12.13 c): the scalar type; an enum's values in declaration
+/// order — a cell stores its index; a record's fields in declaration order,
+/// each with its own shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CellType {
+    Scalar(ScalarType),
+    Enum(Vec<Key>),
+    Record(Vec<(Key, CellType)>),
+}
+
+fn undeclared(what: &str, key: &Key) -> KernelError {
+    KernelError::new(
+        codes::SCHEMA,
+        "",
+        format!("the {what} `{key}` a cell's shape needs is not declared"),
+    )
+}
+
+impl CellType {
+    /// The shape of an attribute's cells, from its declared type.
+    pub fn of_attr(state: &EngineState, ty: &AttrType) -> Result<Self, KernelError> {
+        let catalog = state.catalog();
+        let elem = |e: &ElemType| -> Result<Self, KernelError> {
+            match e {
+                ElemType::Scalar(t) => Ok(Self::Scalar(*t)),
+                ElemType::Enum(k) => catalog
+                    .enums
+                    .get(k)
+                    .map(|e| Self::Enum(e.values.clone()))
+                    .ok_or_else(|| undeclared("enum type", k)),
+            }
+        };
+        match ty {
+            AttrType::Scalar(t) => Ok(Self::Scalar(*t)),
+            AttrType::Enum(k) => elem(&ElemType::Enum(k.clone())),
+            AttrType::Vector { elem: e } => elem(e),
+            AttrType::Record(k) => {
+                let record = catalog
+                    .records
+                    .get(k)
+                    .ok_or_else(|| undeclared("record type", k))?;
+                record
+                    .fields
+                    .iter()
+                    .map(|(name, e)| Ok((name.clone(), elem(e)?)))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Self::Record)
+            }
+        }
+    }
+
+    /// The shape a fold leaves: `count` is an i64 and `avg` an f64; every
+    /// other kernel hands back cells of the column's own shape.
+    pub fn folded(&self, kernel: Kernel) -> Self {
+        match kernel {
+            Kernel::Aggregate { f: AggFn::Count } => Self::Scalar(ScalarType::I64),
+            Kernel::Aggregate { f: AggFn::Avg } => Self::Scalar(ScalarType::F64),
+            _ => self.clone(),
+        }
+    }
+}
+
 /// A read request.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Read {
@@ -142,6 +207,11 @@ pub enum Read {
     History {
         node: NodeId,
         range: Option<(u64, u64)>,
+    },
+    /// `SCHEMA_READ {at_epoch?}` — the catalog's tables as of one epoch
+    /// (SPEC-02 §12.27), narrowed to what the subject may read.
+    SchemaRead {
+        at_epoch: Option<u64>,
     },
 }
 
@@ -258,6 +328,19 @@ pub enum ReadReply {
     Closed,
     Blockers(Vec<BlockerEntry>),
     History(Vec<HistoryEvent>),
+    Schema(Box<SchemaView>),
+}
+
+/// The catalog as `SCHEMA_READ` returns it (SPEC-02 §12.27): as of one
+/// epoch, already narrowed to what the subject may read — the graphs it
+/// holds a grant for, and the grants on them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchemaView {
+    /// The COMMIT LSN of the epoch the catalog was read at.
+    pub epoch: u64,
+    pub schema_epoch: u64,
+    pub catalog: Catalog,
+    pub deprecations: Deprecations,
 }
 
 /// One node of a snapshot: the structural row plus type and state by key.
@@ -302,6 +385,11 @@ pub struct GraphView {
     pub edges: Vec<EdgeRow>,
     /// Every in-scope cell at k = 0, by `(node, attr)`.
     pub scalars: Vec<CellRow>,
+    /// The graphs the nodes live in, by graph id.
+    pub graphs: BTreeMap<u16, Key>,
+    /// The attributes the scalar cells hold, by attribute id: the key and
+    /// what the cells hold.
+    pub attributes: BTreeMap<AttrId, (Key, CellType)>,
 }
 
 /// What one cursor column holds — identical for every batch of a cursor
@@ -311,6 +399,9 @@ pub struct ColumnSchema {
     pub attr: Key,
     pub value_type: String,
     pub vector: bool,
+    /// What the cells hold — the attribute's own shape, or the shape a
+    /// kernel's fold leaves.
+    pub cell: CellType,
 }
 
 impl ColumnSchema {
@@ -422,6 +513,8 @@ pub struct AlignedBatch {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeView {
     pub node: NodeRow,
+    /// The key of the graph the node lives in.
+    pub graph: Option<Key>,
     /// `(attr, value)` at k = 0, attribute-ascending.
     pub scalars: Vec<(Key, Value)>,
     pub vectors: Vec<VectorPreview>,
@@ -756,11 +849,44 @@ pub fn graph_view(
         }
     }
     scalars.sort_by_key(|c| (c.node, c.attr.0));
+    // What the scalar cells hold, for a wire that lays them out by type.
+    let mut attributes: BTreeMap<AttrId, (Key, CellType)> = BTreeMap::new();
+    for cell in &scalars {
+        if attributes.contains_key(&cell.attr) {
+            continue;
+        }
+        let key = attr_key_of(state, cell.attr).cloned().ok_or_else(|| {
+            KernelError::new(
+                codes::INTERNAL,
+                "",
+                format!(
+                    "a scalar cell names attribute id {}, which this epoch does not compile",
+                    cell.attr.0
+                ),
+            )
+        })?;
+        let ty = state
+            .catalog()
+            .attributes
+            .get(&key)
+            .map(|def| &def.attr_type)
+            .ok_or_else(|| undeclared("attribute", &key))?;
+        attributes.insert(cell.attr, (key, CellType::of_attr(state, ty)?));
+    }
+    let graphs = state
+        .schema
+        .graph_ids()
+        .into_iter()
+        .filter(|(_, id)| nodes.iter().any(|n| n.graph == *id))
+        .map(|(key, id)| (id, key))
+        .collect();
     Ok(GraphView {
         epoch,
         nodes,
         edges,
         scalars,
+        graphs,
+        attributes,
     })
 }
 
@@ -875,8 +1001,15 @@ pub fn node_view(
     let present: Vec<&Key> = scalars.iter().map(|(key, _)| key).collect();
     scalars.extend(declared_defaults(state, node.type_key.as_ref(), present));
     scalars.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let graph = state
+        .schema
+        .graph_ids()
+        .into_iter()
+        .find(|(_, id)| *id == node.graph)
+        .map(|(key, _)| key);
     Ok(NodeView {
         node,
+        graph,
         scalars,
         vectors,
     })
@@ -1052,6 +1185,28 @@ pub fn history_events(
     out
 }
 
+/// A human-readable name for an element type: a scalar, or `enum:<key>`.
+pub fn elem_name(e: &ElemType) -> String {
+    match e {
+        ElemType::Scalar(t) => scalar_name(t),
+        ElemType::Enum(k) => format!("enum:{k}"),
+    }
+}
+
+fn scalar_name(t: &ScalarType) -> String {
+    match t {
+        ScalarType::Bool => "bool".to_string(),
+        ScalarType::I64 => "i64".to_string(),
+        ScalarType::F64 => "f64".to_string(),
+        ScalarType::String => "string".to_string(),
+        ScalarType::Bytes => "bytes".to_string(),
+        ScalarType::Timestamp => "timestamp".to_string(),
+        ScalarType::Duration => "duration".to_string(),
+        ScalarType::NodeRef => "node_ref".to_string(),
+        ScalarType::Decimal { precision, scale } => format!("decimal({precision},{scale})"),
+    }
+}
+
 /// A human-readable name for an attribute's value type (schema identity).
 pub fn type_name(ty: &AttrType) -> String {
     let scalar = |t: &ScalarType| match t {
@@ -1096,6 +1251,7 @@ pub fn column_schema(
             attr: attr.clone(),
             vector: matches!(def.attr_type, AttrType::Vector { .. }),
             value_type: type_name(&def.attr_type),
+            cell: CellType::of_attr(state, &def.attr_type)?,
         },
     ))
 }

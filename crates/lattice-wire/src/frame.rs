@@ -27,6 +27,8 @@ pub enum FrameType {
     Bye,
     Error,
     Resume,
+    /// A data-plane notice (SPEC-02 §6, §12.32): a watch paused or resumed.
+    Notice,
     /// Credit renewal (SPEC-02 §12.19): adds to the receiver's allowance.
     WindowUpdate,
     // transaction 0x10–0x1F
@@ -54,6 +56,8 @@ pub enum FrameType {
     History,
     SchemaPlan,
     SchemaTxn,
+    /// The catalog's tables as a read (SPEC-02 §12.27).
+    SchemaRead,
     // results 0x40–0x4F
     Ack,
     DataArrow,
@@ -76,6 +80,7 @@ impl FrameType {
             FrameType::Bye => 0x09,
             FrameType::Error => 0x0A,
             FrameType::Resume => 0x0B,
+            FrameType::Notice => 0x0E,
             FrameType::WindowUpdate => 0x0C,
             FrameType::StartTls => 0x0D,
             FrameType::TxnBegin => 0x10,
@@ -100,6 +105,7 @@ impl FrameType {
             FrameType::History => 0x36,
             FrameType::SchemaPlan => 0x37,
             FrameType::SchemaTxn => 0x38,
+            FrameType::SchemaRead => 0x39,
             FrameType::Ack => 0x40,
             FrameType::DataArrow => 0x41,
             FrameType::Event => 0x42,
@@ -120,6 +126,7 @@ impl FrameType {
             0x09 => FrameType::Bye,
             0x0A => FrameType::Error,
             0x0B => FrameType::Resume,
+            0x0E => FrameType::Notice,
             0x0C => FrameType::WindowUpdate,
             0x0D => FrameType::StartTls,
             0x10 => FrameType::TxnBegin,
@@ -144,6 +151,7 @@ impl FrameType {
             0x36 => FrameType::History,
             0x37 => FrameType::SchemaPlan,
             0x38 => FrameType::SchemaTxn,
+            0x39 => FrameType::SchemaRead,
             0x40 => FrameType::Ack,
             0x41 => FrameType::DataArrow,
             0x42 => FrameType::Event,

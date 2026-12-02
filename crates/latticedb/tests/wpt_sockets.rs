@@ -1181,6 +1181,8 @@ fn wpt_10_6_the_keepalive_reloads_live_and_the_frame_clamp_waits_for_a_restart()
         queue_bound: 64,
         clock: Arc::new(|| 42),
         secret_fn: test_secret,
+        cursor_window_rows: 1024,
+        cursor_window_bytes: 1 << 20,
         tls: None,
         proxy_protocol: false,
     };

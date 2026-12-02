@@ -313,6 +313,11 @@ socket removed. The CLI refuses a database a served Host holds (above).
 - `network.proxy_protocol = true` when a PROXY v2 sender sits in front of
   the TCP listener: the header is the connection's first bytes and the
   address it names is the connection's source (SPEC-02 §12.20).
+- `network.cursor_window_rows` / `network.cursor_window_bytes` bound a
+  cursor's page; a `CURSOR_OPEN` may name a smaller window, and a fetch's
+  budget is never above it (SPEC-02 §12.13 b, §12.32). `network.max_frame`
+  bounds a snapshot: a larger one is `LIMIT_EXCEEDED`, named with the way
+  out (scope it by graph or subtree).
 - A profile whose `network.session_target` is above the threads ceiling
   (4 096 — SPEC-02 §12.26) is refused at start by name: it needs a session
   runtime this build does not have.

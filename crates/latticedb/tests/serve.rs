@@ -296,6 +296,8 @@ fn a_reply_is_held_until_the_credit_is_renewed() {
     };
     let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let mut s = Session::connect_uds(&fx, &tune, 1);
+    // The window is pinned here: the client renews by hand.
+    s.auto_renew = false;
     assert_eq!(node_of(&s.create("project", None)), 0);
     s.send(
         FrameType::CreateNode,
@@ -924,10 +926,10 @@ fn a_watch_with_min_epoch_redelivers_from_the_cache_or_is_refused() {
     handle.shutdown().expect("kernel back");
 }
 
-/// §12.19 (4): what this host does not carry yet is refused by name with a
-/// registry code — reads, RESUME, the column writes — and a malformed
-/// command is `INVALID_KEY` naming the field; initial attrs travel in the
-/// CREATE_NODE and land as cells.
+/// §12.19 (4): what a session without the ARROW capability asks of the
+/// bulk reads is refused by name with a registry code — as is RESUME — and a
+/// malformed command, a read or a column write, is `INVALID_KEY` naming the
+/// field; initial attrs travel in the CREATE_NODE and land as cells.
 #[test]
 fn what_is_not_carried_is_refused_by_name_and_malformed_commands_by_field() {
     let fx = database("refusals");
@@ -936,16 +938,33 @@ fn what_is_not_carried_is_refused_by_name_and_malformed_commands_by_field() {
     let mut s = Session::connect_uds(&fx, &tune, 1);
     for ft in [
         FrameType::Snapshot,
-        FrameType::NodeRead,
-        FrameType::CursorOpen,
-        FrameType::History,
         FrameType::Resume,
-        FrameType::RowAppend,
-        FrameType::CellsAppend,
+        FrameType::CursorFetch,
     ] {
         let (code, hint, _) = error_of(&s.request(ft, TlvMap::new()));
         assert_eq!(code, codes::CAPABILITY_MISMATCH, "{ft:?}");
         assert!(!hint.is_empty(), "{ft:?} is refused by name");
+    }
+    let (code, hint, _) = error_of(&s.request(FrameType::Snapshot, TlvMap::new()));
+    assert_eq!(code, codes::CAPABILITY_MISMATCH);
+    assert!(
+        hint.contains("ARROW"),
+        "{hint}: the answer is an Arrow payload"
+    );
+    for ft in [
+        FrameType::NodeRead,
+        FrameType::CursorOpen,
+        FrameType::History,
+        FrameType::RowAppend,
+        FrameType::CellsAppend,
+    ] {
+        let (code, hint, _) = error_of(&s.request(ft, TlvMap::new()));
+        assert_eq!(
+            code,
+            codes::INVALID_KEY,
+            "{ft:?} is a read or a column write now"
+        );
+        assert!(!hint.is_empty(), "{ft:?} names what is missing");
     }
     let (code, _, detail) = error_of(&s.request(
         FrameType::CreateNode,
@@ -1484,6 +1503,8 @@ fn a_host_serves_several_databases_and_hello_picks_one() {
             queue_bound: 64,
             clock: Arc::new(|| 42),
             secret_fn: test_secret,
+            cursor_window_rows: 1024,
+            cursor_window_bytes: 1 << 20,
             tls: None,
             proxy_protocol: false,
         },

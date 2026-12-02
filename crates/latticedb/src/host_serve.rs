@@ -312,6 +312,8 @@ pub fn start(command: &ServeCommand) -> Result<RunningHost, HostServeError> {
             resume_ttl_s: network.resume_ttl_s,
             session_cap_per_subject: network.session_cap_per_subject,
             queue_bound: network.kernel_queue_bound as usize,
+            cursor_window_rows: network.cursor_window_rows,
+            cursor_window_bytes: network.cursor_window_bytes,
             clock: monotonic_clock(),
             secret_fn: os_session_secret,
             tls,

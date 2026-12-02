@@ -8,6 +8,7 @@
 //! (SPEC-02 §12.24); tokio, when it comes, is confined to this crate and
 //! `lattice-admin` (§12.8).
 
+pub mod arrow;
 pub mod auth;
 pub mod commands;
 pub mod control;

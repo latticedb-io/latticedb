@@ -227,6 +227,37 @@ per-fetch allowance, and the Arrow fields follow `read::type_name` (enum → dic
 record → struct, absent → null). The kernel set's request surface is an optional `kernel`
 parameter on `CURSOR_OPEN` and MCP `query` (SQ-54 → SPEC-02 §12.14; implementation T-321).
 
+**[S] The read plane over the wire** (SPEC-02 §12.27, §12.32; T-406): the tags, the
+`DATA_ARROW` frame (`[u32 header_len][TLV][[u32 len][IPC stream]…]`), the Arrow shapes and
+the fetch rules are DEC-32's. What the kernel adds for it: `CellType` — what a column's
+cells hold, the attribute's declared shape or a fold's result (`count` an i64, `avg` an
+f64) — on every `ColumnSchema`; a snapshot's `graphs` (by id) and `attributes` (by id:
+the key and the shape), so a wire lays the scalars out by type without the catalog;
+`NodeView.graph`; `Read::SchemaRead {at_epoch}` → the catalog as of an epoch, narrowed to
+the graphs the subject holds a grant for and the grants on them (`Authorizer::readable_graphs`;
+no grant at all is `FORBIDDEN`); and the server's ownership of the cursors' life —
+`forget_cursors(session)` when a session ends, `gc_cursors()` past the idle TTL (§8's
+"server-side GC" was never swept before T-406).
+
+**[D] A fetch is pull-shaped** (SPEC-02 §6, §12.13 b, §12.32 g): the listener asks the
+kernel for one frame's worth at a time, each page's byte bound the least of the frame
+clamp, what the fetch has left and the credit's bytes — the kernel's byte estimate is at
+least the Arrow encoding's, so a page so bounded always leaves. Nothing is made that cannot
+go: the window bounds what is buffered (WPT-6.1), and a CANCEL drops nothing the client was
+owed. Fetches are served one at a time, in request order.
+
+**[S] A watch on a subtree is a named node** (§12.18 b): no grant covering the root is
+`FORBIDDEN` by name and journaled (`Kernel::authorize_watch`) — never an empty watch.
+
+**[S] Notices are control** (§6, §12.32 i): `WATCH_PAUSED` reaches a subscriber with no
+credit, once per stall; `WATCH_RESUMED` when the renewal comes. A CANCEL's ERROR is control
+too; its ACK is data.
+
+**[S] The inline value codec is whole** (§12.22, §12.32 e): eleven type bytes; an enum is
+its index, a record its declared width, its presence bits and its present fields; so
+`ROW_APPEND` and `CELLS_APPEND` cross the wire (DEC-32 j) and every kind `read::type_name`
+names has a field.
+
 **One lazy reader per cursor [D].** A cursor keeps, per (column, graph), where its reader
 stopped — the part it read, the next run, the first staging key not yet examined — and a
 fetch continues from there; nothing is re-read from the start of a column. The reader
@@ -598,3 +629,9 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-303 engine | a rule's `tls_state` matched the connection's exactly | a stricter connection failed a weaker rule: `require` refused a client with a certificate | DEC-31 (b): `any` asks nothing, `none` is plaintext only, the rest are minimums |
 | T-402 listener | fed rustls one socket read per `read_tls` and dropped the rest; polled the socket before reading plaintext the connection already held; relied on `write_all` to flush | rustls takes 4 096 bytes at a time; decrypted plaintext lives in the connection, not on the socket; `write_all` never flushes | found by the live tests (8 KiB stalled to the keepalive, 20 KiB ended `BadRecordMac`, 48 KiB answered by a PING); fixed; MODEL §8a |
 | T-402 tests | a PROXY v2 header read as its 12-byte signature | the v2 header is 16 bytes: the signature, the version/command, the family, the length | WPT-3.4 live refused every header; fixed |
+| T-402 listener | `LINK`'s `aux` read as a `u64` | §12.22 pins it a `u32`: a conforming client's params read as 0, silently | read as the `u32` it is, a wrong width `INVALID_KEY` (ED-58) |
+| T-319 listener | `WATCH_SUB`'s ACK carried no `request_id` | §12.19: every reply does | the ACK carries it (ED-59) |
+| T-319 listener | a watch on a subtree was registered without a grant check | §12.18 b: an uncovered root is `FORBIDDEN` by name — delivery was filtered, the refusal was missing | `Kernel::authorize_watch`, journaled (ED-60) |
+| T-406 arrow | edge kinds named by the byte's index into the registry list | the engine's kind bytes are 1-based (`AND = 1`): every name was one off | `edge_kind_name`: `EDGE_KINDS[kind - 1]`, pinned by a test |
+| T-406 listener | a fetch read one page ahead into a pending frame; a CANCEL dropped it and the cursor had moved past rows the client never saw | a page must be sized to the credit there is, before it is made | the pull loop bounds each page by the credit's bytes (MODEL §5) |
+| T-314 kernel | cursors were removed only by a fetch of their own session: a session that ended with cursors open kept them forever | §8: "idle cursor TTL 60 s, server-side GC" | `forget_cursors` at session end, `gc_cursors` past the TTL |

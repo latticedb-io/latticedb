@@ -507,3 +507,149 @@ pub struct GraphSchema {
     pub display_name: String,
     pub created_at_us: i64,
 }
+
+// ---------------------------------------------------------------------------
+// The wire's names (SPEC-02 §12.32)
+// ---------------------------------------------------------------------------
+
+/// One spelling for every token, next to its type: the catalog's tables
+/// cross the wire as these names, and nothing else spells them.
+impl ModelClass {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Finalizing => "finalizing",
+            Self::Endless => "endless",
+        }
+    }
+}
+
+impl SetKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::ScalarSet => "scalar",
+            Self::TableSet => "table",
+        }
+    }
+}
+
+impl Density {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Dense => "dense",
+            Self::Sparse => "sparse",
+        }
+    }
+}
+
+impl AxisKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Ordinal => "ordinal",
+            Self::Temporal => "temporal",
+        }
+    }
+}
+
+impl Monotonicity {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Increasing => "increasing",
+            Self::Decreasing => "decreasing",
+        }
+    }
+}
+
+impl ActorClass {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Agent => "agent",
+            Self::System => "system",
+            Self::Timer => "timer",
+            Self::Guard => "guard",
+        }
+    }
+}
+
+impl Scope {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::ReadSubtree => "read_subtree",
+            Self::WriteStructure => "write_structure",
+            Self::WriteAttribute => "write_attribute",
+            Self::InvokeAction => "invoke_action",
+            Self::Administer => "administer",
+        }
+    }
+}
+
+impl CmpOp {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Eq => "eq",
+            Self::Ne => "ne",
+            Self::Gt => "gt",
+            Self::Gte => "gte",
+            Self::Lt => "lt",
+            Self::Lte => "lte",
+        }
+    }
+}
+
+impl Effect {
+    /// `spawn` carries its `instance_of`; the others carry nothing.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Spawn { .. } => "spawn",
+            Self::SelectBranch => "select_branch",
+            Self::CancelSiblings => "cancel_siblings",
+        }
+    }
+
+    /// What `spawn` instantiates.
+    pub fn instance_of(&self) -> Option<&Key> {
+        match self {
+            Self::Spawn { instance_of } => Some(instance_of),
+            _ => None,
+        }
+    }
+}
+
+impl IndexKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::ByState { .. } => "by_state",
+            Self::AttrPresence { .. } => "attr_presence",
+            Self::SetPresence { .. } => "set_presence",
+        }
+    }
+
+    /// The key the index is declared on — a node type, an attribute, a set.
+    pub fn on(&self) -> &Key {
+        match self {
+            Self::ByState { type_key } => type_key,
+            Self::AttrPresence { attr } => attr,
+            Self::SetPresence { set_key } => set_key,
+        }
+    }
+}
+
+impl PredicateForm {
+    /// The form's name; its fields are the columns of the `rules` table that
+    /// are not null for it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::AttrCmp { .. } => "attr_cmp",
+            Self::AttrPresent { .. } => "attr_present",
+            Self::CellCountGte { .. } => "cell_count_gte",
+            Self::CellFieldCountGte { .. } => "cell_field_count_gte",
+            Self::LatestCmp { .. } => "latest_cmp",
+            Self::EpochGte { .. } => "epoch_gte",
+            Self::ChildrenState { .. } => "children_state",
+            Self::SetMember { .. } => "set_member",
+            Self::StrEq { .. } => "str_eq",
+            Self::StrPrefix { .. } => "str_prefix",
+        }
+    }
+}

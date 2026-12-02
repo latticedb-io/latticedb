@@ -293,3 +293,18 @@ no unplanned features. Every test is functional (data/state assertions), never "
   85 mutations killed; 589 workspace tests x3 under contention. DEC-31 (delegated);
   SQ-68 to the owner (STARTTLS's place: confirm or veto). MANIFEST §6 sketch + SPEC-02 §3
   drawing now carry the pointer. Next: T-406 (live reads; Arrow payloads).
+
+- **T-406 done (2026-12-02) — review.** The read plane over live sockets: Arrow payloads
+  (`lattice_wire::arrow`), the read codec (`lattice_wire::reads`), the inline value codec
+  whole (eleven type bytes), ROW_APPEND/CELLS_APPEND, the pull-shaped fetch (credit-bounded
+  pages), CANCEL's target + the control connection, NOTICE 0x0E, SCHEMA_READ (+ kernel:
+  CellType, GraphView.graphs/attributes, Read::SchemaRead, readable_graphs,
+  authorize_watch, forget/gc cursors). DEC-32 pins it all; SQ-69 to the owner (7 readings).
+  Found/fixed: ED-58..ED-62; proposed T-409 (ED-57+ED-63) and T-410 (ED-46 re-scoped).
+  119 mutations killed; 623 workspace tests x3 under contention.
+  Harness lessons: `Session.request` renews credit on consumption (`auto_renew = false` to
+  pin it), answers PINGs, keeps NOTICE frames in `session.notices`; `Session::{read, fetch,
+  open_column}` + `raw_frames` (events, notices); edits to test files by line anchors
+  (rustfmt rewraps multi-line anchors every time).
+  Next: T-409/T-410 are proposals for the owner; by the owner's sequence the next Rust-track
+  task is T-405 (pooler as a churn absorber), then T-401, T-407.

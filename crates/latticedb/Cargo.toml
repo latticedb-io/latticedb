@@ -36,6 +36,7 @@ lattice-storage = { path = "../lattice-storage" }
 rcgen = "0.13"
 toml = "0.9"
 yaml-rust2 = "0.13.2"
+arrow = { version = "60.2.0", default-features = false, features = ["ipc"] }
 
 [lints]
 workspace = true
