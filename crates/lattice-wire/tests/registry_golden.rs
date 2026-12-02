@@ -7,6 +7,7 @@
 use lattice_core::value::Value;
 use lattice_wire::commands::codes;
 use lattice_wire::commands::column_tags as column;
+use lattice_wire::commands::link_tags as link;
 use lattice_wire::commands::tags as write;
 use lattice_wire::control::tags as control;
 use lattice_wire::frame::{Frame, FrameType};
@@ -17,6 +18,7 @@ use lattice_wire::reads::node_tags as node;
 use lattice_wire::reads::notice_tags as notice;
 use lattice_wire::reads::read_tags as read;
 use lattice_wire::reads::result_tags as result;
+use lattice_wire::schema::{op_fields, op_kinds, schema_tags};
 use lattice_wire::value;
 use lattice_wire::watches::EventKind;
 use lattice_wire::watches::watch_tags as watch;
@@ -279,6 +281,139 @@ fn families_are_disjoint_except_the_pinned_overlaps() {
     );
 }
 
+/// §12.33: the schema plane's envelope.
+const SCHEMA: &[(u16, u16, &str)] = &[
+    (schema_tags::OPS, 0x0120, "ops"),
+    (schema_tags::KIND, 0x0121, "kind"),
+    (schema_tags::RESULTS, 0x0122, "results"),
+    (schema_tags::SCHEMA_EPOCH, 0x0123, "schema_epoch"),
+    (schema_tags::OP_INDEX, 0x0124, "op_index"),
+    (schema_tags::ACCEPTED, 0x0125, "accepted"),
+    (schema_tags::ERROR, 0x0126, "error"),
+    (schema_tags::RULE, 0x0127, "rule"),
+    (schema_tags::PATH, 0x0128, "path"),
+];
+
+/// §12.33: the op kinds, in SPEC-01 §16's registry order.
+const OP_KINDS: &[(u16, u16, &str)] = &[
+    (op_kinds::CREATE_GRAPH, 0, "create_graph"),
+    (op_kinds::DROP_GRAPH, 1, "drop_graph"),
+    (op_kinds::CREATE_ENUM, 2, "create_enum"),
+    (op_kinds::ADD_ENUM_VALUE, 3, "add_enum_value"),
+    (op_kinds::DEPRECATE_ENUM_VALUE, 4, "deprecate_enum_value"),
+    (op_kinds::REMOVE_ENUM_VALUE, 5, "remove_enum_value"),
+    (op_kinds::CREATE_RECORD, 6, "create_record"),
+    (op_kinds::ADD_RECORD_FIELD, 7, "add_record_field"),
+    (op_kinds::REMOVE_RECORD_FIELD, 8, "remove_record_field"),
+    (op_kinds::CREATE_KEY_TYPE, 9, "create_key_type"),
+    (op_kinds::CREATE_ATTRIBUTE, 10, "create_attribute"),
+    (op_kinds::ALTER_ATTRIBUTE_CODEC, 11, "alter_attribute_codec"),
+    (op_kinds::CREATE_ATTRIBUTE_SET, 12, "create_attribute_set"),
+    (op_kinds::CREATE_STATE_MODEL, 13, "create_state_model"),
+    (op_kinds::ADD_STATE, 14, "add_state"),
+    (op_kinds::ADD_TRANSITION, 15, "add_transition"),
+    (
+        op_kinds::ALTER_TRANSITION_TIMING,
+        16,
+        "alter_transition_timing",
+    ),
+    (op_kinds::DEPRECATE_STATE, 17, "deprecate_state"),
+    (op_kinds::REMOVE_STATE, 18, "remove_state"),
+    (op_kinds::CREATE_NODE_TYPE, 19, "create_node_type"),
+    (op_kinds::DEPRECATE_NODE_TYPE, 20, "deprecate_node_type"),
+    (op_kinds::CREATE_INDEX, 21, "create_index"),
+    (op_kinds::DROP_INDEX, 22, "drop_index"),
+    (op_kinds::CREATE_RULE, 23, "create_rule"),
+    (op_kinds::REMOVE_RULE, 24, "remove_rule"),
+    (op_kinds::CREATE_ROLE, 25, "create_role"),
+    (op_kinds::GRANT, 26, "grant"),
+    (op_kinds::REVOKE, 27, "revoke"),
+    (op_kinds::DEPRECATE_ATTRIBUTE, 28, "deprecate_attribute"),
+    (op_kinds::REMOVE_ATTRIBUTE, 29, "remove_attribute"),
+    (op_kinds::ALTER_NODE_TYPE, 30, "alter_node_type"),
+];
+
+/// §12.33: an op's fields — one meaning a number, whatever op it sits on.
+const OP_FIELDS: &[(u16, u16, &str)] = &[
+    (op_fields::KEY, 0x0200, "key"),
+    (op_fields::DISPLAY_NAME, 0x0201, "display_name"),
+    (op_fields::CREATED_AT_US, 0x0202, "created_at_us"),
+    (op_fields::VALUES, 0x0203, "values"),
+    (op_fields::ENUM_KEY, 0x0204, "enum_key"),
+    (op_fields::VALUE_KEY, 0x0205, "value_key"),
+    (op_fields::FIELDS, 0x0206, "fields"),
+    (op_fields::NAME, 0x0207, "name"),
+    (op_fields::TYPE, 0x0208, "type"),
+    (op_fields::RECORD_KEY, 0x0209, "record_key"),
+    (op_fields::FIELD, 0x020A, "field"),
+    (op_fields::DENSITY, 0x020B, "density"),
+    (op_fields::AXIS, 0x020C, "axis"),
+    (op_fields::REQUIRED, 0x020D, "required"),
+    (op_fields::DEFAULT, 0x020E, "default"),
+    (op_fields::CODEC, 0x020F, "codec"),
+    (op_fields::MONOTONICITY, 0x0210, "monotonicity"),
+    (op_fields::WRITE_SCOPE, 0x0211, "write_scope"),
+    (op_fields::SET_KIND, 0x0212, "set_kind"),
+    (op_fields::MEMBERS, 0x0213, "members"),
+    (op_fields::CLASS, 0x0214, "class"),
+    (op_fields::INITIAL, 0x0215, "initial"),
+    (op_fields::STATES, 0x0216, "states"),
+    (op_fields::STATE_KEY, 0x0217, "state_key"),
+    (op_fields::STATE, 0x0218, "state"),
+    (op_fields::SUCCESS_TERMINAL, 0x0219, "success_terminal"),
+    (op_fields::FAILURE_TERMINAL, 0x021A, "failure_terminal"),
+    (op_fields::MODEL_KEY, 0x021B, "model_key"),
+    (op_fields::FROM, 0x021C, "from"),
+    (op_fields::TO, 0x021D, "to"),
+    (op_fields::REQUIREMENTS, 0x021E, "requirements"),
+    (op_fields::ACTORS, 0x021F, "actors"),
+    (op_fields::PAYLOAD_TYPE, 0x0220, "payload_type"),
+    (op_fields::TIMING, 0x0221, "timing"),
+    (op_fields::EFFECTS, 0x0222, "effects"),
+    (op_fields::TRANSITION_KEY, 0x0223, "transition_key"),
+    (op_fields::LAG_MS, 0x0224, "lag_ms"),
+    (op_fields::DEADLINE_MS, 0x0225, "deadline_ms"),
+    (op_fields::ON_DEADLINE, 0x0226, "on_deadline"),
+    (op_fields::EFFECT, 0x0227, "effect"),
+    (op_fields::INSTANCE_OF, 0x0228, "instance_of"),
+    (op_fields::TYPE_KEY, 0x0229, "type_key"),
+    (op_fields::PARENT_TYPE, 0x022A, "parent_type"),
+    (op_fields::STATE_MODEL, 0x022B, "state_model"),
+    (op_fields::KEY_TYPE, 0x022C, "key_type"),
+    (op_fields::ATTRIBUTE_SETS, 0x022D, "attribute_sets"),
+    (op_fields::STATE_LOCKS, 0x022E, "state_locks"),
+    (op_fields::WRITABLE_SETS, 0x022F, "writable_sets"),
+    (op_fields::LOCK_STATE, 0x0230, "lock_state"),
+    (op_fields::INDEX_KIND, 0x0231, "index_kind"),
+    (op_fields::ON, 0x0232, "on"),
+    (op_fields::FORM, 0x0233, "form"),
+    (op_fields::ATTR, 0x0234, "attr"),
+    (op_fields::OP, 0x0235, "op"),
+    (op_fields::VALUE, 0x0236, "value"),
+    (op_fields::K, 0x0237, "k"),
+    (op_fields::MIN, 0x0238, "min"),
+    (op_fields::AGE_US, 0x0239, "age_us"),
+    (op_fields::SUCCESS, 0x023A, "success"),
+    (op_fields::EXPECT_ALL, 0x023B, "expect_all"),
+    (op_fields::SET, 0x023C, "set"),
+    (op_fields::TEXT, 0x023D, "text"),
+    (op_fields::ROLE, 0x023E, "role"),
+    (op_fields::SUBJECT, 0x023F, "subject"),
+    (op_fields::TARGET, 0x0240, "target"),
+    (op_fields::ADD_SETS, 0x0241, "add_sets"),
+    (op_fields::REMOVE_SETS, 0x0242, "remove_sets"),
+    (op_fields::SCOPES, 0x0243, "scopes"),
+    (op_fields::STATE_NAME, 0x0244, "state_name"),
+];
+
+/// §12.33: `LINK`'s GUARD parameters, beside `aux`.
+const LINK: &[(u16, u16, &str)] = &[
+    (link::GUARD_SIGMA, 0x0035, "link: guard_sigma"),
+    (link::GUARD_TAU, 0x0036, "link: guard_tau"),
+    (link::GUARD_LAG_MS, 0x0037, "link: guard_lag_ms"),
+    (link::GUARD_PREDICATE, 0x0038, "link: guard_predicate"),
+];
+
 /// §12.23's pools above 0x0100: each family inside the pool §12.32 gives
 /// it, and no two families in one pool.
 #[test]
@@ -305,6 +440,39 @@ fn the_pools_above_zero_are_where_the_spec_puts_them() {
     assert!(overlaps(&notice, &result).is_empty());
     // The notice kinds are two.
     assert_eq!((notice::WATCH_PAUSED, notice::WATCH_RESUMED), (1, 2));
+}
+
+/// §12.33: the schema plane's numbers, the op kinds in registry order, and
+/// every op field with the one name its number means.
+#[test]
+fn the_schema_plane_is_the_registry() {
+    let schema = check("schema", SCHEMA);
+    let fields = check("op field", OP_FIELDS);
+    let link = check("link", LINK);
+    assert!(overlaps(&schema, &fields).is_empty());
+    assert!(overlaps(&schema, &link).is_empty());
+    assert!(overlaps(&fields, &link).is_empty());
+    // Fields sit in their own pool, one meaning a number, contiguous.
+    let mut numbers: Vec<u16> = fields.to_vec();
+    numbers.sort();
+    assert_eq!(numbers, (0x0200..=0x0244).collect::<Vec<u16>>());
+    for n in &fields {
+        assert!(
+            (0x0200..=0x02FF).contains(n),
+            "{n:#06x} is outside the pool"
+        );
+    }
+    // Kinds are 0..30, in the order SPEC-01 §16 lists them, each named.
+    let kinds: Vec<u16> = OP_KINDS.iter().map(|(k, _, _)| *k).collect();
+    assert_eq!(kinds, (0..op_kinds::COUNT).collect::<Vec<u16>>());
+    for (k, _, name) in OP_KINDS {
+        assert_eq!(op_kinds::name(*k), Some(*name), "kind {k}");
+    }
+    assert_eq!(op_kinds::names().len(), usize::from(op_kinds::COUNT));
+    assert!(link.iter().all(|n| (0x0035..=0x0038).contains(n)));
+    // `LINK`'s parameters sit beside `aux`, clear of the write tags.
+    let write = check("write", WRITE);
+    assert!(overlaps(&write, &link).is_empty());
 }
 
 /// §12.19: the frame-type registry, and the numbers nobody uses.

@@ -3,8 +3,8 @@ use common::{key, options, subject, test_dir};
 use lattice_core::ids::NodeId;
 
 use lattice_core::value::Value;
-
 use lattice_schema::entities::*;
+
 
 use lattice_schema::txn::SchemaOp;
 
@@ -38,6 +38,8 @@ use std::path::{Path, PathBuf};
 
 use std::sync::Arc;
 
+use arrow::array::AsArray;
+use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
 use std::time::Duration;
 
@@ -1328,6 +1330,61 @@ const N_COUNT: u16 = 0x00B5;
 const N_HEAD: u16 = 0x00B8;
 const N_TAIL: u16 = 0x00B9;
 const N_K: u16 = 0x00BA;
+
+/// A UDS session that asked for ARROW (reads' answers need it).
+fn arrow_session(fx: &Fixture, tune: &Tune, expected_id: u64) -> Session {
+    Session::connect_cap(fx, tune, expected_id, PIPELINE | WATCH | ARROW_CAP)
+}
+
+/// A SCRAM session that asked for ARROW (reads' answers need it).
+fn scram_arrow(fx: &Fixture, user: &str, password: &str, expected_id: u64) -> Session {
+    match scram_connect(
+        Conn::uds(&fx.sock),
+        user,
+        password,
+        PIPELINE | WATCH | ARROW_CAP,
+        None,
+        expected_id,
+    ) {
+        Reconnect::Attached(session) => session,
+        Reconnect::Expired { error, .. } => panic!("{}", describe(&error)),
+    }
+}
+
+/// A catalog table by name, with its first record batch.
+fn table_of<'a>(streams: &'a [Vec<RecordBatch>], name: &str) -> &'a RecordBatch {
+    &streams
+        .iter()
+        .find(|stream| {
+            stream[0]
+                .schema()
+                .metadata()
+                .get("latticedb.table")
+                .map(String::as_str)
+                == Some(name)
+        })
+        .unwrap_or_else(|| panic!("a `{name}` table"))[0]
+}
+
+/// A Utf8 or List<Utf8> column as strings (a list joined with `+`).
+fn column_strings(batch: &RecordBatch, name: &str) -> Vec<String> {
+    let column = batch.column_by_name(name).expect("a column");
+    match column.data_type() {
+        DataType::Utf8 => (0..batch.num_rows())
+            .map(|i| column.as_string::<i32>().value(i).to_string())
+            .collect(),
+        DataType::List(_) => (0..batch.num_rows())
+            .map(|i| {
+                let list = column.as_list::<i32>().value(i);
+                (0..list.len())
+                    .map(|j| list.as_string::<i32>().value(j).to_string())
+                    .collect::<Vec<_>>()
+                    .join("+")
+            })
+            .collect(),
+        other => panic!("{name} is {other:?}"),
+    }
+}
 
 /// A read's answer: an ACK, a `DATA_ARROW` frame (its header and every
 /// record batch of every stream), or a refusal.

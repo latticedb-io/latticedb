@@ -33,7 +33,7 @@ use lattice_schema::entities::{
     ActorClass, AttrType, AttributeDef, ElemType, Monotonicity, SetKind,
 };
 use lattice_schema::key::Key;
-use lattice_schema::txn::{SchemaOp, SchemaState};
+use lattice_schema::txn::{OpResult, R13Violation, SchemaOp, SchemaState};
 use lattice_validate::{RequiredScope, Validators};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -2441,6 +2441,35 @@ impl EngineState {
     /// node still occupies, a graph with live nodes. The drain discipline
     /// comes first, so an op that was not deprecated is left to the schema
     /// layer to refuse as `R13_DRAIN`.
+    /// The refusals the catalog cannot see (SPEC-01 §16; DEC-06's defaults,
+    /// R13's live references), folded into a dry run's outcomes op by op —
+    /// so the dry run says what the commit would (SPEC-02 §8, WPT-8.5). The
+    /// commit checks the whole list and stops at the first; here each
+    /// accepted op is asked on its own, against the state as it stands.
+    pub fn fold_kernel_refusals(&self, ops: &[SchemaOp], results: &mut [OpResult]) {
+        for (op, result) in ops.iter().zip(results.iter_mut()) {
+            if !result.accepted {
+                continue;
+            }
+            let one = std::slice::from_ref(op);
+            let refusal = self
+                .check_defaults(one)
+                .err()
+                .or_else(|| self.check_live_references(one).err());
+            if let Some(e) = refusal {
+                result.accepted = false;
+                result.r13 = Some(R13Violation {
+                    rule: if e.code == codes::R13_IN_USE {
+                        "R13_IN_USE"
+                    } else {
+                        "R6_INVALID_DEFAULT"
+                    },
+                    path: e.hint,
+                });
+            }
+        }
+    }
+
     fn check_live_references(&self, ops: &[SchemaOp]) -> Result<(), KernelError> {
         let catalog = &self.schema.catalog;
         let deprecations = &self.schema.deprecations;

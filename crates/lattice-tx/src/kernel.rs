@@ -1226,7 +1226,32 @@ impl Kernel {
 
     /// Dry-run a schema txn (SPEC-01 §16): per-op verdicts, nothing committed.
     pub fn schema_plan(&self, ops: &[SchemaOp]) -> Vec<OpResult> {
-        self.state.schema.plan(ops)
+        let mut results = self.state.schema.plan(ops);
+        self.state.fold_kernel_refusals(ops, &mut results);
+        results
+    }
+
+    /// A dry run as `subject` (SPEC-02 §8, §12.33): `administer` is checked
+    /// where a schema txn would check it — a refusal is `FORBIDDEN` by name
+    /// and journaled like a denied read; nothing else is written. The reply
+    /// is each op's outcome and the schema epoch the catalog stands at.
+    pub fn schema_plan_as(
+        &mut self,
+        subject: &Subject,
+        ops: &[SchemaOp],
+    ) -> Result<(Vec<OpResult>, u64), KernelError> {
+        use crate::state::Verdict;
+        self.check_healthy()?;
+        if let Verdict::Deny(err, record) = self
+            .state
+            .authorize(subject, &Command::SchemaTxn { ops: ops.to_vec() })
+        {
+            self.commit_unit(vec![record])
+                .map_err(|e| KernelError::new(codes::INTERNAL, "", e.to_string()))?;
+            return Err(err);
+        }
+        let epoch = self.state.schema.catalog.schema_epoch;
+        Ok((self.schema_plan(ops), epoch))
     }
 
     /// SPEC-03 §9.12: move journal time — the only clock — to `to_us`

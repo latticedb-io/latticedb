@@ -308,3 +308,13 @@ no unplanned features. Every test is functional (data/state assertions), never "
   (rustfmt rewraps multi-line anchors every time).
   Next: T-409/T-410 are proposals for the owner; by the owner's sequence the next Rust-track
   task is T-405 (pooler as a churn absorber), then T-401, T-407.
+
+- T-409 (2026-12-02, review): the schema plane over the wire — `lattice_wire::schema`
+  (31 kinds, 69 fields, `PlanRow`), `commands::{link_tags, decode_guard}`, kernel
+  `schema_plan` folding + `schema_plan_as`, listener `Request::SchemaPlan`, `PlanAnswer`.
+  DEC-33, DEC-34 (the owner's emission-time law, for T-410), SQ-70, ED-57/63/64 closed.
+  Tests: schema_ops 5, registry_golden 7, schema_plane 3, read_plane_kernel 6; 633 x3;
+  132 mutations (ED-65: three were false kills — compile failures; the script now says BROKEN,
+  and a line with `tests run: 0` is never a kill; always grep the full log for it). Harness: `lattice_schema::entities::*` is imported once, in the harness —
+  a test that glob-imports it too makes the harness's look unused to clippy.
+  Next: T-410 (design approved), then T-405, T-401, T-407.

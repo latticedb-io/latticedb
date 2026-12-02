@@ -16,6 +16,7 @@ pub mod crypto;
 pub mod frame;
 pub mod handshake;
 pub mod reads;
+pub mod schema;
 pub mod scram;
 pub mod secrets;
 pub mod session;

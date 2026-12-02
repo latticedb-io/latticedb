@@ -1182,6 +1182,57 @@ fn a_resume_redelivers_what_was_held_for_credit_when_the_connection_died() {
     handle.shutdown().expect("kernel back");
 }
 
+/// §5: a resume rewinds a watch to what the connection sent — and a watch
+/// that sent nothing to where it was subscribed from: the unit held for it
+/// comes, whole, and nothing from before its subscription does.
+#[test]
+fn a_watch_that_sent_nothing_resumes_from_its_start() {
+    let fx = database("resume-nothing-sent");
+    let tune = Tune {
+        credit_frames: 3,
+        ..Tune::default()
+    };
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
+    let caps = PIPELINE | WATCH | RESUME_CAP;
+    let mut b = Session::connect_uds(&fx, &tune, 1);
+    let project = node_of(&b.create("project", None));
+    let mut a = Session::connect_cap(&fx, &tune, 2, caps);
+    // The window is pinned here: the client renews by hand.
+    a.auto_renew = false;
+    let sub = decode(&a.request(FrameType::WatchSub, TlvMap::new()));
+    let watch = sub.get_u64(WATCH_ID).expect("watch id");
+    // READY granted 3 frames and the ACK spent one; two PINGs spend the
+    // rest, so nothing of the next unit can leave the connection.
+    for _ in 0..2 {
+        let pong = a.request(FrameType::Ping, tlv(&[(NONCE, u64le(1))]));
+        assert_eq!(pong.frame_type, FrameType::Pong);
+    }
+    let task = node_of(&b.create("task", Some(project)));
+    assert!(
+        a.conn.recv_within(Duration::from_millis(300)).is_none(),
+        "no credit: the unit is held, and nothing of it is sent"
+    );
+    let token = a.crash();
+    settle();
+
+    let mut a2 = match reconnect(&fx, &token, 2) {
+        Reconnect::Attached(session) => session,
+        Reconnect::Expired { error, .. } => panic!("{}", describe(&error)),
+    };
+    let again = unit_events(&mut a2, watch);
+    assert_eq!(
+        again.len(),
+        1,
+        "the unit held for it, and no other: {again:?}"
+    );
+    assert!(
+        again[0].1.iter().all(|(_, node, _)| *node == task),
+        "from where it was subscribed — nothing of the project before it: {:?}",
+        again[0]
+    );
+    handle.shutdown().expect("kernel back");
+}
+
 /// §5: an explicit txn open at the crash is reattached by the token — it
 /// still holds the database's one txn — and commits as one LSN range.
 #[test]

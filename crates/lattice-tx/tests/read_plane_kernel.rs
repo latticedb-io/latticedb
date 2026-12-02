@@ -486,3 +486,72 @@ fn a_watch_on_an_uncovered_subtree_is_refused_by_name_and_journaled() {
     );
     kernel.close().expect("close");
 }
+
+/// SPEC-02 §8, WPT-8.5 (the kernel's half): a dry run says what the commit
+/// would — including the refusals the catalog cannot see, the kernel's
+/// live-reference checks. Before T-409 `schema_plan` ran the catalog's plan
+/// alone, so `DropGraph` on a graph with live nodes planned "accepted" and
+/// the commit refused it (ED-64).
+#[test]
+fn a_dry_run_says_what_the_commit_would() {
+    let (_dir, mut kernel, project) = a_kernel("dry-run");
+    let live = match kernel.execute(
+        0,
+        &subject(),
+        &Command::CreateNode {
+            graph: key("pm"),
+            node_type: key("task"),
+            parent: Some(project),
+            attrs: Vec::new(),
+        },
+    ) {
+        Ok(lattice_tx::Reply::Created(node)) => node,
+        other => panic!("{other:?}"),
+    };
+    let ops = vec![
+        SchemaOp::CreateGraph(GraphSchema {
+            key: key("hr"),
+            display_name: "HR".into(),
+            created_at_us: 0,
+        }),
+        SchemaOp::DropGraph { key: key("pm") },
+    ];
+    let plan = kernel.schema_plan(&ops);
+    assert_eq!(plan.len(), 2);
+    assert!(plan[0].accepted, "the catalog takes the new graph");
+    assert!(!plan[1].accepted, "the kernel refuses the live graph");
+    let r13 = plan[1].r13.as_ref().expect("the rule");
+    assert_eq!(r13.rule, "R13_IN_USE");
+    assert!(r13.path.contains("live nodes"), "{}", r13.path);
+    // The commit says the same, in the kernel error's shape.
+    let err = kernel
+        .execute(0, &subject(), &Command::SchemaTxn { ops })
+        .expect_err("refused");
+    assert_eq!(err.code, lattice_tx::codes::R13_IN_USE);
+    assert_eq!(err.hint, r13.path);
+    assert!(err.detail.starts_with("op[1]"), "{}", err.detail);
+    assert_eq!(
+        kernel.state().schema.catalog.graphs.len(),
+        1,
+        "nothing applied"
+    );
+    // A default that does not conform to its attribute (DEC-06, R6) is a
+    // dry-run refusal too.
+    let bad_default = vec![SchemaOp::CreateAttribute(AttributeDef {
+        key: key("when"),
+        attr_type: AttrType::Scalar(ScalarType::I64),
+        required: false,
+        default: Some(Value::str("soon").expect("string")),
+        codec_override: None,
+        monotonicity: Monotonicity::None,
+        write_scope: None,
+    })];
+    let plan = kernel.schema_plan(&bad_default);
+    assert!(!plan[0].accepted, "{plan:?}");
+    assert_eq!(
+        plan[0].r13.as_ref().map(|r| r.rule),
+        Some("R6_INVALID_DEFAULT")
+    );
+    let _ = live;
+    kernel.close().expect("close");
+}

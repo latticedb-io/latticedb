@@ -197,6 +197,12 @@ Validation happens **at the sequencing point** — replay then reproduces validi
 (per-node fact order preserved in the journal). Derived recomputation is order-insensitive
 (confluence), so concurrent writers only affect throughput, never semantics.
 
+The schema plane rides the same spine (SPEC-02 §12.33): a `SCHEMA_TXN` is a `Δstruct`
+whose ops arrive as typed entries — validated whole, applied whole or not at all. A
+`SCHEMA_PLAN` is the same validation with no sequencing: the catalog's plan and the
+kernel's own checks (R6, R13) fold into one verdict an op, and nothing is journaled but
+a denial. The schema-file DSL is the CLI's, compiled client-side (SQ-70).
+
 ### 5.2 Read path
 
 Session → read epoch marker → lock-free access: structural arrays + columnar parts.

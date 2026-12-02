@@ -239,6 +239,26 @@ no grant at all is `FORBIDDEN`); and the server's ownership of the cursors' life
 `forget_cursors(session)` when a session ends, `gc_cursors()` past the idle TTL (§8's
 "server-side GC" was never swept before T-406).
 
+**[S] The schema plane over the wire** (SPEC-02 §7, §12.33; T-409): `SCHEMA_PLAN` and
+`SCHEMA_TXN` carry ops as typed entries — `kind` (SPEC-01 §16's registry order, `0..=30`)
+and the op's fields; a field number has ONE meaning whatever op it sits on
+(`0x0200–0x0244`), and every choice is a token the catalog's tables carry by name. The
+write side mirrors the read side: an attribute's `type` is the string `read::type_name`
+writes. Strict by name — a field the kind does not read, a missing one, a token outside
+its set: `INVALID_KEY` naming the op, the field and what is wrong. `LINK`'s GUARD
+parameters are `0x0035`/`0x0036` (required on a GUARD edge) and `0x0037`/`0x0038`
+(optional); on any other edge kind the kernel refuses them `INVALID_KIND_PARAMS`.
+
+**[S] A dry run says what the commit would** (SPEC-02 §12.33; ED-64): it runs the
+catalog's plan *and* the kernel's own checks — `EngineState::fold_kernel_refusals`: a live
+reference (R13), a declared default that does not conform (R6) — so an op it accepts
+commits, and one it refuses is refused by the commit with the same `rule` and `path`.
+`Kernel::schema_plan_as(subject, ops)` authorizes as a `SCHEMA_TXN` does (administer; a
+denial is journaled) and writes nothing: the epoch it answers is unchanged.
+
+**[S] The schema-file DSL is not a wire format** (SQ-70, the owner 2026-12-02): the CLI
+compiles the file client-side into typed ops and shows its errors locally.
+
 **[D] A fetch is pull-shaped** (SPEC-02 §6, §12.13 b, §12.32 g): the listener asks the
 kernel for one frame's worth at a time, each page's byte bound the least of the frame
 clamp, what the fetch has left and the credit's bytes — the kernel's byte estimate is at
@@ -634,4 +654,8 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-319 listener | a watch on a subtree was registered without a grant check | §12.18 b: an uncovered root is `FORBIDDEN` by name — delivery was filtered, the refusal was missing | `Kernel::authorize_watch`, journaled (ED-60) |
 | T-406 arrow | edge kinds named by the byte's index into the registry list | the engine's kind bytes are 1-based (`AND = 1`): every name was one off | `edge_kind_name`: `EDGE_KINDS[kind - 1]`, pinned by a test |
 | T-406 listener | a fetch read one page ahead into a pending frame; a CANCEL dropped it and the cursor had moved past rows the client never saw | a page must be sized to the credit there is, before it is made | the pull loop bounds each page by the credit's bytes (MODEL §5) |
+| T-409 kernel | a dry run ran the catalog's plan alone | an op with a live reference (R13) or a non-conforming default (R6) was accepted by the plan and refused by the commit — the dry run did not say what the commit would | `fold_kernel_refusals` folds the kernel's checks into the plan's rows (ED-64, SPEC-02 §12.33) |
+| T-409 listener | every `LINK` built without its GUARD parameters | the kernel refused each GUARD link `INVALID_KIND_PARAMS` — over the wire no guard edge could be made at all, not one without parameters (ED-57's first wording) | four tags `0x0035–0x0038` decoded into `Command::Link {guard}` |
+| T-409 mutations | three mutants (M22, M22b, M26) counted as killed while failing to compile | a compile failure is not a kill: no test ran, so three of §5's resume behaviors were uncovered — and one truly was (a watch that sent nothing) | re-pointed, a test written (ED-65); the script reports `BROKEN`, never `killed`, when no test ran |
+| T-409 spec draft | DEC-33's field table written from memory: choices as `u8` codes, `form` as a `u16` | the codec carries a choice as its token (`dense`, `finalizing`, `by_state`…) and `form` as a `u64` index; `created_at_us`/`age_us` are the only wide scalars beside the counts | the table re-derived from the codec before the entry landed — a name is not a definition (AGENTS rule 11) |
 | T-314 kernel | cursors were removed only by a fetch of their own session: a session that ended with cursors open kept them forever | §8: "idle cursor TTL 60 s, server-side GC" | `forget_cursors` at session end, `gc_cursors` past the TTL |

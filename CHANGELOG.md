@@ -317,6 +317,33 @@ and, where a contract decision is involved, its DEC.
   Tests: `latticedb` reads, 15 (WPT-8.1–8.4, 6.1, 5.5, 7.1 live); `lattice-tx`
   read_plane_kernel, 5; `lattice-wire` arrow_payload 8, reads_wpt8 3, and
   the codec's unit tests; 119 mutations killed in all.
+- **T-409, the rest of the write plane** (SPEC-02 §7, §12.33): the schema plane
+  crosses the wire. `SCHEMA_PLAN` and `SCHEMA_TXN` carry every schema op as a
+  typed entry — 31 kinds, 69 fields with one meaning each — strict by name; an
+  attribute's type and every token are the names the read side writes. A dry run
+  answers an op a row — accepted, or the refusal's rule and live reference —
+  beside the unchanged schema epoch, and says what the commit would: the
+  kernel's own checks are folded in (ED-64). `LINK` carries a GUARD edge's
+  parameters (ED-57). The schema-file DSL stays the CLI's, compiled client-side.
+  **New wire tags:** the schema envelope `0x0120–0x0128`, op fields
+  `0x0200–0x0244`, `LINK`'s guard parameters `0x0035–0x0038` (DEC-33).
+  **New host parameters:** none.
+  Tests: `lattice-wire` schema_ops 5 and the registry golden 7; `latticedb`
+  schema_plane 3 (WPT-8.5 and SQ-61 live); `lattice-tx` read_plane_kernel 6; `latticedb` serve, one more (a watch that
+  sent nothing resumes from where it was subscribed).
+  132 mutations killed in all, each by a test that ran.
+- **`LINK`'s GUARD parameters did not cross the wire** (ED-57): every LINK was
+  built without them, so the kernel refused each GUARD link and no guard edge
+  could be made over a socket. Four tags beside `aux` carry them now; on any
+  other edge kind the kernel refuses them.
+- **A dry run missed the kernel's own refusals** (ED-64): it ran the catalog's
+  plan alone, so an op with a live reference was accepted by the plan and
+  refused by the commit. The dry run folds the kernel's checks.
+- **Three mutations were false kills** (ED-65): their anchors had gone stale
+  under T-406 and T-409, so they failed to compile and were counted as
+  killed. Repaired; one of them then survived until a test covered a watch
+  that sent nothing resuming from where it was subscribed (§5). The mutation
+  script now reports a mutant no test ran against as broken, not killed.
 - **`LINK`'s `aux` was read as a `u64`** (ED-58): the spec's `u32` read as
   0, silently. It is read as the `u32` it is, and a wrong width is
   `INVALID_KEY`.

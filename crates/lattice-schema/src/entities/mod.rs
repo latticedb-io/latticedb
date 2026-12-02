@@ -653,3 +653,141 @@ impl PredicateForm {
         }
     }
 }
+
+/// The other way: the token back to its value (SPEC-02 §12.33). `None` for
+/// anything else — the caller names what it got.
+impl ModelClass {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "finalizing" => Some(Self::Finalizing),
+            "endless" => Some(Self::Endless),
+            _ => None,
+        }
+    }
+}
+
+impl SetKind {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "scalar" => Some(Self::ScalarSet),
+            "table" => Some(Self::TableSet),
+            _ => None,
+        }
+    }
+}
+
+impl Density {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "dense" => Some(Self::Dense),
+            "sparse" => Some(Self::Sparse),
+            _ => None,
+        }
+    }
+}
+
+impl AxisKind {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "ordinal" => Some(Self::Ordinal),
+            "temporal" => Some(Self::Temporal),
+            _ => None,
+        }
+    }
+}
+
+impl Monotonicity {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "none" => Some(Self::None),
+            "increasing" => Some(Self::Increasing),
+            "decreasing" => Some(Self::Decreasing),
+            _ => None,
+        }
+    }
+}
+
+impl ActorClass {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "human" => Some(Self::Human),
+            "agent" => Some(Self::Agent),
+            "system" => Some(Self::System),
+            "timer" => Some(Self::Timer),
+            "guard" => Some(Self::Guard),
+            _ => None,
+        }
+    }
+}
+
+impl Scope {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "read_subtree" => Some(Self::ReadSubtree),
+            "write_structure" => Some(Self::WriteStructure),
+            "write_attribute" => Some(Self::WriteAttribute),
+            "invoke_action" => Some(Self::InvokeAction),
+            "administer" => Some(Self::Administer),
+            _ => None,
+        }
+    }
+}
+
+impl CmpOp {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "eq" => Some(Self::Eq),
+            "ne" => Some(Self::Ne),
+            "gt" => Some(Self::Gt),
+            "gte" => Some(Self::Gte),
+            "lt" => Some(Self::Lt),
+            "lte" => Some(Self::Lte),
+            _ => None,
+        }
+    }
+}
+
+impl Effect {
+    /// The effect's kind by its name; `spawn` then needs `instance_of`.
+    pub fn parse(name: &str, instance_of: Option<Key>) -> Option<Self> {
+        match (name, instance_of) {
+            ("spawn", Some(instance_of)) => Some(Self::Spawn { instance_of }),
+            ("select_branch", None) => Some(Self::SelectBranch),
+            ("cancel_siblings", None) => Some(Self::CancelSiblings),
+            _ => None,
+        }
+    }
+}
+
+impl IndexKind {
+    /// The kind by its name and the key it is declared on.
+    pub fn parse(name: &str, on: Key) -> Option<Self> {
+        match name {
+            "by_state" => Some(Self::ByState { type_key: on }),
+            "attr_presence" => Some(Self::AttrPresence { attr: on }),
+            "set_presence" => Some(Self::SetPresence { set_key: on }),
+            _ => None,
+        }
+    }
+}
+
+impl PredicateForm {
+    /// The form's number, in declaration order (SPEC-02 §12.33).
+    pub fn index(&self) -> u16 {
+        match self {
+            Self::AttrCmp { .. } => 0,
+            Self::AttrPresent { .. } => 1,
+            Self::CellCountGte { .. } => 2,
+            Self::CellFieldCountGte { .. } => 3,
+            Self::LatestCmp { .. } => 4,
+            Self::EpochGte { .. } => 5,
+            Self::ChildrenState { .. } => 6,
+            Self::SetMember { .. } => 7,
+            Self::StrEq { .. } => 8,
+            Self::StrPrefix { .. } => 9,
+        }
+    }
+
+    /// How many forms the registry holds.
+    pub const COUNT: u16 = 10;
+}

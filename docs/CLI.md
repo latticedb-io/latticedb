@@ -141,6 +141,11 @@ file resolve against the catalog **as the file builds it**: a predicate may
 name an attribute the line above declared. A file is read from `-` (stdin) or
 a path.
 
+The file is the CLI's own format: `schema plan` and `schema apply` compile it locally
+into typed ops (SPEC-01 §16's registry — what `SCHEMA_PLAN`/`SCHEMA_TXN` carry,
+SPEC-02 §12.33) and show a file's errors locally. The file itself never crosses a wire
+(SQ-70).
+
 ```text
 graph create pm "Project management"
 key-type create ordinal dense ordinal

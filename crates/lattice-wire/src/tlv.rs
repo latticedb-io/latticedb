@@ -156,6 +156,18 @@ impl TlvMap {
         Ok(map)
     }
 
+    /// Every tag the map holds, in order.
+    pub fn keys(&self) -> Vec<u16> {
+        self.values.keys().copied().collect()
+    }
+
+    /// Every tag-value of `other` that this map does not hold.
+    pub fn extend(&mut self, other: TlvMap) {
+        for (tag, value) in other.values {
+            self.values.entry(tag).or_insert(value);
+        }
+    }
+
     /// Requests MUST carry request_id (tag 0x0001) — decode + validate.
     pub fn decode_request(data: &[u8]) -> Result<Self, TlvError> {
         let map = Self::decode(data)?;

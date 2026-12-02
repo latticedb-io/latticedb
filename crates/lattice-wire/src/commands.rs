@@ -812,3 +812,71 @@ mod column_tests {
         assert!(err.hint.contains("node"));
     }
 }
+
+/// `LINK`'s GUARD parameters (SPEC-01 §19 DEC-13; SPEC-02 §12.33): on a
+/// GUARD edge `sigma` and `tau` are required and the others optional; on
+/// any other kind the kernel refuses them (`INVALID_KIND_PARAMS`).
+pub mod link_tags {
+    /// `string` — the source state that arms the guard (σ).
+    pub const GUARD_SIGMA: u16 = 0x0035;
+    /// `string` — the transition the guard fires on the target (τ).
+    pub const GUARD_TAU: u16 = 0x0036;
+    /// `u64` — the lag from arming, milliseconds.
+    pub const GUARD_LAG_MS: u16 = 0x0037;
+    /// `string` — a rule on the source the guard also requires.
+    pub const GUARD_PREDICATE: u16 = 0x0038;
+}
+
+/// The GUARD parameters a `LINK` carries, `None` when it carries none.
+pub fn decode_guard(
+    t: &TlvMap,
+) -> Result<Option<lattice_engine::algebra::GuardParams>, CommandError> {
+    use lattice_engine::algebra::GuardParams;
+    let has_any = [
+        link_tags::GUARD_SIGMA,
+        link_tags::GUARD_TAU,
+        link_tags::GUARD_LAG_MS,
+        link_tags::GUARD_PREDICATE,
+    ]
+    .iter()
+    .any(|tag| t.get(*tag).is_some());
+    if !has_any {
+        return Ok(None);
+    }
+    let bad = |what: &str, detail: &str| CommandError {
+        code: codes::INVALID_KEY,
+        hint: format!("LINK: guard {what}"),
+        detail: detail.to_string(),
+    };
+    let key_of = |tag: u16, what: &'static str| -> Result<Key, CommandError> {
+        let text = std::str::from_utf8(
+            t.get(tag)
+                .ok_or_else(|| bad(what, "is required on a GUARD edge"))?,
+        )
+        .map_err(|_| bad(what, "is not utf8"))?;
+        Key::parse(text).map_err(|e| bad(what, &format!("{text:?} is not a key: {e}")))
+    };
+    let sigma = key_of(link_tags::GUARD_SIGMA, "sigma")?;
+    let tau = key_of(link_tags::GUARD_TAU, "tau")?;
+    let lag_ms = match t.get_u64(link_tags::GUARD_LAG_MS) {
+        None => None,
+        Some(lag) if t.get(link_tags::GUARD_LAG_MS).is_some_and(|b| b.len() == 8) => Some(lag),
+        Some(_) => return Err(bad("lag_ms", "is 8 bytes, little-endian")),
+    };
+    let predicate = match t.get(link_tags::GUARD_PREDICATE) {
+        None => None,
+        Some(bytes) => {
+            let text = std::str::from_utf8(bytes).map_err(|_| bad("predicate", "is not utf8"))?;
+            Some(
+                Key::parse(text)
+                    .map_err(|e| bad("predicate", &format!("{text:?} is not a key: {e}")))?,
+            )
+        }
+    };
+    Ok(Some(GuardParams {
+        sigma,
+        tau,
+        lag_ms,
+        predicate,
+    }))
+}

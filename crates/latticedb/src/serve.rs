@@ -309,6 +309,10 @@ impl ServeHandle {
 /// first frame the allowance it resolved (§12.13 b).
 type ReadAnswer = Result<(ReadReply, Option<Budget>), Vec<u8>>;
 
+/// A dry run's answer from the kernel thread: each op's outcome, and the
+/// schema epoch the catalog stands at (§12.33).
+type PlanAnswer = Result<(Vec<lattice_schema::txn::OpResult>, u64), Vec<u8>>;
+
 /// One served database's line to its kernel thread.
 struct Db {
     key: String,
@@ -400,6 +404,14 @@ enum Request {
         read: ReadOp,
         options: Options,
         reply: SyncSender<ReadAnswer>,
+    },
+    /// A dry run (§12.33): the kernel thread checks `administer` as a schema
+    /// txn would and plans the ops; the reply is each op's outcome and the
+    /// schema epoch the catalog stands at.
+    SchemaPlan {
+        session: u64,
+        ops: Vec<lattice_schema::txn::SchemaOp>,
+        reply: SyncSender<PlanAnswer>,
     },
     /// CANCEL names a request of a session (§5): the session's connection
     /// is flagged and woken; the secret proves the caller may.
@@ -2209,6 +2221,45 @@ fn session_body(
                     Err(e) => Frame::new(FrameType::Error, error_from(request_id, &e)),
                 }
             }
+            // The dry run (§12.33): planned on the kernel thread, answered
+            // op by op beside the unchanged schema epoch.
+            FrameType::SchemaPlan => {
+                let ops = match decode_ops(tlv.as_ref()) {
+                    Ok(ops) => ops,
+                    Err(e) => {
+                        let _ = refuse(
+                            stream,
+                            request_id,
+                            &KernelError::new(e.code, &e.hint, &e.detail),
+                        );
+                        continue;
+                    }
+                };
+                let (tx, rx) = sync_channel(1);
+                if line
+                    .db
+                    .requests
+                    .send(Request::SchemaPlan {
+                        session: line.session,
+                        ops,
+                        reply: tx,
+                    })
+                    .is_err()
+                {
+                    return Err("the kernel thread is gone".into());
+                }
+                match rx.recv() {
+                    Ok(Ok((results, epoch))) => {
+                        let mut t =
+                            TlvMap::decode(&lattice_wire::schema::plan_payload(&results, epoch))
+                                .map_err(|e| format!("SCHEMA_PLAN's reply: {e}"))?;
+                        t.put_u64(REQUEST_ID, request_id);
+                        Frame::new(FrameType::Ack, t.encode())
+                    }
+                    Ok(Err(payload)) => Frame::new(FrameType::Error, payload),
+                    Err(_) => return Err("no reply to the dry run".into()),
+                }
+            }
             FrameType::WatchSub => {
                 let kinds = tlv.as_ref().and_then(|t| t.get_u64(KINDS)).unwrap_or(0);
                 let min_epoch = tlv
@@ -2287,6 +2338,7 @@ fn is_write(ft: FrameType) -> bool {
         ft,
         FrameType::RowAppend
             | FrameType::CellsAppend
+            | FrameType::SchemaTxn
             | FrameType::CreateNode
             | FrameType::DeleteNode
             | FrameType::Link
@@ -2652,6 +2704,18 @@ struct Pull {
     pending: Option<Frame>,
 }
 
+/// The ops a `SCHEMA_PLAN` frame carries, or the refusal naming what is
+/// wrong with them.
+fn decode_ops(tlv: Option<&TlvMap>) -> Result<Vec<lattice_schema::txn::SchemaOp>, KernelError> {
+    let bad = |hint: &str, detail: &str| KernelError::new(codes::INVALID_KEY, hint, detail);
+    let t = tlv.ok_or_else(|| bad("SCHEMA_PLAN", "the payload does not decode"))?;
+    let bytes = t
+        .get(lattice_wire::schema::schema_tags::OPS)
+        .ok_or_else(|| bad("SCHEMA_PLAN", "an ops list (tag 0x0120)"))?;
+    lattice_wire::schema::decode_ops(bytes)
+        .map_err(|e| KernelError::new(e.code, &e.hint, &e.detail))
+}
+
 /// A read frame: one request, its frames (SPEC-02 §8). `pulls` is where a
 /// `CURSOR_FETCH` goes — it is answered frame by frame as credit allows.
 #[allow(clippy::too_many_arguments)]
@@ -2994,8 +3058,6 @@ fn is_read(ft: FrameType) -> bool {
             | FrameType::CursorOpen
             | FrameType::CursorClose
             | FrameType::CursorFetch
-            | FrameType::SchemaPlan
-            | FrameType::SchemaTxn
     )
 }
 
@@ -3444,6 +3506,27 @@ fn kernel_thread(
                 };
                 let _ = reply.send(answer);
             }
+            Request::SchemaPlan {
+                session,
+                ops,
+                reply,
+            } => {
+                let answer = match sessions.get(&session) {
+                    None => Err(error_payload(
+                        0,
+                        codes::NOT_FOUND,
+                        "SCHEMA_PLAN",
+                        "the session is gone",
+                    )),
+                    Some(state) => {
+                        let subject = state.subject.clone();
+                        kernel
+                            .schema_plan_as(&subject, &ops)
+                            .map_err(|e| error_payload(0, e.code, &e.hint, &e.detail))
+                    }
+                };
+                let _ = reply.send(answer);
+            }
             Request::Cancel {
                 session,
                 secret,
@@ -3742,6 +3825,10 @@ fn ack_payload(request_id: u64, reply: &Reply) -> Vec<u8> {
             t.put(NODE, node.0.to_le_bytes().to_vec());
             t.put_str(STATE, to.as_str());
         }
+        // The schema epoch a schema txn brought (§12.33).
+        Reply::Schema { epoch } => {
+            t.put_u64(lattice_wire::schema::schema_tags::SCHEMA_EPOCH, *epoch);
+        }
         _ => {}
     }
     t.encode()
@@ -3806,12 +3893,16 @@ fn decode_command(frame_type: FrameType, payload: &[u8]) -> Result<Command, Kern
                     .map(u32::from_le_bytes)
                     .map_err(|_| invalid("LINK", "aux is a u32 (4 bytes LE)"))?,
             };
+            // A GUARD's parameters ride beside `aux` (§12.33); the kernel
+            // says what kind may carry them.
+            let guard = lattice_wire::commands::decode_guard(&t)
+                .map_err(|e| invalid(&e.hint, &e.detail))?;
             Command::Link {
                 src: node(wire::SRC)?,
                 dst: node(wire::DST)?,
                 kind,
                 aux,
-                guard: None,
+                guard,
             }
         }
         FrameType::Unlink => Command::Unlink {
@@ -3868,6 +3959,14 @@ fn decode_command(frame_type: FrameType, payload: &[u8]) -> Result<Command, Kern
                 payload: None,
             }
         }
+        // The schema plane (§12.33): the ops as the wire carries them.
+        FrameType::SchemaTxn => Command::SchemaTxn {
+            ops: lattice_wire::schema::decode_ops(
+                t.get(lattice_wire::schema::schema_tags::OPS)
+                    .ok_or_else(|| invalid("SCHEMA_TXN", "an ops list (tag 0x0120)"))?,
+            )
+            .map_err(|e| invalid(&e.hint, &e.detail))?,
+        },
         FrameType::Grant | FrameType::Revoke => {
             let subject = text(wire::GRANT_SUBJECT);
             if subject.is_empty() {

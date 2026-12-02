@@ -1207,6 +1207,56 @@ fn scalar_name(t: &ScalarType) -> String {
     }
 }
 
+/// The element type a name names — the inverse of [`elem_name`] (SPEC-02
+/// §12.33: the write side takes what the read side writes).
+pub fn parse_elem_name(name: &str) -> Option<ElemType> {
+    if let Some(key) = name.strip_prefix("enum:") {
+        return Key::parse(key).ok().map(ElemType::Enum);
+    }
+    parse_scalar_name(name).map(ElemType::Scalar)
+}
+
+/// The scalar type a name names.
+pub fn parse_scalar_name(name: &str) -> Option<ScalarType> {
+    let named = match name {
+        "bool" => ScalarType::Bool,
+        "i64" => ScalarType::I64,
+        "f64" => ScalarType::F64,
+        "string" => ScalarType::String,
+        "bytes" => ScalarType::Bytes,
+        "timestamp" => ScalarType::Timestamp,
+        "duration" => ScalarType::Duration,
+        "node_ref" => ScalarType::NodeRef,
+        other => {
+            let inner = other.strip_prefix("decimal(")?.strip_suffix(')')?;
+            let (precision, scale) = inner.split_once(',')?;
+            return Some(ScalarType::Decimal {
+                precision: precision.parse().ok()?,
+                scale: scale.parse().ok()?,
+            });
+        }
+    };
+    Some(named)
+}
+
+/// The attribute type a name names — the inverse of [`type_name`] (SPEC-02
+/// §12.33: an attribute is written with the string it is read with).
+pub fn parse_attr_type(name: &str) -> Option<AttrType> {
+    if let Some(key) = name.strip_prefix("enum:") {
+        return Key::parse(key).ok().map(AttrType::Enum);
+    }
+    if let Some(key) = name.strip_prefix("record:") {
+        return Key::parse(key).ok().map(AttrType::Record);
+    }
+    if let Some(inner) = name
+        .strip_prefix("vector<")
+        .and_then(|n| n.strip_suffix('>'))
+    {
+        return parse_elem_name(inner).map(|elem| AttrType::Vector { elem });
+    }
+    parse_scalar_name(name).map(AttrType::Scalar)
+}
+
 /// A human-readable name for an attribute's value type (schema identity).
 pub fn type_name(ty: &AttrType) -> String {
     let scalar = |t: &ScalarType| match t {

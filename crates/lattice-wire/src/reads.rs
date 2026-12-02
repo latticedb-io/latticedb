@@ -446,8 +446,8 @@ fn kernel(tlv: &TlvMap) -> Result<Option<Kernel>, CommandError> {
     }))
 }
 
-/// Decode one read frame. `SCHEMA_PLAN` and `SCHEMA_TXN` are the schema
-/// plane's (their op encoding is its own decision) and are refused here.
+/// Decode one read frame. The schema plane's frames (`SCHEMA_PLAN`,
+/// `SCHEMA_TXN`) are not reads: §12.33's codec carries them.
 pub fn decode_read(frame_type: FrameType, tlv: &TlvMap) -> Result<ReadRequest, CommandError> {
     use lattice_tx::read::{KeyScope, Selector};
     if tlv.get(read_tags::ORDER).is_some() {
@@ -612,14 +612,6 @@ pub fn decode_read(frame_type: FrameType, tlv: &TlvMap) -> Result<ReadRequest, C
                     kernel: kernel(tlv)?,
                 },
                 options: Options::Open { window },
-            });
-        }
-        FrameType::SchemaPlan | FrameType::SchemaTxn => {
-            return Err(CommandError {
-                code: codes::CAPABILITY_MISMATCH,
-                hint: "SCHEMA_PLAN and SCHEMA_TXN over the wire are not carried yet".into(),
-                detail: "the schema plane's op encoding is its own decision (SPEC-02 §12.23)"
-                    .into(),
             });
         }
         _ => {
@@ -1281,11 +1273,8 @@ mod tests {
         );
         refused(FrameType::CursorFetch, &[], "cursor_id is required");
 
-        // The schema plane is not carried yet: by name, not by silence.
-        let err = decode(FrameType::SchemaPlan, &[]).expect_err("not carried");
-        assert_eq!(err.code, codes::CAPABILITY_MISMATCH);
-        assert!(err.hint.contains("SCHEMA_PLAN"));
-        let err = decode(FrameType::Ping, &[]).expect_err("not a read");
+        // The schema plane's frames are not reads: §12.33's codec carries them.
+        let err = decode(FrameType::SchemaPlan, &[]).expect_err("not a read");
         assert_eq!(err.code, codes::CAPABILITY_MISMATCH);
         assert!(err.hint.contains("read frames"));
     }
