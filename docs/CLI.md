@@ -281,3 +281,30 @@ repeatable flag (`--require`, `--actor`, `--effect`, `--set`, `--lock`,
 Every CLI command opens the database as its writer. A database served by a
 Host process, or held open by another CLI, is refused by name — never read
 through, never written twice.
+
+## The Host process: `latticedb serve`
+
+```
+latticedb serve --host <dir> (--profile <name> | --config <file.toml>) [--database <key>]…
+```
+
+The Host binary (not the CLI) serves a Host directory over the wire (SPEC-02
+§1–§6; ARCHITECTURE §4, §8): every registered database that is present opens
+on its own kernel thread, the listener serves them on the config's UDS socket
+— and TCP address, when `network.listen_tcp` is set — one clock loop per
+database advances journal time on `engine.timer_wheel_tick_ms` (SPEC-03
+§9.12), and SIGINT or SIGTERM stops it cleanly: every kernel closed, the
+socket removed. The CLI refuses a database a served Host holds (above).
+
+- The directory must already be a Host — `latticedb-cli --host <dir>
+  database create <key>` first: a directory with files and no registry is
+  refused, never adopted. The auth files follow: `auth.policy_table_path`,
+  `auth.verifier_path`, `auth.identity_map_path` (SPEC-02 §12.29), each
+  relative to the Host directory unless absolute.
+- `network.listen_uds` is relative to the Host directory; an empty
+  `network.listen_tcp` means no TCP listener (a plaintext TCP listener is
+  admitted only where the policy table says so; TLS is T-402's).
+- A profile whose `network.session_target` is above the threads ceiling
+  (4 096 — SPEC-02 §12.26) is refused at start by name: it needs a session
+  runtime this build does not have.
+- `--database <key>` serves that database only (repeatable).

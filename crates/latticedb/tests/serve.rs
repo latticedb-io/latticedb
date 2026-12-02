@@ -95,6 +95,7 @@ struct Tune {
     session_cap: u32,
     credit_frames: u32,
     keepalive_ms: u64,
+    keepalive_misses: u32,
     max_frame: u64,
     resume_ttl_s: u64,
     /// The listener's microsecond clock — a test moves it by hand.
@@ -107,6 +108,7 @@ impl Default for Tune {
             session_cap: 8,
             credit_frames: 64,
             keepalive_ms: 500,
+            keepalive_misses: 3,
             max_frame: 64 * 1024,
             resume_ttl_s: 300,
             clock: Arc::new(std::sync::atomic::AtomicU64::new(1_000)),
@@ -258,7 +260,7 @@ fn start(fx: &Fixture, tune: Tune, auth: AuthEngine, tcp: bool) -> ServeHandle {
             credit_frames: tune.credit_frames,
             credit_bytes: 1 << 20,
             keepalive_interval_ms: tune.keepalive_ms,
-            keepalive_misses: 3,
+            keepalive_misses: tune.keepalive_misses,
             resume_ttl_s: tune.resume_ttl_s,
             session_cap_per_subject: tune.session_cap,
             queue_bound: 64,
@@ -2568,15 +2570,27 @@ fn a_frame_in_two_parts_survives_a_wake_in_between() {
     // begun frame.
     std::thread::sleep(Duration::from_millis(150));
     a.conn.write(&bytes[3..]);
-    let pong = a.conn.recv().expect("the PING is answered whole");
-    assert_eq!(pong.frame_type, FrameType::Pong, "{}", describe(&pong));
-    assert_eq!(decode(&pong).get_u64(REQUEST_ID), Some(77));
-    let event = a
-        .conn
-        .recv_within(Duration::from_secs(2))
-        .expect("the pushed event, after the reply");
-    assert_eq!(event.frame_type, FrameType::Event, "{}", describe(&event));
-    assert_eq!(decode(&event).get_u64(WATCH_ID), Some(watch));
+    // The PING is answered whole, and the event arrives — in either order:
+    // a wake that lands at the boundary before the half frame was even seen
+    // delivers the event first.
+    let mut pong = None;
+    let mut event = None;
+    let by = Instant::now() + Duration::from_secs(2);
+    while pong.is_none() || event.is_none() {
+        assert!(Instant::now() < by, "the PONG and the EVENT both arrive");
+        let f = a.conn.recv().expect("a frame, the stream in sync");
+        match f.frame_type {
+            FrameType::Pong => {
+                assert_eq!(decode(&f).get_u64(REQUEST_ID), Some(77), "the whole PING");
+                pong = Some(f);
+            }
+            FrameType::Event => {
+                assert_eq!(decode(&f).get_u64(WATCH_ID), Some(watch));
+                event = Some(f);
+            }
+            other => panic!("nothing else: {other:?}"),
+        }
+    }
     handle.shutdown().expect("kernel back");
 }
 
@@ -2605,4 +2619,97 @@ fn a_frame_that_never_completes_ends_the_connection_within_the_budget() {
         "the connection ends, and nothing came before the end"
     );
     handle.shutdown().expect("kernel back");
+}
+
+/// WPT-5.6: a TCP client that goes silent — no BYE, no answer to a PING —
+/// is reclaimed after the keepalive misses: its open txn rolls back, the
+/// planned node never existed, and its place under the session cap is free.
+#[test]
+fn a_silent_tcp_client_is_reclaimed_after_the_keepalive_misses() {
+    let fx = database("dead-client");
+    let tune = Tune {
+        session_cap: 1,
+        keepalive_ms: 40,
+        // The reclaim needs the short interval; the handshake of a loaded
+        // machine needs a budget wider than 40 ms × 3.
+        keepalive_misses: 25,
+        ..Tune::default()
+    };
+    let handle = start(
+        &fx,
+        tune.clone(),
+        scram_engine(&[("alice", "a")], TlsState::Any),
+        true,
+    );
+    let tcp = handle.tcp.expect("a tcp listener");
+    let caps = PIPELINE | WATCH;
+    let connect = |conn: Conn, expected_id: u64| -> Result<Session, Frame> {
+        let mut conn = conn;
+        hello(&mut conn, caps, 64 * 1024);
+        let mut client = ScramClient::new("alice", "a");
+        let mut frames = scram(&mut conn, &mut client);
+        let last = frames.pop().expect("READY or ERROR");
+        match last.frame_type {
+            FrameType::Ready => Ok(Session::from_ready(conn, &decode(&last), expected_id)),
+            _ => Err(last),
+        }
+    };
+
+    // The dead client: authenticated, a txn open, a node planned in it —
+    // then silence. It stays connected and answers nothing.
+    let mut dead = connect(Conn::tcp(tcp), 1).expect("the first client is admitted");
+    assert_eq!(
+        dead.request(FrameType::TxnBegin, TlvMap::new()).frame_type,
+        FrameType::Ack
+    );
+    node_of(&dead.create("project", None));
+
+    // The cap's one place is taken until the keepalive misses add up.
+    let refused = match connect(Conn::tcp(tcp), 2) {
+        Ok(_) => panic!("the cap is full while the dead client holds it"),
+        Err(refused) => refused,
+    };
+    assert_eq!(error_of(&refused).0, codes::LIMIT_EXCEEDED);
+    let by = Instant::now() + Duration::from_secs(10);
+    let mut alive = None;
+    while alive.is_none() {
+        assert!(Instant::now() < by, "the dead client was never reclaimed");
+        match connect(Conn::tcp(tcp), 2) {
+            Ok(session) => alive = Some(session),
+            Err(refused) => {
+                assert_eq!(error_of(&refused).0, codes::LIMIT_EXCEEDED);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    // Reclaimed: its txn is gone — the database's one explicit txn is free —
+    // and the server ended its connection.
+    let mut alive = alive.expect("admitted");
+    assert_eq!(
+        alive.request(FrameType::TxnBegin, TlvMap::new()).frame_type,
+        FrameType::Ack,
+        "the dead client's txn rolled back with its session"
+    );
+    assert_eq!(
+        alive
+            .request(FrameType::TxnRollback, TlvMap::new())
+            .frame_type,
+        FrameType::Ack
+    );
+    // Its connection ends too: nothing but the keepalive PINGs it never
+    // answered came before the end.
+    let mut last = Vec::new();
+    while let Some(f) = dead.conn.recv_within(Duration::from_secs(2)) {
+        assert_eq!(f.frame_type, FrameType::Ping, "{}", describe(&f));
+        last.push(f);
+    }
+    assert!(dead.conn.closes_within(Duration::from_secs(2)));
+    alive.bye();
+    let kernel = handle.shutdown().expect("kernel back");
+    assert_eq!(
+        kernel.state().arrays().len(),
+        0,
+        "the planned node never existed"
+    );
+    assert!(!kernel.in_txn(1), "nothing is held for the dead session");
 }

@@ -128,7 +128,9 @@ pub struct ServeHandle {
     pub uds_path: PathBuf,
     pub tcp: Option<SocketAddr>,
     databases: BTreeMap<String, Arc<Db>>,
-    back: Receiver<(String, Kernel)>,
+    /// Where the kernel threads hand their databases back; a receiver is
+    /// not `Sync`, and the clock loops share the handle.
+    back: Mutex<Receiver<(String, Kernel)>>,
     stopping: Arc<AtomicBool>,
     /// In `serve`'s order: the UDS acceptor, then the TCP one if any.
     acceptors: Vec<JoinHandle<()>>,
@@ -210,7 +212,7 @@ impl ServeHandle {
         }
         let mut back = Vec::with_capacity(count);
         for _ in 0..count {
-            back.push(self.back.recv().map_err(|_| {
+            back.push(locked(&self.back).recv().map_err(|_| {
                 ServeError::Kernel("a kernel thread did not return its database".into())
             })?);
         }
@@ -408,7 +410,7 @@ pub fn serve_many(
         uds_path,
         tcp: tcp_addr,
         databases: shared.databases.clone(),
-        back: back_rx,
+        back: Mutex::new(back_rx),
         stopping,
         acceptors,
         kernel_threads,
@@ -1916,10 +1918,15 @@ fn kernel_thread(
         match req {
             Request::Shutdown => break,
             Request::AdvanceTime { to_us, reply } => {
-                let answer = kernel
-                    .advance_time(0, &Subject::trusted(TIME_SUBJECT), to_us)
-                    .map_err(|e| e.to_string());
-                let _ = reply.send(answer);
+                let answer = kernel.advance_time(0, &Subject::trusted(TIME_SUBJECT), to_us);
+                // A tick that fired deadlines committed a unit like any
+                // other: its events reach the watches now.
+                if let Ok(Reply::Advanced { fired, .. }) = &answer
+                    && !fired.is_empty()
+                {
+                    fan_out(&kernel, &mut sessions);
+                }
+                let _ = reply.send(answer.map_err(|e| e.to_string()));
             }
             Request::Open {
                 subject,

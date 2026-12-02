@@ -142,8 +142,18 @@ and, where a contract decision is involved, its DEC.
   dropped and the rest was read as a new frame. A begun frame now has the
   keepalive budget — interval × misses — to complete and is never cut by a
   tick; past the budget the connection ends.
-  Tests: `latticedb` serve, 32; `lattice-wire` registry_golden, 5; 45
-  mutations killed.
+  Tests: `latticedb` serve, 33; `lattice-wire` registry_golden, 5.
+- **`latticedb serve`** — the Host process (ARCHITECTURE §4, §8; SPEC-02 §10):
+  every registered database on its own kernel thread, the listener over them,
+  the policy table, the secrets file and the identity map loaded from the
+  config's paths (relative to the Host directory), one clock loop per
+  database advancing journal time on the timer wheel's tick (SPEC-03 §9.12),
+  SIGINT or SIGTERM for a clean stop. A profile above the threads ceiling is
+  refused at start (SPEC-02 §12.26). The clock's ticks now reach watches
+  like any committed unit. WPT-5.6: a silent TCP client is reclaimed after
+  the keepalive misses, its open txn rolled back.
+  Tests: `latticedb` host_serve, 5 (two databases, a deadline fires under the
+  served clock, the binary stopped by SIGTERM); 53 mutations killed in all.
 
 ### Changed
 

@@ -260,3 +260,14 @@ no unplanned features. Every test is functional (data/state assertions), never "
   Decisions recorded: SPEC-02 §12.25 (TLS), §12.26 (session targets), §12.27
   (`SCHEMA_READ`), §12.28 (backup, audit export, the pooler's v1); BACKLOG BL-04
   (pooler token, v1.x), BL-05 (Kotlin DSL, v1.x); T-408, T-508 opened.
+
+- **T-319 done to its TLS-free scope (2026-12-01) — review.** `latticedb::host_serve`
+  (`latticedb serve --host <dir> --profile <name>`): registry → one kernel per
+  database, auth files, a clock loop per database, signals; the kernel thread fans
+  events out after a clock tick that fired deadlines (the test found it missing).
+  Tests: host_serve 5 (incl. the binary under SIGTERM), serve 33 (WPT-5.6), 53
+  mutations in all. Tag `t319-listeners`. CI lessons of the day, binding: the whole
+  workspace suite before every push (ED-49's fix broke SFT-8.3 when only the
+  touched test files were run); commit messages through a file (backticks in `-m`
+  ran a shell command and ate a word). Next: T-320 (the WPT pass over live
+  sockets), then the M3 tag, then T-402.

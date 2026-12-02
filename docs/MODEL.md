@@ -483,7 +483,12 @@ checkpoint makes a stream seek again.
   journal, its sequencer, its sessions — and HELLO's key picks one (ARCH §4);
   the policy table and the session cap are the Host's.
 - **[D] The Host clock's call** (`ServeHandle::advance_time`) crosses the
-  database's own queue; journal time moves under the Host's subject `host`.
+  database's own queue; journal time moves under the Host's subject `host`,
+  and a tick that fired deadlines is a committed unit like any other — its
+  events reach the watches at once. `latticedb serve` runs one clock loop per
+  database on `engine.timer_wheel_tick_ms`; SIGINT or SIGTERM stop it
+  cleanly. The Host directory must be a Host before the auth files go into it
+  (the registry's law, §4); their relative paths resolve against it.
 
 ## 9. Words with exactly one meaning
 

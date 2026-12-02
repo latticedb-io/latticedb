@@ -5,7 +5,7 @@
 //! Surface: `config validate <file>` and `config autodetect` (SPEC-02 §10
 //! names the verb form), `--smoke <dir>` / `--verify <dir>` — T-111's M1 exit
 //! smoke; `release` — the release check of `docs/VERSIONING.md` §9, run from
-//! the repository root. The listeners (`serve`) come with T-319.
+//! the repository root; `serve` — the Host over its registry (T-319).
 
 use std::fs;
 use std::path::Path;
@@ -13,6 +13,7 @@ use std::process::ExitCode;
 
 use latticedb::config::autodetect::{DiskClass, HostSpecs, autodetect};
 use latticedb::config::parse_config;
+use latticedb::host_serve;
 use latticedb::release::{self, Stage};
 use latticedb::smoke;
 
@@ -60,6 +61,16 @@ fn main() -> ExitCode {
             }
         },
         ["release", rest @ ..] => release_command(rest),
+        ["serve", rest @ ..] => {
+            let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+            match host_serve::run(&rest) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("serve: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         ["--verify", dir] => match smoke::verify(Path::new(dir)) {
             Ok(last_lsn) => {
                 println!(
@@ -74,7 +85,7 @@ fn main() -> ExitCode {
         },
         _ => {
             println!(
-                "latticedb {} — usage:\n  latticedb config validate <path.toml>   validate a host config (strict)\n  latticedb config autodetect              print a tuned config for this host\n  latticedb --smoke <dir>                   run the M1 exit-criteria workload twice and verify\n  latticedb --verify <dir>                  re-open a smoke database and verify consistency\n  latticedb release [--cut [--push]]        the release check (docs/VERSIONING.md §9): derive the next version, refuse anything else\n      [--stage alpha|beta|rc|stable] [--gates-confirmed] [--verify-tag <v…>]",
+                "latticedb {} — usage:\n  latticedb config validate <path.toml>   validate a host config (strict)\n  latticedb config autodetect              print a tuned config for this host\n  latticedb --smoke <dir>                   run the M1 exit-criteria workload twice and verify\n  latticedb --verify <dir>                  re-open a smoke database and verify consistency\n  latticedb serve --host <dir> --profile <name>   the Host: every registered database, the listeners, the journal clock\n  latticedb release [--cut [--push]]        the release check (docs/VERSIONING.md §9): derive the next version, refuse anything else\n      [--stage alpha|beta|rc|stable] [--gates-confirmed] [--verify-tag <v…>]",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS

@@ -9,6 +9,8 @@ pub mod clock;
 pub mod config;
 /// The Host directory and its database registry (ARCHITECTURE §4).
 pub mod host;
+/// `latticedb serve`: the Host process over its registry.
+pub mod host_serve;
 /// `HostConfig` → `KernelOptions` (SPEC-03 §9.13).
 pub mod kernel_options;
 /// Process logging (ARCHITECTURE §12.1) — the Host owns the subscriber.
