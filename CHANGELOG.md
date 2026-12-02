@@ -344,6 +344,24 @@ and, where a contract decision is involved, its DEC.
   killed. Repaired; one of them then survived until a test covered a watch
   that sent nothing resuming from where it was subscribed (§5). The mutation
   script now reports a mutant no test ran against as broken, not killed.
+- **T-410, an event's references** (SPEC-02 §9, §12.34, DEC-34 and DEC-35;
+  SPEC-04 §6): a watch's `EVENT` carries what it refers to, read where the
+  event is emitted and never looked up afterwards — `state_changed` with the
+  motion and who made it (`from`, `to`, `by_subject`, `actor_class`,
+  `cause`: action | timer | guard | mirror | effect), `attr_updated` with the
+  attribute, `node_added`/`node_removed` with the type and parent,
+  `edge_linked`/`edge_unlinked` with the other endpoint, `action_disabled`
+  with the requirement rules it misses, a deadline's action as the timer's
+  (`actor_class: timer`, `on_deadline`), a guard's firing with the siblings
+  it cancelled. What the emission point does not know is absent — never a
+  default. Replay emits the same references, event for event.
+  **New wire tags:** the event references `0x0180–0x018C` (DEC-35).
+  **New host parameters:** none.
+  Tests: `lattice-tx` event_references 8; `latticedb` event_references 5
+  (MCT-6.1's and MCT-6.2's wire halves); the registry golden 8. 154
+  mutations killed in all, each by a test that ran.
+- **A node spawned by an action had no `node_added`** (ED-67): a guard's
+  spawn raised one, an action's did not. Both do, with the type and parent.
 - **`LINK`'s `aux` was read as a `u64`** (ED-58): the spec's `u32` read as
   0, silently. It is read as the `u32` it is, and a wrong width is
   `INVALID_KEY`.

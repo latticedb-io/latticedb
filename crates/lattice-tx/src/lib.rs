@@ -45,7 +45,7 @@ pub use read::{
     VectorPreview, blockers_of, graph_view, node_view, select_nodes, select_nodes_from,
 };
 pub use records::{Record, RecordData, RecordError, Row};
-pub use state::{EngineState, Event, EventKind, Planned, Subject};
+pub use state::{Cause, EngineState, Event, EventKind, Planned, References, StructKind, Subject};
 
 /// Sort a conflict domain ascending — the ordered-acquisition discipline
 /// that makes concurrent multi-key locking deadlock-free (ARCHITECTURE §8).

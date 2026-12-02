@@ -204,3 +204,15 @@ concurrent subscriptions per session: 16.
 7. **`query` takes the optional `kernel` parameter — DEC (2026-11-29, SPEC-02 §12.14):**
    `latest_per_node` | `top_k` | `aggregate`, additive; `cells_head` is `latest_per_node`.
    Implementation: T-321.
+8. **§6's shapes over the wire — DEC (2026-12-02, architect pair — T-410; SPEC-02 §12.34,
+   DEC-35; the owner's design approvals of 2026-12-01–07).** Additive, nothing removed:
+   `state_changed.cause` gains `mirror` and `effect` (a spawn's initial state, a cancelled
+   sibling); a structure event carries `what` — `node_added` | `node_removed` |
+   `edge_linked` | `edge_unlinked` — with `type`, `parent` (absent for a root) and, for an
+   edge, `other`; `action_fired` gains `cancel_siblings` (a guard's firing) and, for a
+   deadline, `on_deadline` — `deadline_fired` **is** an `action_fired` with
+   `actor_class: timer` (no event kind is added for it: §9's bit 5 stays reserved), whose
+   `transition` is the one that fired in the armed one's place; the armed transition is
+   not in the journal's record and so is not on the wire (SQ-71). A field the gateway
+   does not find on the wire is absent in the shape — never filled by a read (DEC-34).
+   Implementation: T-410.

@@ -530,7 +530,16 @@ checkpoint makes a stream seek again.
   after `e` from the cache, at once — an `e` below the floor is refused. `kinds`
   is a u64 bitmask (`1 << kind`, 0 = every kind); the events of one unit share
   its epoch. `EVENT` carries `{watch_id, epoch, kind, node, transition?,
-  enabled?}`; `delta` is reserved until ED-18/ED-46.
+  enabled?}` and its references (SPEC-02 §12.34, DEC-34 and DEC-35; T-410): flat optional
+  tags `0x0180–0x018C` — `from`/`to`/`by_subject`/`actor_class`/`cause` on a state event,
+  `attr` on an attribute event, `what`/`type`/`parent`/`other` on a structure event,
+  `missing` on a disabling, `on_deadline` on a deadline's action, `cancel_siblings` on a
+  guard's firing. **Pinned where the event is emitted** (the owner's law, DEC-34): what the
+  emission point knows — the unit's own records and the state there — is carried, what it
+  does not know is absent, and a later lookup is never equivalent. A node's initial state
+  carries no cause (it is the creation, which the unit's `node_added` says); an event is a
+  real flip, so a transition disabled from a node's birth is no event. `delta` (`0x0078`)
+  stays reserved, never written.
 - **[S] RESUME (§5, §12.23):** a connection that ends without BYE leaves its
   session resumable by its token for the TTL — its watches, its open txn, its
   place under the cap. The reconnect sends `RESUME {token}` between PARAMS and
@@ -656,6 +665,12 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-406 listener | a fetch read one page ahead into a pending frame; a CANCEL dropped it and the cursor had moved past rows the client never saw | a page must be sized to the credit there is, before it is made | the pull loop bounds each page by the credit's bytes (MODEL §5) |
 | T-409 kernel | a dry run ran the catalog's plan alone | an op with a live reference (R13) or a non-conforming default (R6) was accepted by the plan and refused by the commit — the dry run did not say what the commit would | `fold_kernel_refusals` folds the kernel's checks into the plan's rows (ED-64, SPEC-02 §12.33) |
 | T-409 listener | every `LINK` built without its GUARD parameters | the kernel refused each GUARD link `INVALID_KIND_PARAMS` — over the wire no guard edge could be made at all, not one without parameters (ED-57's first wording) | four tags `0x0035–0x0038` decoded into `Command::Link {guard}` |
+| T-410 kernel | `action_disabled` read as "a transition whose rules do not hold" | an event is a real flip against what the node had (§6): a transition disabled from a node's birth is no event | `missing` is computed at the flip; `a_disabled_transition_names_the_rules_it_misses` says so |
+| T-410 kernel | a node spawned by an action's effect had a state event and no `node_added`; the guard path had both | SPEC-04 §6: `node_added {node, type, parent}` for every creation | emitted at the engine-authored `ADD_VERTEX` record (ED-67) |
+| T-410 kernel | a rewrite of the guard-firing loop dropped the cancelled sibling's action event | DEC-11: the cancellation is one action event naming the transition | restored before merge — `dec_11_a_guard_fired_transition_cancels_siblings_as_derived_state` caught it |
+| T-410 tests | a deadline drawn `open → failed` in a test schema | the catalog ranks states: with that edge `fail` (`running → failed`) goes backward — refused by name | the deadline sits on `running`, beside its alternatives |
+| T-410 tests | MCT-6.2's wire half was believed covered: the kernel filters the feed by grants, and a socket test showed only a refusal | the binding row says zero events from outside a granted subtree across 500 mutations — nothing showed it over a socket, and no mutant pinned the feed's filter | `mct_6_2_wire_a_granted_subtree_hears_nothing_from_outside_it`; M171 |
+| T-410 mutations | a mutant on the engine's reported `to` of a cancelled sibling survived | it equals the state the node is left in, which the emission reads anyway; only `from` is the engine's alone | retired as equivalent; the mutant asks for `from` |
 | T-409 mutations | three mutants (M22, M22b, M26) counted as killed while failing to compile | a compile failure is not a kill: no test ran, so three of §5's resume behaviors were uncovered — and one truly was (a watch that sent nothing) | re-pointed, a test written (ED-65); the script reports `BROKEN`, never `killed`, when no test ran |
 | T-409 spec draft | DEC-33's field table written from memory: choices as `u8` codes, `form` as a `u16` | the codec carries a choice as its token (`dense`, `finalizing`, `by_state`…) and `form` as a `u64` index; `created_at_us`/`age_us` are the only wide scalars beside the counts | the table re-derived from the codec before the entry landed — a name is not a definition (AGENTS rule 11) |
 | T-314 kernel | cursors were removed only by a fetch of their own session: a session that ended with cursors open kept them forever | §8: "idle cursor TTL 60 s, server-side GC" | `forget_cursors` at session end, `gc_cursors` past the TTL |

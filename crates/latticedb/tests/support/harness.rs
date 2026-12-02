@@ -613,6 +613,11 @@ enum Got {
     Idle,
 }
 
+/// SCHEMA_TXN / SCHEMA_PLAN: the ops as a frame's payload (§12.33).
+fn ops_frame(ops: &[SchemaOp]) -> TlvMap {
+    tlv(&[(OPS, lattice_wire::schema::encode_ops(ops))])
+}
+
 fn tlv(pairs: &[(u16, Vec<u8>)]) -> TlvMap {
     let mut t = TlvMap::new();
     for (tag, value) in pairs {
@@ -1298,6 +1303,7 @@ fn scram_with(
 // -- reads (SPEC-02 §8, §12.13, §12.32) -------------------------------------------
 
 /// The read plane's tags a client names.
+const OPS: u16 = 0x0120;
 const R_AT_EPOCH: u16 = 0x0060;
 const R_CURSOR: u16 = 0x0061;
 const R_GRAPH: u16 = 0x0062;

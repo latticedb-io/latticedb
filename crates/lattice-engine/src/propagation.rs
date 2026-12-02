@@ -77,18 +77,35 @@ pub enum Derivation {
         source: NodeId,
         target: NodeId,
         transition: Key,
+        /// The target's motion: the state τ took it from, and to.
+        from: Key,
+        to: Key,
+        /// The author the engine fired as.
+        subject: String,
         /// The firing's spawns (DEC-11): derived state, created here, never
         /// journaled — replay's propagation creates the same ones.
         spawned: Vec<NodeId>,
-        /// The siblings the firing cancelled, with the reasons.
-        cancelled: Vec<(NodeId, String)>,
+        /// The siblings the firing cancelled.
+        cancelled: Vec<Cancelled>,
     },
     /// MIRROR copied the source's state key to the target.
     Mirrored {
         source: NodeId,
         target: NodeId,
         state: Key,
+        /// The state the target left (absent: it was in none the model names).
+        from: Option<Key>,
     },
+}
+
+/// A sibling a firing cancelled: the reason, and its motion when the schema
+/// declares one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cancelled {
+    pub node: NodeId,
+    pub reason: String,
+    pub from: Option<Key>,
+    pub to: Option<Key>,
 }
 
 /// Inverted read-set index: attr_id → transition keys whose requirements
@@ -315,12 +332,15 @@ impl Propagator {
 
     fn mirror_state(&mut self, source: NodeId, target: NodeId) -> Result<(), PropagateError> {
         let src_state_key = self.machine.state_key_of(source)?;
+        // Read before the copy: what the target leaves is known only here.
+        let from = self.machine.state_key_of(target).ok();
         match self.machine.set_state_by_key(target, &src_state_key) {
             Ok(()) => {
                 self.derivations.push(Derivation::Mirrored {
                     source,
                     target,
                     state: src_state_key,
+                    from,
                 });
                 // The mirror motion cascades: target state is now dirty.
                 self.queue.push(Dirty::State(target));
@@ -382,6 +402,9 @@ impl Propagator {
                     source,
                     target,
                     transition: tau.clone(),
+                    from: outcome.from.clone(),
+                    to: outcome.to.clone(),
+                    subject: outcome.record.subject.clone(),
                     spawned: outcome
                         .engine_facts
                         .iter()
@@ -390,7 +413,24 @@ impl Propagator {
                             _ => None,
                         })
                         .collect(),
-                    cancelled: outcome.cancelled.clone(),
+                    cancelled: outcome
+                        .engine_facts
+                        .iter()
+                        .filter_map(|f| match f {
+                            EngineFact::CancelSibling {
+                                node,
+                                reason,
+                                from,
+                                to,
+                            } => Some(Cancelled {
+                                node: *node,
+                                reason: reason.clone(),
+                                from: from.clone(),
+                                to: to.clone(),
+                            }),
+                            _ => None,
+                        })
+                        .collect(),
                 });
                 self.queue.push(Dirty::State(target));
                 Ok(())

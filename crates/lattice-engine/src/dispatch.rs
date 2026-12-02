@@ -89,8 +89,15 @@ pub enum EngineFact {
         parent: NodeId,
         node_type: Key,
     },
-    /// select_branch/cancel_siblings: sibling cancelled with reason.
-    CancelSibling { node: NodeId, reason: String },
+    /// select_branch/cancel_siblings: sibling cancelled with reason — and
+    /// the motion it made when the schema declares one (`None`: none, or
+    /// record-only).
+    CancelSibling {
+        node: NodeId,
+        reason: String,
+        from: Option<Key>,
+        to: Option<Key>,
+    },
 }
 
 /// Outcome of a dispatched action.
@@ -907,6 +914,11 @@ impl Machine {
             }
         }
         for (sibling, reason, motion) in &check.cancels {
+            // The sibling's motion, read where it is made (SPEC-02 §12.34:
+            // an event's references are pinned at emission).
+            let from = motion
+                .as_ref()
+                .and_then(|_| self.state_key_of(*sibling).ok());
             if let Some((_, code)) = motion {
                 self.arrays
                     .set_state(*sibling, *code)
@@ -916,6 +928,8 @@ impl Machine {
             engine_facts.push(EngineFact::CancelSibling {
                 node: *sibling,
                 reason: reason.clone(),
+                from,
+                to: motion.as_ref().map(|(state, _)| state.clone()),
             });
         }
 

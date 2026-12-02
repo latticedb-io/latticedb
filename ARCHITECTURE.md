@@ -197,6 +197,12 @@ Validation happens **at the sequencing point** — replay then reproduces validi
 (per-node fact order preserved in the journal). Derived recomputation is order-insensitive
 (confluence), so concurrent writers only affect throughput, never semantics.
 
+An event carries its references as it is emitted (SPEC-02 §12.34, DEC-34): read there from
+the unit's own records and the state at the emission point — the motion and its author, the
+attribute, a structure event's type and parent, the rules a disabled action misses — never
+looked up afterwards. Events are a projection of the committed unit (P16): nothing of
+theirs is journaled, and replay emits the same ones.
+
 The schema plane rides the same spine (SPEC-02 §12.33): a `SCHEMA_TXN` is a `Δstruct`
 whose ops arrive as typed entries — validated whole, applied whole or not at all. A
 `SCHEMA_PLAN` is the same validation with no sequencing: the catalog's plan and the

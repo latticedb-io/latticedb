@@ -25,6 +25,7 @@ use lattice_core::arrays::GraphArrays;
 use lattice_core::ids::{AttrId, EdgeId, GraphId, KeyIndex, Lsn, NodeId, NodeIdSpace};
 use lattice_core::value::Value;
 use lattice_engine::algebra::{GuardParams, validate_guard_params};
+use lattice_engine::blockers::Blocker;
 use lattice_engine::dispatch::{DispatchError, EngineFact, kinds};
 use lattice_engine::propagation::{Derivation, Propagator};
 use lattice_schema::catalog::Catalog;
@@ -93,6 +94,111 @@ pub enum EventKind {
     Enabled = 4,
 }
 
+/// What moved a node's state — `state_changed`'s cause (SPEC-04 §6; SPEC-02
+/// §12.34).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// An ACTION record a subject's actor invoked.
+    Action,
+    /// An ACTION record the timer authored: a deadline fired.
+    Timer,
+    /// A GUARD fired its τ on the node.
+    Guard,
+    /// A MIRROR copied its source's state to the node.
+    Mirror,
+    /// An action's effect moved the node: a spawn's initial state, a
+    /// cancelled sibling.
+    Effect,
+}
+
+impl Cause {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Action => "action",
+            Self::Timer => "timer",
+            Self::Guard => "guard",
+            Self::Mirror => "mirror",
+            Self::Effect => "effect",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "action" => Some(Self::Action),
+            "timer" => Some(Self::Timer),
+            "guard" => Some(Self::Guard),
+            "mirror" => Some(Self::Mirror),
+            "effect" => Some(Self::Effect),
+            _ => None,
+        }
+    }
+}
+
+/// What a `Struct` event says happened (SPEC-02 §12.34).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StructKind {
+    NodeAdded,
+    NodeRemoved,
+    EdgeLinked,
+    EdgeUnlinked,
+}
+
+impl StructKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NodeAdded => "node_added",
+            Self::NodeRemoved => "node_removed",
+            Self::EdgeLinked => "edge_linked",
+            Self::EdgeUnlinked => "edge_unlinked",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "node_added" => Some(Self::NodeAdded),
+            "node_removed" => Some(Self::NodeRemoved),
+            "edge_linked" => Some(Self::EdgeLinked),
+            "edge_unlinked" => Some(Self::EdgeUnlinked),
+            _ => None,
+        }
+    }
+}
+
+/// The references an event carries — pinned where the event is emitted
+/// (SPEC-02 §12.34, DEC-34): what the emission point knows is carried, and
+/// what it does not know is absent; a later lookup is never equivalent.
+/// References, never values (SPEC-04 §9 (6)).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct References {
+    /// `state_changed`: the state the node left, and the one it entered.
+    pub from: Option<Key>,
+    pub to: Option<Key>,
+    /// Who: the subject of the ACTION record (`by_subject`)…
+    pub subject: Option<String>,
+    /// …and the actor class it acted as.
+    pub actor: Option<ActorClass>,
+    /// `state_changed`: what moved the node. Absent for a node's initial
+    /// state — that is its creation, which the unit's `node_added` says.
+    pub cause: Option<Cause>,
+    /// `attr_updated`: the attribute.
+    pub attr: Option<Key>,
+    /// The node's type key.
+    pub node_type: Option<Key>,
+    /// `node_added`/`node_removed`: the parent (absent for a root).
+    pub parent: Option<NodeId>,
+    /// A `Struct` event's sub-kind.
+    pub what: Option<StructKind>,
+    /// An edge event's other endpoint.
+    pub other: Option<NodeId>,
+    /// `action_disabled`: the requirement rules that did not hold, read at
+    /// the flip.
+    pub missing: Vec<Key>,
+    /// `deadline_fired`: the transition that fired in the armed one's place.
+    pub on_deadline: Option<Key>,
+    /// A guard's firing: the siblings it cancelled.
+    pub cancelled: Vec<NodeId>,
+}
+
 /// One mutation event of a committed unit, in journal order (P16: egress is
 /// a projection of the journal from a single emission point).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,15 +210,42 @@ pub struct Event {
     /// `Enabled` events: did the transition become enabled (`true`) or
     /// disabled; `transition` names it.
     pub enabled: Option<bool>,
+    /// What the event refers to, read where it was emitted.
+    pub refs: References,
 }
 
 impl Event {
-    fn simple(kind: EventKind, node: NodeId) -> Self {
+    fn state(node: NodeId, refs: References) -> Self {
         Self {
-            kind,
+            kind: EventKind::State,
             node,
             transition: None,
             enabled: None,
+            refs,
+        }
+    }
+
+    /// A structure event: what happened to `node`, its type and parent, and
+    /// for an edge the other endpoint.
+    fn structured(
+        node: NodeId,
+        what: StructKind,
+        node_type: Option<Key>,
+        parent: Option<NodeId>,
+        other: Option<NodeId>,
+    ) -> Self {
+        Self {
+            kind: EventKind::Struct,
+            node,
+            transition: None,
+            enabled: None,
+            refs: References {
+                node_type,
+                parent,
+                what: Some(what),
+                other,
+                ..Default::default()
+            },
         }
     }
 }
@@ -1840,11 +1973,22 @@ impl EngineState {
                 .chain(before.difference(&now).map(|t| (t.clone(), false)))
                 .collect();
             for (transition, enabled) in flips {
+                // What keeps a transition disabled is read at the flip
+                // (SPEC-02 §12.34): the requirement rules that do not hold.
+                let missing = if enabled {
+                    Vec::new()
+                } else {
+                    self.disabled_by(node, &transition)?
+                };
                 self.pending.push(Event {
                     kind: EventKind::Enabled,
                     node,
                     transition: Some(transition),
                     enabled: Some(enabled),
+                    refs: References {
+                        missing,
+                        ..Default::default()
+                    },
                 });
             }
             self.enabled_index.insert(node, now);
@@ -1861,35 +2005,88 @@ impl EngineState {
             .map_err(|e| invariant(format!("propagation failed: {e}")))?;
         for d in self.prop.derivations.clone() {
             if let Derivation::GuardFired {
+                source: _,
                 target,
                 transition,
+                from,
+                to,
+                subject,
                 spawned,
                 cancelled,
-                ..
             } = d
             {
                 self.touch(target);
+                let (node_type, _) = self.node_refs(target)?;
                 self.pending.push(Event {
                     kind: EventKind::Action,
                     node: target,
                     transition: Some(transition.clone()),
                     enabled: None,
+                    refs: References {
+                        subject: Some(subject.clone()),
+                        actor: Some(ActorClass::Guard),
+                        cancelled: cancelled.iter().map(|sibling| sibling.node).collect(),
+                        ..Default::default()
+                    },
                 });
-                self.pending.push(Event::simple(EventKind::State, target));
+                self.pending.push(Event::state(
+                    target,
+                    References {
+                        from: Some(from),
+                        to: Some(to),
+                        subject: Some(subject.clone()),
+                        actor: Some(ActorClass::Guard),
+                        cause: Some(Cause::Guard),
+                        node_type,
+                        ..Default::default()
+                    },
+                ));
                 // The firing's effects are derived state (DEC-11): created by
                 // the propagation, recreated by replay's — events like any
                 // other structure change.
                 for child in &spawned {
-                    self.mark_state(*child);
-                    self.pending.push(Event::simple(EventKind::Struct, *child));
+                    self.mark_state(
+                        *child,
+                        References {
+                            cause: Some(Cause::Effect),
+                            ..Default::default()
+                        },
+                    )?;
+                    let (node_type, parent) = self.node_refs(*child)?;
+                    self.pending.push(Event::structured(
+                        *child,
+                        StructKind::NodeAdded,
+                        node_type,
+                        parent,
+                        None,
+                    ));
                 }
-                for (sibling, _) in &cancelled {
-                    self.mark_state(*sibling);
+                // A cancelled sibling: its motion, and the action that
+                // cancelled it (DEC-11) — one event each.
+                for sibling in &cancelled {
+                    let (node_type, _) = self.node_refs(sibling.node)?;
+                    self.mark_state(
+                        sibling.node,
+                        References {
+                            from: sibling.from.clone(),
+                            to: sibling.to.clone(),
+                            subject: Some(subject.clone()),
+                            actor: Some(ActorClass::Guard),
+                            cause: Some(Cause::Effect),
+                            node_type,
+                            ..Default::default()
+                        },
+                    )?;
                     self.pending.push(Event {
                         kind: EventKind::Action,
-                        node: *sibling,
+                        node: sibling.node,
                         transition: Some(transition.clone()),
                         enabled: None,
+                        refs: References {
+                            subject: Some(subject.clone()),
+                            actor: Some(ActorClass::Guard),
+                            ..Default::default()
+                        },
                     });
                 }
                 // Every node a derived motion moved or created re-derives its
@@ -1897,16 +2094,32 @@ impl EngineState {
                 // aggregation over its children. No record names them.
                 let moved = std::iter::once(target)
                     .chain(spawned.iter().copied())
-                    .chain(cancelled.iter().map(|(sibling, _)| *sibling));
+                    .chain(cancelled.iter().map(|sibling| sibling.node));
                 for node in moved {
                     self.regate.insert(node);
                     if let Some(parent) = self.parent_of_alive(node) {
                         self.regate.insert(parent);
                     }
                 }
-            } else if let Derivation::Mirrored { target, .. } = d {
+            } else if let Derivation::Mirrored {
+                target,
+                state,
+                from,
+                ..
+            } = d
+            {
                 self.touch(target);
-                self.pending.push(Event::simple(EventKind::State, target));
+                let (node_type, _) = self.node_refs(target)?;
+                self.pending.push(Event::state(
+                    target,
+                    References {
+                        from,
+                        to: Some(state),
+                        cause: Some(Cause::Mirror),
+                        node_type,
+                        ..Default::default()
+                    },
+                ));
             }
         }
         Ok(steps)
@@ -1933,7 +2146,25 @@ impl EngineState {
                             "engine-authored ADD_VERTEX {parent:?}/{node_type} does not match the ACTION's spawn {expected:?}"
                         )));
                     }
-                    self.mark_state(NodeId(*node));
+                    // The spawn's node: its initial state — an effect's
+                    // doing — and its `node_added` (SPEC-02 §12.34).
+                    let spawned = NodeId(*node);
+                    let (node_type, parent) = self.node_refs(spawned)?;
+                    self.mark_state(
+                        spawned,
+                        References {
+                            node_type: node_type.clone(),
+                            cause: Some(Cause::Effect),
+                            ..Default::default()
+                        },
+                    )?;
+                    self.pending.push(Event::structured(
+                        spawned,
+                        StructKind::NodeAdded,
+                        node_type,
+                        parent,
+                        None,
+                    ));
                     return Ok(());
                 }
                 let Some(code) = self.machine().node_type_code(node_type) else {
@@ -1956,14 +2187,28 @@ impl EngineState {
                     .machine
                     .initialize_node(made)
                     .map_err(|e| invariant(format!("vertex initialization failed: {e}")))?;
-                self.mark_state(made);
-                self.pending.push(Event::simple(EventKind::Struct, made));
+                let (node_type, parent) = self.node_refs(made)?;
+                self.mark_state(
+                    made,
+                    References {
+                        node_type,
+                        ..Default::default()
+                    },
+                )?;
+                self.pending.push(Event::structured(
+                    made,
+                    StructKind::NodeAdded,
+                    self.type_key_of(made).ok(),
+                    parent,
+                    None,
+                ));
             }
             RecordData::DelVertex { node } => {
                 let node = NodeId(*node);
                 // The parent's aggregation loses a child: its guards and its
                 // enabled set are read again.
-                let parent = self.arrays().parent_of(node);
+                // Read before the node dies: what it was is known only here.
+                let (node_type, parent) = self.node_refs(node)?;
                 self.prop
                     .machine
                     .arrays
@@ -1980,7 +2225,13 @@ impl EngineState {
                 }
                 self.staging.retain(|(n, _), _| *n != node.0);
                 self.touch(node);
-                self.pending.push(Event::simple(EventKind::Struct, node));
+                self.pending.push(Event::structured(
+                    node,
+                    StructKind::NodeRemoved,
+                    node_type,
+                    parent,
+                    None,
+                ));
             }
             RecordData::AddEdge {
                 edge,
@@ -2030,7 +2281,14 @@ impl EngineState {
                 if *kind == kinds::GUARD || *kind == kinds::MIRROR {
                     self.prop.mark_state(src);
                 }
-                self.pending.push(Event::simple(EventKind::Struct, src));
+                let (node_type, parent) = self.node_refs(src)?;
+                self.pending.push(Event::structured(
+                    src,
+                    StructKind::EdgeLinked,
+                    node_type,
+                    parent,
+                    Some(dst),
+                ));
             }
             RecordData::DelEdge { edge } => {
                 let index = u32::try_from(*edge)
@@ -2045,8 +2303,14 @@ impl EngineState {
                     .machine
                     .remove_edge(eid)
                     .map_err(|e| invariant(format!("DEL_EDGE {edge} failed: {e}")))?;
-                self.pending
-                    .push(Event::simple(EventKind::Struct, endpoints.0));
+                let (node_type, parent) = self.node_refs(endpoints.0)?;
+                self.pending.push(Event::structured(
+                    endpoints.0,
+                    StructKind::EdgeUnlinked,
+                    node_type,
+                    parent,
+                    Some(endpoints.1),
+                ));
             }
             RecordData::SetAttr { node, attr, value } => {
                 self.write_cell(*node, attr, 0, value.clone(), lsn)?;
@@ -2102,15 +2366,62 @@ impl EngineState {
                         _ => None,
                     })
                     .collect();
-                self.mark_state(node);
+                // The record says all an action's events need (SPEC-02
+                // §12.34): the motion, who made it, and — for a deadline —
+                // the transition that fired in the armed one's place.
+                let timer = *actor == ActorClass::Timer;
+                let (node_type, _) = self.node_refs(node)?;
+                self.mark_state(
+                    node,
+                    References {
+                        from: Some(from.clone()),
+                        to: Some(to.clone()),
+                        subject: Some(subject.clone()),
+                        actor: Some(*actor),
+                        cause: Some(if timer { Cause::Timer } else { Cause::Action }),
+                        node_type,
+                        ..Default::default()
+                    },
+                )?;
                 self.pending.push(Event {
                     kind: EventKind::Action,
                     node,
                     transition: Some(transition.clone()),
                     enabled: None,
+                    refs: References {
+                        subject: Some(subject.clone()),
+                        actor: Some(*actor),
+                        on_deadline: timer.then(|| transition.clone()),
+                        cancelled: outcome
+                            .cancelled
+                            .iter()
+                            .map(|(sibling, _)| *sibling)
+                            .collect(),
+                        ..Default::default()
+                    },
                 });
-                for (sibling, _) in &outcome.cancelled {
-                    self.mark_state(*sibling);
+                for fact in &outcome.engine_facts {
+                    if let EngineFact::CancelSibling {
+                        node: sibling,
+                        from,
+                        to,
+                        ..
+                    } = fact
+                    {
+                        let (node_type, _) = self.node_refs(*sibling)?;
+                        self.mark_state(
+                            *sibling,
+                            References {
+                                from: from.clone(),
+                                to: to.clone(),
+                                subject: Some(subject.clone()),
+                                actor: Some(*actor),
+                                cause: Some(Cause::Effect),
+                                node_type,
+                                ..Default::default()
+                            },
+                        )?;
+                    }
                 }
             }
             RecordData::Authz { .. } => {
@@ -2156,12 +2467,62 @@ impl EngineState {
         Ok(())
     }
 
-    fn mark_state(&mut self, node: NodeId) {
+    /// A node's state was marked moved: the propagation's dirty mark, the
+    /// IndexDef refresh, a `State` event carrying `refs` — with the node's
+    /// type and the state it stands in read here where they are absent
+    /// (SPEC-02 §12.34) — and a place in the end-of-unit gate.
+    fn mark_state(&mut self, node: NodeId, mut refs: References) -> Result<(), TxError> {
         self.prop.mark_state(node);
         self.touch(node);
-        self.pending.push(Event::simple(EventKind::State, node));
+        if refs.node_type.is_none() {
+            refs.node_type = Some(
+                self.type_key_of(node)
+                    .map_err(|e| invariant(format!("a moved node {} has no type: {e}", node.0)))?,
+            );
+        }
+        if refs.to.is_none() {
+            refs.to =
+                Some(self.prop.machine.state_key_of(node).map_err(|e| {
+                    invariant(format!("a moved node {} is in no state: {e}", node.0))
+                })?);
+        }
+        self.pending.push(Event::state(node, refs));
         // The node's enabled set is re-derived at the end of the unit.
         self.regate.insert(node);
+        Ok(())
+    }
+
+    /// A node's type key and parent, read where an event is emitted.
+    fn node_refs(&self, node: NodeId) -> Result<(Option<Key>, Option<NodeId>), TxError> {
+        let node_type = self
+            .type_key_of(node)
+            .map_err(|e| invariant(format!("an event's node {} has no type: {e}", node.0)))?;
+        Ok((Some(node_type), self.arrays().parent_of(node)))
+    }
+
+    /// The requirement rules of `transition` that do not hold for `node`
+    /// now — `action_disabled`'s `missing` (SPEC-04 §6), read at the flip.
+    fn disabled_by(&self, node: NodeId, transition: &Key) -> Result<Vec<Key>, TxError> {
+        let set = self.prop.machine.blockers(node).map_err(|e| {
+            invariant(format!(
+                "blockers of node {} at an enabled flip: {e}",
+                node.0
+            ))
+        })?;
+        let mut missing: Vec<Key> = set
+            .blockers
+            .into_iter()
+            .filter_map(|blocker| match blocker {
+                Blocker::UnmetRule {
+                    transition: of,
+                    rule,
+                } if &of == transition => Some(rule),
+                _ => None,
+            })
+            .collect();
+        missing.sort();
+        missing.dedup();
+        Ok(missing)
     }
 
     /// A live cell write: the cell, the node's epoch, its attribute count,
@@ -2213,7 +2574,16 @@ impl EngineState {
         self.prop
             .mark_cell(node, attr)
             .map_err(|e| invariant(format!("dirty mark failed: {e}")))?;
-        self.pending.push(Event::simple(EventKind::Attr, node));
+        self.pending.push(Event {
+            kind: EventKind::Attr,
+            node,
+            transition: None,
+            enabled: None,
+            refs: References {
+                attr: Some(attr.clone()),
+                ..Default::default()
+            },
+        });
         Ok(())
     }
 

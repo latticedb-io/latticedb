@@ -323,3 +323,15 @@ no unplanned features. Every test is functional (data/state assertions), never "
   silent for its budget is closed by design, so a test that measures a tick must not leave
   setup latency between a session's last frame and the frame it begins. Tell the owner when a
   stress run is in flight; keep budgets wide where the tick, not the budget, is under test.
+
+- T-410 (2026-12-02, review): the event references — `lattice_tx::References` on `Event`,
+  `Cause`/`StructKind`, `EngineState::{mark_state(node, refs), node_refs, disabled_by}`;
+  engine `Derivation::GuardFired{from,to,subject}`, `Mirrored{from}`,
+  `EngineFact::CancelSibling{from,to}`, `propagation::Cancelled`; wire
+  `watches::{event_tags, EventReferences, put_references, references_of}` (0x0180–0x018C);
+  listener `drain_events` writes them. Tests: lattice-tx event_references 8, latticedb
+  event_references 5 (MCT-6.1/6.2 wire halves), registry_golden 8; 647; 154 mutations (M171
+  pins the watch feed's grant filter, which had none). DEC-35, SPEC-04 §9 (8),
+  SQ-71 (confirm/veto), ED-46 closed, ED-67. Harness: `ops_frame`/`OPS` now live in the
+  harness. A kernel test that needs `one(&since(..))` must bind the Vec first (E0716).
+  Next: T-405 (pooler), T-401, T-407; M4 close.

@@ -9,9 +9,14 @@
 //! per-connection.
 //!
 //! Event payload TLV: [epoch u64][kind u8][node u32][delta len u32][bytes].
+//!
+//! What a live EVENT refers to — the references SPEC-04 §6's shapes name —
+//! is the `event_tags` pool below (SPEC-02 §12.34, T-410): flat, optional,
+//! pinned where the event is emitted.
 
 use crate::commands::codes;
 use crate::frame::FrameType;
+use crate::tlv::TlvMap;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
@@ -36,7 +41,9 @@ pub mod watch_tags {
     pub const EVENT_KIND: u16 = 0x0076;
     /// `u32` — EVENT: the node.
     pub const EVENT_NODE: u16 = 0x0077;
-    /// EVENT: the changed value — RESERVED (ED-46, with ED-18's codec).
+    /// EVENT: RESERVED (§12.23) — never written: an event carries
+    /// references, not values (SPEC-04 §9 (6)), and they live in
+    /// [`event_tags`] (§12.34).
     pub const EVENT_DELTA: u16 = 0x0078;
     /// `string` — EVENT: the transition an `action` event fired.
     pub const EVENT_TRANSITION: u16 = 0x0079;
@@ -391,4 +398,218 @@ impl WatchDispatch {
             }),
         }
     }
+}
+
+/// The references an EVENT frame carries (SPEC-02 §12.34, DEC-34) — their
+/// own pool, flat and optional: what the emission point knew is there, and
+/// what it did not know is absent. A later lookup is never equivalent, so
+/// no client fills a gap by reading: an absent tag IS the answer.
+pub mod event_tags {
+    /// `string` — `state`: the state the node left.
+    pub const FROM: u16 = 0x0180;
+    /// `string` — `state`: the state the node entered.
+    pub const TO: u16 = 0x0181;
+    /// `string` — `state` / `action`: the subject of the ACTION record
+    /// (`by_subject`); `guard` or `timer` when the engine is the author.
+    pub const BY_SUBJECT: u16 = 0x0182;
+    /// `string` — `state` / `action`: the actor class it acted as
+    /// (`human` | `agent` | `system` | `timer` | `guard`).
+    pub const ACTOR_CLASS: u16 = 0x0183;
+    /// `string` — `state`: what moved the node (`action` | `timer` |
+    /// `guard` | `mirror` | `effect`); absent for a node's initial state.
+    pub const CAUSE: u16 = 0x0184;
+    /// `string` — `attr`: the attribute.
+    pub const ATTR: u16 = 0x0185;
+    /// `string`: the node's type key.
+    pub const TYPE: u16 = 0x0186;
+    /// `u32` — `struct`: the parent node (absent for a root).
+    pub const PARENT: u16 = 0x0187;
+    /// `string` — `struct`: what happened (`node_added` | `node_removed` |
+    /// `edge_linked` | `edge_unlinked`).
+    pub const WHAT: u16 = 0x0188;
+    /// `u32` — `struct`: an edge event's other endpoint.
+    pub const OTHER: u16 = 0x0189;
+    /// `list<string>` — `enabled` (a disabling): the requirement rules that
+    /// did not hold, read at the flip.
+    pub const MISSING: u16 = 0x018A;
+    /// `string` — `action` by the timer: the transition that fired in the
+    /// armed one's place.
+    pub const ON_DEADLINE: u16 = 0x018B;
+    /// `list<u32>` — `action`: the siblings a guard's firing cancelled.
+    pub const CANCEL_SIBLINGS: u16 = 0x018C;
+}
+
+/// An EVENT frame's references, as a client reads them (§12.34).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventReferences {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub by_subject: Option<String>,
+    pub actor_class: Option<String>,
+    pub cause: Option<String>,
+    pub attr: Option<String>,
+    pub node_type: Option<String>,
+    pub parent: Option<u32>,
+    pub what: Option<String>,
+    pub other: Option<u32>,
+    pub missing: Vec<String>,
+    pub on_deadline: Option<String>,
+    pub cancel_siblings: Vec<u32>,
+}
+
+/// Write an event's references into its frame (§12.34). What the event
+/// carries is written and what it does not carry is not: an absent tag is
+/// the absence, never a default written as a value.
+pub fn put_references(t: &mut TlvMap, refs: &lattice_tx::References) {
+    use lattice_schema::key::Key;
+    let word = |t: &mut TlvMap, tag: u16, key: &Option<Key>| {
+        if let Some(key) = key {
+            t.put_str(tag, key.as_str());
+        }
+    };
+    word(t, event_tags::FROM, &refs.from);
+    word(t, event_tags::TO, &refs.to);
+    if let Some(subject) = &refs.subject {
+        t.put_str(event_tags::BY_SUBJECT, subject);
+    }
+    if let Some(actor) = refs.actor {
+        t.put_str(event_tags::ACTOR_CLASS, actor.name());
+    }
+    if let Some(cause) = refs.cause {
+        t.put_str(event_tags::CAUSE, cause.name());
+    }
+    word(t, event_tags::ATTR, &refs.attr);
+    word(t, event_tags::TYPE, &refs.node_type);
+    if let Some(parent) = refs.parent {
+        t.put(event_tags::PARENT, parent.0.to_le_bytes().to_vec());
+    }
+    if let Some(what) = refs.what {
+        t.put_str(event_tags::WHAT, what.name());
+    }
+    if let Some(other) = refs.other {
+        t.put(event_tags::OTHER, other.0.to_le_bytes().to_vec());
+    }
+    if !refs.missing.is_empty() {
+        let rules: Vec<Vec<u8>> = refs
+            .missing
+            .iter()
+            .map(|rule| rule.as_str().as_bytes().to_vec())
+            .collect();
+        t.put(event_tags::MISSING, crate::tlv::encode_list(&rules));
+    }
+    word(t, event_tags::ON_DEADLINE, &refs.on_deadline);
+    if !refs.cancelled.is_empty() {
+        let siblings: Vec<Vec<u8>> = refs
+            .cancelled
+            .iter()
+            .map(|node| node.0.to_le_bytes().to_vec())
+            .collect();
+        t.put(
+            event_tags::CANCEL_SIBLINGS,
+            crate::tlv::encode_list(&siblings),
+        );
+    }
+}
+
+/// Read an EVENT frame's references (§12.34). Strict: a reference of the
+/// wrong shape, or a token outside its set, is `INVALID_KEY` naming the tag.
+pub fn references_of(t: &TlvMap) -> Result<EventReferences, WatchError> {
+    use lattice_schema::entities::ActorClass;
+    let bad = |tag: u16, what: &str| WatchError {
+        code: codes::INVALID_KEY,
+        hint: format!("EVENT {tag:#06x}: {what}"),
+        detail: format!("an event's reference {tag:#06x} {what}"),
+    };
+    let text = |tag: u16| -> Result<Option<String>, WatchError> {
+        if t.get(tag).is_none() {
+            return Ok(None);
+        }
+        t.get_str(tag)
+            .map(str::to_string)
+            .map(Some)
+            .ok_or_else(|| bad(tag, "is not UTF-8 text"))
+    };
+    let token = |tag: u16, known: &[&str]| -> Result<Option<String>, WatchError> {
+        match text(tag)? {
+            None => Ok(None),
+            Some(found) if known.contains(&found.as_str()) => Ok(Some(found)),
+            Some(found) => Err(bad(
+                tag,
+                &format!("is {found:?}: one of {}", known.join(" | ")),
+            )),
+        }
+    };
+    let node = |tag: u16| -> Result<Option<u32>, WatchError> {
+        t.get(tag)
+            .map(|bytes| {
+                bytes
+                    .first_chunk::<4>()
+                    .map(|chunk| u32::from_le_bytes(*chunk))
+                    .ok_or_else(|| bad(tag, "is not a 4-byte node id"))
+            })
+            .transpose()
+    };
+    let list = |tag: u16| -> Result<Vec<Vec<u8>>, WatchError> {
+        match t.get(tag) {
+            None => Ok(Vec::new()),
+            Some(bytes) => crate::tlv::decode_list(bytes)
+                .map_err(|_| bad(tag, "is not a list"))
+                .map(|items| items.into_iter().map(<[u8]>::to_vec).collect()),
+        }
+    };
+    let mut missing = Vec::new();
+    for rule in list(event_tags::MISSING)? {
+        missing.push(
+            String::from_utf8(rule)
+                .map_err(|_| bad(event_tags::MISSING, "holds an item that is not text"))?,
+        );
+    }
+    let mut cancel_siblings = Vec::new();
+    for sibling in list(event_tags::CANCEL_SIBLINGS)? {
+        let item: [u8; 4] = sibling.as_slice().try_into().map_err(|_| {
+            bad(
+                event_tags::CANCEL_SIBLINGS,
+                "holds an item that is not a node id",
+            )
+        })?;
+        cancel_siblings.push(u32::from_le_bytes(item));
+    }
+    let actor_class = match text(event_tags::ACTOR_CLASS)? {
+        None => None,
+        Some(found) => match ActorClass::parse(&found) {
+            Some(actor) => Some(actor.name().to_string()),
+            None => {
+                return Err(bad(
+                    event_tags::ACTOR_CLASS,
+                    &format!(
+                        "is {found:?}: one of {}",
+                        ["human", "agent", "system", "timer", "guard"].join(" | ")
+                    ),
+                ));
+            }
+        },
+    };
+    let cause = token(
+        event_tags::CAUSE,
+        &["action", "timer", "guard", "mirror", "effect"],
+    )?;
+    let what = token(
+        event_tags::WHAT,
+        &["node_added", "node_removed", "edge_linked", "edge_unlinked"],
+    )?;
+    Ok(EventReferences {
+        from: text(event_tags::FROM)?,
+        to: text(event_tags::TO)?,
+        by_subject: text(event_tags::BY_SUBJECT)?,
+        actor_class,
+        cause,
+        attr: text(event_tags::ATTR)?,
+        node_type: text(event_tags::TYPE)?,
+        parent: node(event_tags::PARENT)?,
+        what,
+        other: node(event_tags::OTHER)?,
+        missing,
+        on_deadline: text(event_tags::ON_DEADLINE)?,
+        cancel_siblings,
+    })
 }

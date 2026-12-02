@@ -2388,6 +2388,9 @@ fn drain_events(
         if let Some(e) = ev.event.enabled {
             r.put(EVENT_ENABLED, vec![u8::from(e)]);
         }
+        // What the event refers to was pinned where it was emitted (SPEC-02
+        // §12.34): written as it stands, absent where it is absent.
+        lattice_wire::watches::put_references(&mut r, &ev.event.refs);
         let frame = Frame::new(FrameType::Event, r.encode());
         if let Some(f) = outbox.push(frame) {
             send(stream, &f)?;

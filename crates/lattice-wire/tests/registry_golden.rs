@@ -21,6 +21,7 @@ use lattice_wire::reads::result_tags as result;
 use lattice_wire::schema::{op_fields, op_kinds, schema_tags};
 use lattice_wire::value;
 use lattice_wire::watches::EventKind;
+use lattice_wire::watches::event_tags as evref;
 use lattice_wire::watches::watch_tags as watch;
 
 /// Every tag of a family with its spec number.
@@ -281,6 +282,24 @@ fn families_are_disjoint_except_the_pinned_overlaps() {
     );
 }
 
+/// §12.34: the references an EVENT frame carries — the pool §12.23 held
+/// "never handed out without a DEC".
+const EVENT_REFS: &[(u16, u16, &str)] = &[
+    (evref::FROM, 0x0180, "event: from"),
+    (evref::TO, 0x0181, "event: to"),
+    (evref::BY_SUBJECT, 0x0182, "event: by_subject"),
+    (evref::ACTOR_CLASS, 0x0183, "event: actor_class"),
+    (evref::CAUSE, 0x0184, "event: cause"),
+    (evref::ATTR, 0x0185, "event: attr"),
+    (evref::TYPE, 0x0186, "event: type"),
+    (evref::PARENT, 0x0187, "event: parent"),
+    (evref::WHAT, 0x0188, "event: what"),
+    (evref::OTHER, 0x0189, "event: other"),
+    (evref::MISSING, 0x018A, "event: missing"),
+    (evref::ON_DEADLINE, 0x018B, "event: on_deadline"),
+    (evref::CANCEL_SIBLINGS, 0x018C, "event: cancel_siblings"),
+];
+
 /// §12.33: the schema plane's envelope.
 const SCHEMA: &[(u16, u16, &str)] = &[
     (schema_tags::OPS, 0x0120, "ops"),
@@ -413,6 +432,67 @@ const LINK: &[(u16, u16, &str)] = &[
     (link::GUARD_LAG_MS, 0x0037, "link: guard_lag_ms"),
     (link::GUARD_PREDICATE, 0x0038, "link: guard_predicate"),
 ];
+
+/// §12.34: the event references — contiguous in their pool, clear of every
+/// other family, and written only where carried: 13 tags for 13 references,
+/// and `0x0078` still nothing.
+#[test]
+fn the_event_references_are_the_registry() {
+    let refs = check("event reference", EVENT_REFS);
+    let mut numbers = refs.to_vec();
+    numbers.sort();
+    assert_eq!(numbers, (0x0180..=0x018C).collect::<Vec<u16>>());
+    for (name, table) in [
+        ("control", CONTROL),
+        ("write", WRITE),
+        ("watch", WATCH),
+        ("read", READ),
+        ("cursor", CURSOR),
+        ("result", RESULT),
+        ("node", NODE),
+        ("arrow", ARROW),
+        ("notice", NOTICE),
+        ("schema", SCHEMA),
+        ("op field", OP_FIELDS),
+        ("link", LINK),
+    ] {
+        assert!(
+            overlaps(&refs, &check(name, table)).is_empty(),
+            "an event reference shares a number with the {name} family"
+        );
+    }
+    let mut written = lattice_wire::tlv::TlvMap::new();
+    lattice_wire::watches::put_references(
+        &mut written,
+        &lattice_tx::References {
+            from: Some(lattice_schema::key::Key::parse("open").expect("a key")),
+            to: Some(lattice_schema::key::Key::parse("done").expect("a key")),
+            subject: Some("alice".into()),
+            actor: Some(lattice_schema::entities::ActorClass::Guard),
+            cause: Some(lattice_tx::Cause::Guard),
+            attr: Some(lattice_schema::key::Key::parse("title").expect("a key")),
+            node_type: Some(lattice_schema::key::Key::parse("task").expect("a key")),
+            parent: Some(lattice_core::ids::NodeId(1)),
+            what: Some(lattice_tx::StructKind::EdgeLinked),
+            other: Some(lattice_core::ids::NodeId(2)),
+            missing: vec![lattice_schema::key::Key::parse("has_title").expect("a key")],
+            on_deadline: Some(lattice_schema::key::Key::parse("expire").expect("a key")),
+            cancelled: vec![lattice_core::ids::NodeId(3)],
+        },
+    );
+    let mut keys = written.keys();
+    keys.sort();
+    assert_eq!(keys, numbers, "every reference, under its own number");
+    assert!(
+        written.get(0x0078).is_none(),
+        "the reserved tag is never written"
+    );
+    let read = lattice_wire::watches::references_of(&written).expect("round trips");
+    assert_eq!(read.from.as_deref(), Some("open"));
+    assert_eq!(read.actor_class.as_deref(), Some("guard"));
+    assert_eq!(read.what.as_deref(), Some("edge_linked"));
+    assert_eq!(read.cancel_siblings, vec![3]);
+}
 
 /// §12.23's pools above 0x0100: each family inside the pool §12.32 gives
 /// it, and no two families in one pool.

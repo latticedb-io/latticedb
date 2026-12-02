@@ -12,12 +12,11 @@ mod common;
 
 include!("support/harness.rs");
 
-use lattice_wire::schema::{self, encode_ops};
+use lattice_wire::schema;
 use lattice_wire::value;
 
 use common::{options_with, test_clock};
 
-const OPS: u16 = 0x0120;
 const SCHEMA_EPOCH: u16 = 0x0123;
 const A_SCHEMA_EPOCH: u16 = 0x0113;
 const GUARD_SIGMA: u16 = 0x0035;
@@ -177,11 +176,6 @@ fn guard_schema() -> Vec<SchemaOp> {
         ntype("payment", "payment_flow", &[]),
         ntype("sensor", "sensor_flow", &["sensor_meta"]),
     ]
-}
-
-/// SCHEMA_TXN / SCHEMA_PLAN: the ops as a frame's payload.
-fn ops_frame(ops: &[SchemaOp]) -> TlvMap {
-    tlv(&[(OPS, encode_ops(ops))])
 }
 
 /// The schema epoch a `SCHEMA_READ` reports.
