@@ -35,6 +35,7 @@
 use crate::command::{Command, Reply};
 use crate::error::{KernelError, TxError, codes, invariant};
 use crate::index::IndexStats;
+use crate::metrics::{Metrics, MetricsSnapshot, OpKind, Outcome, ReadKind};
 use crate::read::{
     AggFn, AlignedBatch, AlignedCell, AlignedFilter, AlignedRow, AlignedSchema, Batch, Budget,
     CellRow, ColumnReader, ColumnSchema, CursorFilter, Direction, HistoryEvent,
@@ -64,6 +65,7 @@ use lattice_storage::snapshot::{self, SnapshotData};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Kernel tunables. Every value comes from host configuration — SPEC-02 §10
 /// law: no module carries a business-relevant literal. Library callers pass
@@ -213,6 +215,8 @@ struct OpenTxn {
     records: Vec<Record>,
     /// `write_seq` of the live state when the txn began.
     base_seq: u64,
+    /// What joined the txn, in order: counted when the txn ends (§11).
+    joined: Vec<OpKind>,
 }
 
 /// One page of a cursor, by the cursor's kind.
@@ -332,6 +336,12 @@ pub struct Kernel {
     /// Every `ADVANCE_TIME` as `(lsn, to_us)` since the database was made —
     /// the sidecar's table (SPEC-03 §9.12b).
     advance_times: Vec<(u64, u64)>,
+    /// The counters (SPEC-02 §11), shared with the admin plane that reads
+    /// them while the kernel runs.
+    metrics: Arc<Metrics>,
+    /// The propagation steps already reported to the metrics: the state's
+    /// counter is cumulative, the metrics take each unit's own.
+    propagation_steps_counted: u64,
 }
 
 fn journal_dir(dir: &Path) -> PathBuf {
@@ -743,6 +753,8 @@ impl Kernel {
             auto_checkpoints: 0,
             checkpoint_failures: 0,
             advance_times: Vec::new(),
+            metrics: Arc::new(Metrics::default()),
+            propagation_steps_counted: 0,
         };
         kernel.manifest.snapshot_id = 1;
         kernel.write_snapshot(1)?;
@@ -844,6 +856,8 @@ impl Kernel {
             auto_checkpoints: 0,
             checkpoint_failures: 0,
             advance_times: loaded.times,
+            metrics: Arc::new(Metrics::default()),
+            propagation_steps_counted: 0,
         };
         // The watch buffer starts here: nothing replayed from the journal
         // is in it, and no event at or before this LSN ever will be.
@@ -1214,6 +1228,31 @@ impl Kernel {
     }
 
     /// LSN of the last journaled frame (0 = empty journal).
+    /// Everything the admin plane exposes (SPEC-02 §11), at one moment:
+    /// the counters, and the gauges read off the kernel's own state. The lock
+    /// table's are the writer pool's to add
+    /// ([`MetricsSnapshot::with_locks`]).
+    pub fn metrics(&self) -> MetricsSnapshot {
+        let mut snapshot = self.metrics.snapshot();
+        snapshot.parts = self.parts.len();
+        snapshot.staging_cells = self.state.staging().values().map(BTreeMap::len).sum();
+        snapshot.cursors_open = self.cursors.len();
+        snapshot.watch_buffer_events = self.events.len();
+        snapshot.watch_events_dropped = self.events_dropped;
+        snapshot.journal_bytes_since_checkpoint = self.journal_since_checkpoint;
+        snapshot.checkpoints_auto = self.auto_checkpoints;
+        snapshot.checkpoint_failures = self.checkpoint_failures;
+        snapshot.reader_seeks = self.reader_seeks;
+        snapshot.reader_resumes = self.reader_resumes;
+        snapshot
+    }
+
+    /// The counters' handle: for a reader on another thread that wants them
+    /// without asking the kernel thread.
+    pub fn metrics_handle(&self) -> Arc<Metrics> {
+        Arc::clone(&self.metrics)
+    }
+
     pub fn last_lsn(&self) -> u64 {
         self.journal.next_lsn() - 1
     }
@@ -1279,7 +1318,30 @@ impl Kernel {
 
     /// Execute one command. Auto-commit, unless `session` holds the explicit
     /// txn — then the command joins it (SPEC-02 §5).
+    /// Execute one command, counted (SPEC-02 §11): a refusal at once; a
+    /// command that joined an explicit txn when the txn ends.
     pub fn execute(
+        &mut self,
+        session: u64,
+        subject: &Subject,
+        cmd: &Command,
+    ) -> Result<Reply, KernelError> {
+        let kind = OpKind::of(cmd);
+        let reply = self.execute_inner(session, subject, cmd);
+        match &reply {
+            Ok(_) => {
+                if let Some(open) = self.txn.as_mut().filter(|open| open.session == session) {
+                    open.joined.push(kind);
+                } else {
+                    self.metrics.count(kind, Outcome::Committed);
+                }
+            }
+            Err(_) => self.metrics.count(kind, Outcome::Refused),
+        }
+        reply
+    }
+
+    fn execute_inner(
         &mut self,
         session: u64,
         subject: &Subject,
@@ -1376,6 +1438,14 @@ impl Kernel {
     }
 
     pub fn begin_txn(&mut self, session: u64) -> Result<(), KernelError> {
+        let begun = self.begin_txn_inner(session);
+        if begun.is_err() {
+            self.metrics.count(OpKind::TxnBegin, Outcome::Refused);
+        }
+        begun
+    }
+
+    fn begin_txn_inner(&mut self, session: u64) -> Result<(), KernelError> {
         self.check_healthy()?;
         match &self.txn {
             Some(open) if open.session == session => {
@@ -1397,30 +1467,67 @@ impl Kernel {
             scratch,
             records: Vec::new(),
             base_seq,
+            joined: Vec::new(),
         });
+        self.metrics.count(OpKind::TxnBegin, Outcome::Committed);
         Ok(())
     }
 
     /// Commit the explicit txn: one journal txn, one LSN range (SPEC-02 §5).
     pub fn commit_txn(&mut self, session: u64) -> Result<TxnLsns, KernelError> {
+        let committed = self.commit_txn_inner(session);
+        self.metrics.count(
+            OpKind::TxnCommit,
+            if committed.is_ok() {
+                Outcome::Committed
+            } else {
+                Outcome::Refused
+            },
+        );
+        committed
+    }
+
+    fn commit_txn_inner(&mut self, session: u64) -> Result<TxnLsns, KernelError> {
         self.check_healthy()?;
         let open = self.take_txn(session)?;
         if self.state.write_seq != open.base_seq {
+            // Nothing applied, nothing journaled: what joined it is rolled back.
+            for kind in open.joined {
+                self.metrics.count(kind, Outcome::RolledBack);
+            }
             return Err(KernelError::new(
                 codes::ORDER_CONFLICT,
                 "retry the txn — another writer changed the database since BEGIN",
                 "the live state moved under the explicit txn; nothing applied",
             ));
         }
+        let joined = open.joined;
         self.commit_unit(open.records)
+            .inspect(|_: &TxnLsns| {
+                for kind in joined {
+                    self.metrics.count(kind, Outcome::Committed);
+                }
+            })
             .map_err(|e| KernelError::new(codes::INTERNAL, "", e.to_string()))
     }
 
-    /// Roll back: drop the scratch. Nothing was journaled, nothing applied.
+    /// Roll back: drop the scratch. Nothing was journaled, nothing applied —
+    /// and what joined the txn is counted as rolled back.
     pub fn rollback_txn(&mut self, session: u64) -> Result<(), KernelError> {
         self.check_healthy()?;
-        self.take_txn(session)?;
-        Ok(())
+        match self.take_txn(session).map(|open| open.joined) {
+            Ok(joined) => {
+                for kind in joined {
+                    self.metrics.count(kind, Outcome::RolledBack);
+                }
+                self.metrics.count(OpKind::TxnRollback, Outcome::Committed);
+                Ok(())
+            }
+            Err(err) => {
+                self.metrics.count(OpKind::TxnRollback, Outcome::Refused);
+                Err(err)
+            }
+        }
     }
 
     /// Refuse a unit holding a record the journal cannot admit — BEFORE any
@@ -1470,9 +1577,27 @@ impl Kernel {
         let txn_id = self.journal.next_lsn();
         let appended_before = self.journal.appended_bytes();
         let lsns = self.journal.write_txn(txn_id, &frames)?;
-        self.journal_since_checkpoint += self.journal.appended_bytes() - appended_before;
+        let appended = self.journal.appended_bytes() - appended_before;
+        self.journal_since_checkpoint += appended;
+        self.metrics.unit_committed(
+            lsns.first,
+            lsns.last,
+            records.len(),
+            appended,
+            (self.options.clock)(),
+        );
         let rebuilds = self.state.indices().rebuilds();
         let applied = apply_unit(&mut self.state, &records, &lsns.records);
+        // The unit's own propagation: the state's steps are cumulative, the
+        // metrics take what this unit added.
+        let workload = self.state.workload();
+        self.metrics.quiesced(
+            workload.depth_last,
+            workload
+                .steps
+                .saturating_sub(self.propagation_steps_counted) as usize,
+        );
+        self.propagation_steps_counted = workload.steps;
         if let Err(e) = applied {
             return Err(self.poison(e));
         }
@@ -1537,6 +1662,7 @@ impl Kernel {
 
     /// A post-sequencing failure: record it and hand it back.
     fn poison(&mut self, e: TxError) -> TxError {
+        self.metrics.unit_failed();
         if self.poisoned.is_none() {
             tracing::error!(
                 target: "latticedb::kernel",
@@ -1630,6 +1756,34 @@ impl Kernel {
     /// snapshots and watches are filtered to what it may read. A denied
     /// read is journaled like a denied command.
     pub fn read_as(
+        &mut self,
+        session: u64,
+        subject: &Subject,
+        read: &Read,
+    ) -> Result<ReadReply, KernelError> {
+        let kind = match read {
+            Read::Snapshot { .. } => ReadKind::Snapshot,
+            Read::NodeRead { .. } => ReadKind::NodeRead,
+            Read::CursorOpen { .. } | Read::SharedCursorOpen { .. } => ReadKind::CursorOpen,
+            Read::CursorFetch { .. } => ReadKind::CursorFetch,
+            Read::CursorClose { .. } => ReadKind::CursorClose,
+            Read::Blockers { .. } => ReadKind::Blockers,
+            Read::History { .. } => ReadKind::History,
+            Read::SchemaRead { .. } => ReadKind::SchemaRead,
+        };
+        let reply = self.read_as_inner(session, subject, read);
+        self.metrics.count_read(
+            kind,
+            if reply.is_ok() {
+                Outcome::Committed
+            } else {
+                Outcome::Refused
+            },
+        );
+        reply
+    }
+
+    fn read_as_inner(
         &mut self,
         session: u64,
         subject: &Subject,

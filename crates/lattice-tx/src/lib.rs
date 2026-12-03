@@ -25,6 +25,7 @@ pub mod handle;
 pub mod index;
 pub mod kernel;
 pub mod lock;
+pub mod metrics;
 pub mod read;
 pub mod records;
 pub mod state;
@@ -38,6 +39,7 @@ pub use kernel::{
 };
 pub use lattice_storage::journal::TxnLsns;
 pub use lock::SubtreeLockTable;
+pub use metrics::{Metrics, MetricsSnapshot, OpCounters, OpKind, Outcome, ReadKind};
 pub use read::{
     AlignedBatch, AlignedCell, AlignedFilter, AlignedRow, AlignedSchema, Batch, BlockerEntry,
     Budget, CellRow, ColumnSchema, CursorFilter, EdgeRow, GraphView, HistoryEvent, KeyScope,

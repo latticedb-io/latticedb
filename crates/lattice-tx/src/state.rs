@@ -333,6 +333,19 @@ pub struct EngineState {
     /// Nodes the unit so far changed (structure, state or cells); their index
     /// entries are re-derived when the unit ends.
     touched: BTreeSet<u32>,
+    /// The propagation's work on the units applied so far (SPEC-02 §11:
+    /// worklist depth): the deepest a quiesce began at, the depth the last
+    /// one began at, and the steps taken in all. Live work only — a scratch
+    /// cloned for a txn or a reader carries a copy nobody reads.
+    work: Workload,
+}
+
+/// The propagation's work on the units a state applied.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Workload {
+    pub depth_max: usize,
+    pub depth_last: usize,
+    pub steps: u64,
 }
 
 impl EngineState {
@@ -364,6 +377,7 @@ impl EngineState {
             enabled_index: BTreeMap::new(),
             regate: BTreeSet::new(),
             engine_spawns: VecDeque::new(),
+            work: Workload::default(),
             indices: IndexStore::default(),
             touched: BTreeSet::new(),
         })
@@ -1941,6 +1955,11 @@ impl EngineState {
         Ok(())
     }
 
+    /// The propagation's work on the units applied so far.
+    pub fn workload(&self) -> Workload {
+        self.work
+    }
+
     /// The enabled transitions of a node as the index last saw them (none
     /// for a node it never saw).
     pub fn enabled_of(&self, node: NodeId) -> BTreeSet<Key> {
@@ -2008,10 +2027,14 @@ impl EngineState {
     /// Run the propagation worklist to quiescence (derived state) and collect
     /// the derivations as events. Deterministic: replay quiesces identically.
     pub fn quiesce(&mut self) -> Result<usize, TxError> {
+        let depth = self.prop.worklist_depth();
         let steps = self
             .prop
             .quiesce()
             .map_err(|e| invariant(format!("propagation failed: {e}")))?;
+        self.work.depth_max = self.work.depth_max.max(depth);
+        self.work.depth_last = depth;
+        self.work.steps += steps as u64;
         for d in self.prop.derivations.clone() {
             if let Derivation::GuardFired {
                 source: _,

@@ -17,6 +17,9 @@ pub struct LockStats {
     pub acquisitions: u64,
     /// Max distinct keys simultaneously held (parallelism signal).
     pub max_held_keys: u64,
+    /// Keys an acquire found held and had to wait for (SPEC-02 §11: lock
+    /// contention).
+    pub contentions: u64,
 }
 
 /// U-lock table keyed by NodeId conflict domains.
@@ -43,7 +46,11 @@ impl SubtreeLockTable {
         let keys = ordered_domain(domain);
         let mut held = self.held.lock().map_err(|_| TxError::LockPoisoned)?;
         let mut acquired = Vec::with_capacity(keys.len());
+        let mut contentions = 0u64;
         for k in keys {
+            if held.contains(&k) {
+                contentions += 1;
+            }
             while held.contains(&k) {
                 held = self.cv.wait(held).map_err(|_| TxError::LockPoisoned)?;
             }
@@ -56,6 +63,7 @@ impl SubtreeLockTable {
             Ok(mut stats) => {
                 stats.acquisitions += acquired.len() as u64;
                 stats.max_held_keys = stats.max_held_keys.max(held.len() as u64);
+                stats.contentions += contentions;
             }
             Err(_) => {
                 for k in &acquired {

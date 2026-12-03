@@ -197,6 +197,16 @@ and, where a contract decision is involved, its DEC.
   Host from its files); lib `tls`, 6 (the identity reader, cut at every
   byte); config_wpt10, 11; `lattice-wire` auth_wpt4, 12; 85 mutations
   killed in all.
+- **T-401 (1/3): the kernel's metrics registry.** `Kernel::metrics()` returns
+  the counters SPEC-02 §11 names: ops by command kind (attempted = committed
+  + refused + rolled back, exactly), reads by kind, units committed and
+  failed, the LSN span and its rate over the kernel's clock, journal bytes,
+  the worklist's depth and propagation steps, lock contention; with a
+  Prometheus text exposition. Tests: `lattice-tx` metrics, 5 (WPT-11.1's
+  kernel half — a hundred writes counted against the journal's own frames
+  and the clock's own span; the outcome partition; a discarded txn; reads
+  and the exposition; contention); 11 mutations killed in all.
+
 
 ### Changed
 
