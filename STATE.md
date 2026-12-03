@@ -380,3 +380,10 @@ no unplanned features. Every test is functional (data/state assertions), never "
   it in short slices (exit 3 = still running, 0 = finished) for `mutate` and `stress`.
   Rule 15 in AGENTS.md. Always start runs detached; always wait in slices.
 
+- T-401 started (2026-12-02): rule-10 re-read done. Facts: `crates/lattice-admin` is a 3-line
+  skeleton; no op counters exist in the kernel (a metrics registry is part of the task);
+  `protoc` absent on this machine, network reachable (tonic/prost fetchable; tokio 1.54.1 and
+  hyper 1.12.0 already in the cargo cache). Plan: DEC-40 with the implementation; SQ-76
+  (vendored protoc) decided. Order inside T-401: metrics registry in the kernel (with WPT-11.1's
+  truth test) -> the proto and the tonic server over mTLS -> SchemaAdmin (dry run by
+  `schema_plan_as`, policy reload, subjects) and Storage (checkpoint trigger/status) -> WPT-11.2.
