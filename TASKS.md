@@ -115,19 +115,18 @@ corrected 2026-11-28 from the crate manifests and test imports — Supervisor ve
 ## M4 — external surfaces (protocol clients only) + TLS + pooler
 
 > **Sequence (owner, 2026-12-01):** the Rust track first, without breaks — T-402 → T-406 →
-
-> **Remaining in M4's Rust track (2026-12-02):** T-401 (in progress — the admin gRPC plane,
-> DEC-40 with it) → T-407 (audit export seed) → T-405b if SQ-75 is approved → M4 close.
-> **Open for the owner, presented 2026-12-02 with options and a recommendation each:**
-> SQ-68 (STARTTLS after PARAMS), SQ-69 (the read plane's seven readings), SQ-75 (a rule with
-> several methods).
-
 > T-405 → T-401 → T-407, after M3 closes (T-319 remainder, T-320). The Kotlin track
 > (T-311 → T-312 → T-408 → T-403 → T-404, in the owner's `sdk-kotlin` / `gateway-*` repos)
 > and the Supervisor sign-off come after all of it. T-406's Rust side does not wait for
 > the SDK; its JVM acceptance test does. The admin plane (T-401) is planned and drafted
 > by the architect pair (delegated 2026-12-01; AGENTS rule 14). M5 is an independent
 > stage: its scale targets are refined by T-508 right before it.
+
+> **Remaining in M4's Rust track (2026-12-02):** T-401 (in progress — the admin gRPC plane,
+> DEC-40 with it) → T-407 (audit export seed) → T-405b if SQ-75 is approved → M4 close.
+> **Open for the owner, presented 2026-12-02 with options and a recommendation each:**
+> SQ-68 (STARTTLS after PARAMS), SQ-69 (the read plane's seven readings), SQ-75 (a rule with
+> several methods).
 
 | ID | Task | Spec refs | Acceptance | Deps | Status |
 |---|---|---|---|---|---|
