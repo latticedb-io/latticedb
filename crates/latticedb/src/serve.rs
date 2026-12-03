@@ -32,6 +32,10 @@
 //! spec by `lattice-wire` registry_golden; the read plane's tags are
 //! provisional until T-406.
 
+use lattice_admin::{
+    AdminAnswer, AdminCall, AdminError, AdminOptions, AdminServer, AdminSource, Caller,
+    DatabaseStatus, StandingCheckpoint,
+};
 use lattice_core::ids::NodeId;
 use lattice_core::value::Value;
 use lattice_schema::entities::{ActorClass, Grant, GrantTarget};
@@ -81,6 +85,7 @@ use crate::tls;
 pub enum ServeError {
     Io(String),
     Kernel(String),
+    Admin(String),
 }
 
 impl std::fmt::Display for ServeError {
@@ -88,6 +93,7 @@ impl std::fmt::Display for ServeError {
         match self {
             Self::Io(reason) => write!(f, "listener i/o: {reason}"),
             Self::Kernel(reason) => write!(f, "kernel: {reason}"),
+            Self::Admin(reason) => write!(f, "admin plane: {reason}"),
         }
     }
 }
@@ -138,10 +144,24 @@ pub struct ServeOptions {
     /// STARTTLS is not granted, and no connection stands above
     /// `TlsState::None`. Built by [`tls::TlsMaterial::server_config`].
     pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// The admin plane's listener (SPEC-02 §11): `None` = none. Its TLS is
+    /// the data plane's material with a client certificate mandatory, built
+    /// by [`tls::TlsMaterial::admin_server_config`].
+    pub admin: Option<AdminListen>,
     /// `network.proxy_protocol`: the TCP listener sits behind a sender of
     /// PROXY v2 headers (§12.20), read before HELLO — the address the
     /// header names is the connection's `source`.
     pub proxy_protocol: bool,
+}
+
+/// The admin listener's parameters, each a host configuration value.
+#[derive(Clone)]
+pub struct AdminListen {
+    /// `network.listen_admin`.
+    pub address: SocketAddr,
+    /// `resources.admin_threads`: the admin plane's runtime threads.
+    pub threads: usize,
+    pub tls: Arc<rustls::ServerConfig>,
 }
 
 /// The hot-reloadable class of the listener's parameters (SPEC-02 §10,
@@ -193,6 +213,8 @@ pub struct ServeHandle {
     acceptors: Vec<JoinHandle<()>>,
     kernel_threads: Vec<JoinHandle<()>>,
     hot: Arc<Mutex<HotOptions>>,
+    /// The admin plane's listener, when one is configured.
+    admin: Option<AdminServer>,
 }
 
 impl ServeHandle {
@@ -226,6 +248,11 @@ impl ServeHandle {
     /// The keys served, in registry order.
     pub fn keys(&self) -> Vec<String> {
         self.databases.keys().cloned().collect()
+    }
+
+    /// Where the admin plane listens — `None` when none is configured.
+    pub fn admin_address(&self) -> Option<SocketAddr> {
+        self.admin.as_ref().map(|admin| admin.address)
     }
 
     /// `Kernel::advance_time` on a served database, through its kernel
@@ -266,6 +293,11 @@ impl ServeHandle {
     /// database, and open connections end — at once when their next request
     /// finds the kernel gone, otherwise at their next keepalive tick.
     pub fn shutdown_all(mut self) -> Result<Vec<(String, Kernel)>, ServeError> {
+        // The admin plane goes first: its calls are reads, and none may be
+        // waiting on a kernel thread that is about to stop.
+        if let Some(admin) = self.admin.take() {
+            admin.stop();
+        }
         self.stopping.store(true, Ordering::SeqCst);
         // Wake each acceptor with a connection to the listener's own socket:
         // it sees `stopping` and ends without serving the wake-up.
@@ -422,6 +454,12 @@ enum Request {
         target: u64,
         reply: SyncSender<Result<(), Vec<u8>>>,
     },
+    /// An admin-plane call (SPEC-02 §11): a read, answered from the kernel
+    /// thread like any other request — the standing, or the counters.
+    Admin {
+        call: AdminCall,
+        reply: SyncSender<Result<AdminAnswer, AdminError>>,
+    },
     Shutdown,
 }
 
@@ -531,7 +569,7 @@ pub fn serve_many(
             move || accept_loop(Acceptor::Tcp(listener), shared)
         })?);
     }
-    Ok(ServeHandle {
+    let mut handle = ServeHandle {
         uds_path,
         tcp: tcp_addr,
         databases: shared.databases.clone(),
@@ -540,7 +578,165 @@ pub fn serve_many(
         acceptors,
         kernel_threads,
         hot: Arc::clone(&shared.hot),
-    })
+        admin: None,
+    };
+    if let Some(listen) = &shared.admin {
+        if !locked(&shared.auth)
+            .policy
+            .rules
+            .iter()
+            .any(|rule| rule.listener == lattice_wire::auth::ADMIN_LISTENER)
+        {
+            tracing::warn!(
+                target: "latticedb::host",
+                event = "host.admin_without_rule",
+                "network.listen_admin is set but no policy rule names listener `admin`: no client can be admitted"
+            );
+        }
+        let options = AdminOptions {
+            address: listen.address,
+            tls: Arc::clone(&listen.tls),
+            workers: listen.threads,
+            call_budget: HotOptions::of(&shared.options).budget(),
+            max_frame_bytes: shared.max_frame_bytes,
+        };
+        match AdminServer::start(
+            Arc::new(AdminLine {
+                shared: Arc::clone(&shared),
+            }),
+            options,
+        ) {
+            Ok(server) => handle.admin = Some(server),
+            Err(e) => {
+                handle.shutdown_all()?;
+                return Err(ServeError::Admin(e.to_string()));
+            }
+        }
+    }
+    Ok(handle)
+}
+
+/// The admin plane's line to the served databases: the one door through
+/// which an admin call reaches a kernel thread.
+struct AdminLine {
+    shared: Arc<Shared>,
+}
+
+impl AdminSource for AdminLine {
+    fn authenticate(
+        &self,
+        certificate: &rustls::pki_types::CertificateDer<'_>,
+        source: SocketAddr,
+    ) -> Result<Caller, AdminError> {
+        let names = match tls::identities(certificate) {
+            Ok(names) => names,
+            Err(e) => {
+                tracing::warn!(
+                    target: "latticedb::security",
+                    event = "security.client_certificate_unreadable",
+                    reason = %e,
+                    "a verified client certificate the identity reader cannot walk"
+                );
+                Vec::new()
+            }
+        };
+        let mut engine = locked(&self.shared.auth);
+        let decision = names
+            .iter()
+            .find_map(|name| {
+                engine
+                    .authenticate_admin(name, &source.ip().to_string())
+                    .ok()
+            })
+            .ok_or_else(|| AdminError::Denied {
+                subject: String::new(),
+                reason: "no rule on listener `admin` admits this client certificate".into(),
+            });
+        match decision {
+            Ok(decision) => {
+                tracing::info!(
+                    target: "latticedb::admin",
+                    event = "admin.auth",
+                    outcome = "allowed",
+                    subject = %decision.subject,
+                    source = %source.ip(),
+                    "a client certificate admitted on the admin listener"
+                );
+                Ok(Caller {
+                    subject: decision.subject,
+                    source,
+                    scopes: decision.scope_ceiling,
+                })
+            }
+            Err(e) => {
+                tracing::info!(
+                    target: "latticedb::admin",
+                    event = "admin.auth",
+                    outcome = "denied",
+                    source = %source.ip(),
+                    reason = %e,
+                    "a client certificate refused on the admin listener"
+                );
+                Err(e)
+            }
+        }
+    }
+
+    fn databases(&self) -> Vec<String> {
+        self.shared.databases.keys().cloned().collect()
+    }
+
+    fn call(
+        &self,
+        _subject: &str,
+        key: &str,
+        call: AdminCall,
+        deadline: Instant,
+    ) -> Result<AdminAnswer, AdminError> {
+        let db = self
+            .shared
+            .databases
+            .get(key)
+            .ok_or_else(|| AdminError::NotFound(format!("no database `{key}` is served")))?;
+        let (tx, rx) = sync_channel(1);
+        let queued = db.requests.try_send(Request::Admin { call, reply: tx });
+        match queued {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                return Err(AdminError::Unavailable(format!(
+                    "the kernel thread of `{key}` has a full queue"
+                )));
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                return Err(AdminError::Unavailable(format!(
+                    "the kernel thread of `{key}` is gone"
+                )));
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        rx.recv_timeout(left).map_err(|_| {
+            AdminError::Unavailable(format!(
+                "the kernel thread of `{key}` did not answer in time"
+            ))
+        })?
+    }
+}
+
+/// The standing in the admin plane's terms.
+fn standing_of(standing: lattice_tx::Standing) -> DatabaseStatus {
+    DatabaseStatus {
+        last_lsn: standing.last_lsn,
+        checkpoint: standing.checkpoint.map(|checkpoint| StandingCheckpoint {
+            generation: checkpoint.generation,
+            snapshot_id: checkpoint.snapshot_id,
+            parts: checkpoint.parts,
+            created_lsn: checkpoint.created_lsn,
+        }),
+        journal_bytes_since_checkpoint: standing.journal_bytes_since_checkpoint,
+        lsns_since_checkpoint: standing.lsns_since_checkpoint,
+        checkpoints_auto: standing.checkpoints_auto,
+        checkpoint_failures: standing.checkpoint_failures,
+    }
 }
 
 struct Shared {
@@ -1036,6 +1232,22 @@ fn read_frame(
         }
         Err(e) => return Err(ReadFault::Closed(e.to_string())),
     }
+    // The HTTP/2 client preface on a data-plane listener (WPT-1.2) begins as
+    // a wire frame of type 0x50 with an impossible length: refused by name,
+    // nothing of it executed.
+    if header == HTTP2_PREFACE[..HEADER_LEN] {
+        let mut rest = [0u8; HTTP2_PREFACE.len() - 5];
+        if matches!(
+            read_rest(stream, &mut rest, Instant::now() + budget),
+            Ok(Wait::Filled)
+        ) && rest == HTTP2_PREFACE[5..]
+        {
+            return Err(ReadFault::Refused(
+                codes::WRONG_PLANE,
+                WRONG_PLANE_HINT.into(),
+            ));
+        }
+    }
     let len = check_frame_bound(&header, max_frame)
         .map_err(|e| ReadFault::Refused(frame_code(&e), e.to_string()))?;
     let mut payload = vec![0u8; len as usize];
@@ -1067,6 +1279,14 @@ fn read_handshake(
         other => other,
     })
 }
+
+/// The HTTP/2 client connection preface (RFC 9113 §3.2.1): what a gRPC
+/// client sends first to the data plane's listener.
+const HTTP2_PREFACE: [u8; 24] = *b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// The registry code's text on a data-plane listener (§12.41).
+const WRONG_PLANE_HINT: &str =
+    "this is a data-plane listener: the admin plane is gRPC/HTTP2 on its own listener";
 
 fn frame_code(e: &FrameError) -> u16 {
     match e {
@@ -1377,6 +1597,14 @@ fn serve_connection(
             return Err(e.to_string());
         }
         Err(ReadFault::Refused(code, text)) => {
+            if code == codes::WRONG_PLANE {
+                tracing::info!(
+                    target: "latticedb::host",
+                    event = "host.wrong_plane",
+                    listener,
+                    "HTTP/2 arrived on a data-plane listener: refused WRONG_PLANE"
+                );
+            }
             let _ = send(
                 &mut stream,
                 &Frame::new(FrameType::Error, error_payload(0, code, &text, "")),
@@ -3089,6 +3317,13 @@ fn kernel_thread(
     while let Ok(req) = requests.recv() {
         match req {
             Request::Shutdown => break,
+            Request::Admin { call, reply } => {
+                let answer = match call {
+                    AdminCall::Status => AdminAnswer::Status(standing_of(kernel.standing())),
+                    AdminCall::Metrics => AdminAnswer::Metrics(kernel.metrics().exposition()),
+                };
+                let _ = reply.send(Ok(answer));
+            }
             Request::AdvanceTime { to_us, reply } => {
                 let answer = kernel.advance_time(0, &Subject::trusted(TIME_SUBJECT), to_us);
                 // A tick that fired deadlines committed a unit like any

@@ -173,6 +173,10 @@ impl PolicyRule {
     }
 }
 
+/// The admin plane's listener in the policy table (SPEC-02 §4: `listener:
+/// uds|tcp|admin`). Its connections authenticate by client certificate only.
+pub const ADMIN_LISTENER: &str = "admin";
+
 /// The policy table: ordered rules, FIRST MATCH wins (pg_hba discipline).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PolicyTable {
@@ -303,7 +307,15 @@ impl PolicyTable {
             let mut set = |r: &mut PolicyRule| {
                 set_fields.insert(key.to_string());
                 match key {
-                    "listener" => r.listener = value.to_string(),
+                    "listener" => {
+                        r.listener = value.to_string();
+                        if !matches!(r.listener.as_str(), "uds" | "tcp" | ADMIN_LISTENER | "any") {
+                            return Err(format!(
+                                "policy: listener must be uds, tcp, admin or any, not `{}`",
+                                r.listener
+                            ));
+                        }
+                    }
                     "database" => r.database = value.to_string(),
                     "subject" => r.subject_pattern = value.to_string(),
                     "source" => r.source = value.to_string(),
@@ -353,6 +365,28 @@ impl PolicyTable {
         }
         if let Some(r) = current.take() {
             rules.push(r);
+        }
+        // The admin listener (§11) authenticates a connection, not a database,
+        // and by one method: a rule naming it is checked here, at load —
+        // never left to match nothing.
+        for r in &rules {
+            if r.listener != ADMIN_LISTENER {
+                continue;
+            }
+            if r.database != "any" {
+                return Err(format!(
+                    "policy: a rule on listener `admin` names no database — database must be \
+                     `any`, not `{}`",
+                    r.database
+                ));
+            }
+            if r.methods != [AuthMethod::ClientCert] {
+                return Err(
+                    "policy: a rule on listener `admin` authenticates by client certificate \
+                     only — method must be `client_cert`"
+                        .into(),
+                );
+            }
         }
         // A pooler's credential is bound to a verified client certificate
         // (§12.38): a rule that admits the method asks for at least that.
@@ -692,6 +726,50 @@ impl AuthEngine {
             subject,
             method: AuthMethod::ClientCert,
             scope_ceiling: scopes,
+            cooldown: false,
+        })
+    }
+
+    /// The admin listener's authentication (SPEC-02 §4, §11): a verified
+    /// client certificate → subject through the identity map, admitted only
+    /// by a rule that names listener `admin` — a rule on `any` listener
+    /// never reaches the admin plane. The connection stands at `verify_full`
+    /// (cert auth implies it), and names no database: the rule's is `any`.
+    pub fn authenticate_admin(
+        &mut self,
+        cert_identity: &str,
+        source: &str,
+    ) -> Result<AuthDecision, AuthError> {
+        if self.cooldown_active(source) {
+            return Err(AuthError::CooldownActive);
+        }
+        let Some(subject) = self.cert_map.get(cert_identity).cloned() else {
+            // Oracle resistance: the data plane's one generic answer.
+            self.record_failure(source, AuthMethod::ClientCert);
+            return Err(AuthError::AuthFailed);
+        };
+        let rule = self
+            .policy
+            .rules
+            .iter()
+            .find(|r| {
+                r.listener == ADMIN_LISTENER
+                    && r.admits(AuthMethod::ClientCert)
+                    && r.covers(
+                        ADMIN_LISTENER,
+                        "any",
+                        &subject,
+                        source,
+                        TlsState::VerifyFull,
+                    )
+            })
+            .ok_or(AuthError::NoMatchingRule)?;
+        let scope_ceiling = rule.scope_bound.clone();
+        self.record_success(source, &subject, AuthMethod::ClientCert);
+        Ok(AuthDecision {
+            subject,
+            method: AuthMethod::ClientCert,
+            scope_ceiling,
             cooldown: false,
         })
     }

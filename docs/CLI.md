@@ -309,6 +309,16 @@ socket removed. The CLI refuses a database a served Host holds (above).
 - `network.listen_uds` is relative to the Host directory; an empty
   `network.listen_tcp` means no TCP listener (a plaintext TCP listener is
   admitted only where the policy table says so).
+- The admin plane (SPEC-02 §11, §12.41): `network.listen_admin` is the admin
+  listener's `ip:port` — empty (every profile) means none. It is TLS at origin
+  with a client certificate **mandatory**, over the data plane's own
+  `auth.tls_*` files (all three are required: a missing one names its key),
+  and admits a subject only by a policy rule on listener `admin`
+  (`database = "any"`, `method = "client_cert"`, its `scope` bound), on
+  `resources.admin_threads` runtime threads. It serves gRPC (`Health`,
+  `Metrics`; `SchemaAdmin` and `Storage` with T-401) and `GET /metrics` for a
+  scraper, under the same mTLS. A wire client on it, or HTTP/2 on a data-plane
+  listener, is refused `WRONG_PLANE`.
 - TLS at origin (SPEC-02 §12.25): `auth.tls_cert_file` and `auth.tls_key_file`
   name the listener's certificate and key, PEM, together; `auth.tls_ca_file`
   the CAs whose client certificates are verified (a policy rule under

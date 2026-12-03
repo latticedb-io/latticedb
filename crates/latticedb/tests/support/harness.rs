@@ -24,7 +24,7 @@ use latticedb::tls::TlsMaterial;
 use lattice_wire::arrow::{ArrowFrame, read_stream};
 use lattice_wire::tlv::TlvMap;
 
-use latticedb::serve::{ServeHandle, ServeOptions, serve};
+use latticedb::serve::{AdminListen, ServeHandle, ServeOptions, serve};
 
 use std::collections::BTreeMap;
 
@@ -164,6 +164,10 @@ struct Tune {
     /// The largest page a cursor returns (SPEC-02 §12.13 b).
     cursor_window_rows: u32,
     cursor_window_bytes: u64,
+    /// The admin plane's listener (SPEC-02 §11) and its mandatory-mTLS
+    /// configuration; `None` = none.
+    admin: Option<SocketAddr>,
+    admin_tls: Option<Arc<rustls::ServerConfig>>,
 }
 
 impl Default for Tune {
@@ -181,6 +185,8 @@ impl Default for Tune {
             proxy: false,
             cursor_window_rows: 1024,
             cursor_window_bytes: 1 << 20,
+            admin: None,
+            admin_tls: None,
         }
     }
 }
@@ -321,6 +327,16 @@ fn my_uid() -> u32 {
 /// The listener over the fixture's database; the kernel comes back from
 /// `ServeHandle::shutdown` and is what assertions run on.
 fn start(fx: &Fixture, tune: Tune, auth: AuthEngine, tcp: bool) -> ServeHandle {
+    try_start(fx, tune, auth, tcp).expect("listener")
+}
+
+/// The same, with the listener's own refusal as a value.
+fn try_start(
+    fx: &Fixture,
+    tune: Tune,
+    auth: AuthEngine,
+    tcp: bool,
+) -> Result<ServeHandle, latticedb::serve::ServeError> {
     let kernel = Kernel::open(&fx.dir, fx.options.clone())
         .expect("open the fixture database")
         .0;
@@ -347,11 +363,18 @@ fn start(fx: &Fixture, tune: Tune, auth: AuthEngine, tcp: bool) -> ServeHandle {
             secret_fn: test_secret,
             tls: tune.tls.clone(),
             proxy_protocol: tune.proxy,
+            admin: tune.admin.map(|address| AdminListen {
+                address,
+                threads: 1,
+                tls: tune
+                    .admin_tls
+                    .clone()
+                    .expect("Tune.admin_tls with Tune.admin"),
+            }),
             cursor_window_rows: tune.cursor_window_rows,
             cursor_window_bytes: tune.cursor_window_bytes,
         },
     )
-    .expect("listener")
 }
 
 // -- a wire client ---------------------------------------------------------------

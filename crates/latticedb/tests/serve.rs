@@ -1682,6 +1682,7 @@ fn a_host_serves_several_databases_and_hello_picks_one() {
             cursor_window_bytes: 1 << 20,
             tls: None,
             proxy_protocol: false,
+            admin: None,
         },
     )
     .expect("listener");

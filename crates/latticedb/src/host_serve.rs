@@ -13,7 +13,9 @@ use crate::clock::JournalClock;
 use crate::config::{ConfigError, HostConfig, IdentityMap, parse_config, profiles::load_profile};
 use crate::host::Host;
 use crate::kernel_options::{kernel_options, monotonic_clock};
-use crate::serve::{ServeError, ServeHandle, ServeOptions, Served, os_session_secret, serve_many};
+use crate::serve::{
+    AdminListen, ServeError, ServeHandle, ServeOptions, Served, os_session_secret, serve_many,
+};
 use crate::tls::TlsMaterial;
 use lattice_tx::Reply;
 use lattice_wire::auth::{AuthEngine, PolicyTable};
@@ -170,6 +172,11 @@ impl RunningHost {
         &self.handle.uds_path
     }
 
+    /// Where the admin plane listens — `None` when none is configured.
+    pub fn admin_address(&self) -> Option<std::net::SocketAddr> {
+        self.handle.admin_address()
+    }
+
     /// The listener, for the clock and the tests.
     pub fn handle(&self) -> &ServeHandle {
         &self.handle
@@ -296,6 +303,24 @@ pub fn start(command: &ServeCommand) -> Result<RunningHost, HostServeError> {
                 HostServeError::Config("network.listen_tcp is not an address".into())
             })?)
         };
+    // The admin plane's listener (§11, §12.41): the data plane's own TLS
+    // material, a client certificate mandatory — a missing file names its key.
+    let admin = if network.listen_admin.trim().is_empty() {
+        None
+    } else {
+        let address =
+            network.listen_admin.trim().parse().map_err(|_| {
+                HostServeError::Config("network.listen_admin is not an address".into())
+            })?;
+        let tls = material
+            .admin_server_config()
+            .map_err(|e| HostServeError::Config(e.to_string()))?;
+        Some(AdminListen {
+            address,
+            threads: config.resources.admin_threads as usize,
+            tls,
+        })
+    };
     let handle = Arc::new(serve_many(
         served,
         engine,
@@ -318,6 +343,7 @@ pub fn start(command: &ServeCommand) -> Result<RunningHost, HostServeError> {
             secret_fn: os_session_secret,
             tls,
             proxy_protocol: network.proxy_protocol,
+            admin,
         },
     )?);
 

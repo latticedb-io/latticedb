@@ -97,6 +97,7 @@ pub fn plan_reload(live: &mut HostConfig, next: &HostConfig) -> ReloadOutcome {
     );
     f!("network", "listen_uds", ln.listen_uds, nn.listen_uds);
     f!("network", "listen_tcp", ln.listen_tcp, nn.listen_tcp);
+    f!("network", "listen_admin", ln.listen_admin, nn.listen_admin);
     f!(
         "network",
         "session_target",
@@ -290,6 +291,12 @@ pub fn plan_reload(live: &mut HostConfig, next: &HostConfig) -> ReloadOutcome {
         "worker_threads",
         lr.worker_threads,
         nr.worker_threads
+    );
+    f!(
+        "resources",
+        "admin_threads",
+        lr.admin_threads,
+        nr.admin_threads
     );
     f!(
         "resources",

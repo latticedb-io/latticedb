@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-11-30 · Read this first after any restart, then continue from "Next".
+> Updated: 2026-12-03 · Read this first after any restart, then continue from "Next".
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,6 +10,17 @@
 
 ## Where we are
 
+- **2026-12-03 — T-401 (the admin plane), in progress, 2 of 3 steps done.** (1/3) the
+  kernel's metrics registry (`15fb2ff` + `c362b78`); (2/3) the admin listener over mTLS,
+  gRPC `Health` + `Metrics.Scrape`, `GET /metrics`, WPT-1.2 with the new code
+  `WRONG_PLANE 0x031B`, the policy's admin rule, the tokio dependency fence — DEC-41 is the
+  decision record (SPEC-02 §12.41), MODEL.md §8a carries the reading. Owner was told under
+  AGENTS rule 14 (delegated: SQ-35). **Next:** (3/3) `SchemaAdmin` (`PlanSchemaTxn` by
+  `Kernel::schema_plan_as`, `ReloadPolicyTable`, `ListSubjects`) and `Storage`
+  (`TriggerCompaction`) in the same proto, administer-scoped, WPT-11.2 (both attempts
+  logged on the `admin` channel), then tag `t401-admin-plane`. Then T-407 → M4 close.
+  Lessons of the day are in MODEL.md §11 (the peeked byte read twice; TLS 1.3's client-side
+  handshake success; a process-wide log cannot be counted across parallel tests).
 M0–M2 tagged. M3 in progress under the re-cut order (MANIFEST §10 "Sequence re-cut",
 2026-11-28): core first, then listeners, external surfaces last. Second exception
 (2026-11-29): **T-322 runs before T-316**.

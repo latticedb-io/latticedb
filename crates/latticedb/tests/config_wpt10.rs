@@ -43,7 +43,7 @@ fn toml_keys(config: &HostConfig) -> Vec<String> {
 /// The inventory: every scalar parameter of the tree, by section. The reload
 /// test asserts that hot ∪ restart covers exactly these — and that the count
 /// is the serialized tree's.
-const INVENTORY: usize = 62;
+const INVENTORY: usize = 64;
 
 /// Inventory: legal-extreme config, every field at its clamp minimum.
 /// MUST differ from [`extremes_max`] in every field (reload completeness).
@@ -63,6 +63,7 @@ fn extremes_min() -> HostConfig {
             cursor_window_bytes: 4096,
             listen_uds: "min.sock".into(),
             listen_tcp: String::new(),
+            listen_admin: String::new(),
             session_target: 1,
             kernel_queue_bound: 1,
             proxy_protocol: false,
@@ -104,6 +105,7 @@ fn extremes_min() -> HostConfig {
         },
         resources: latticedb::config::ResourcesConfig {
             worker_threads: 1,
+            admin_threads: 1,
             sequencer_queue_depth: 16,
             merge_pool_threads: 0,
             memory_budget_shares: latticedb::config::MemoryShares {
@@ -147,6 +149,7 @@ fn extremes_max() -> HostConfig {
             cursor_window_bytes: 1024 * 1024 * 1024,
             listen_uds: "max.sock".into(),
             listen_tcp: "127.0.0.1:65535".into(),
+            listen_admin: "127.0.0.1:65535".into(),
             session_target: 1_048_576,
             kernel_queue_bound: 1_048_576,
             proxy_protocol: true,
@@ -188,6 +191,7 @@ fn extremes_max() -> HostConfig {
         },
         resources: latticedb::config::ResourcesConfig {
             worker_threads: 1024,
+            admin_threads: 1024,
             sequencer_queue_depth: 16_777_216,
             merge_pool_threads: 256,
             memory_budget_shares: latticedb::config::MemoryShares {
@@ -436,6 +440,7 @@ fn wpt_10_6_hot_reload_classes() {
         "network.cursor_window_bytes",
         "network.listen_uds",
         "network.listen_tcp",
+        "network.listen_admin",
         "network.session_target",
         "network.kernel_queue_bound",
         "auth.failure_threshold",
@@ -447,6 +452,7 @@ fn wpt_10_6_hot_reload_classes() {
         "storage.reader_grace_s",
         "storage.zstd_level",
         "storage.zstd_min_part_bytes",
+        "resources.admin_threads",
         "observability.log_dest",
         "observability.log_format",
         "observability.log_rotation",
@@ -614,6 +620,21 @@ fn listener_parameters_are_strict_and_the_profiles_carry_the_targets() {
             "session_target = 1048577",
             "network.session_target",
         ),
+        (
+            "listen_admin = \"\"",
+            "listen_admin = \"not an address\"",
+            "network.listen_admin",
+        ),
+        (
+            "admin_threads = 1",
+            "admin_threads = 0",
+            "resources.admin_threads",
+        ),
+        (
+            "admin_threads = 1",
+            "admin_threads = 1025",
+            "resources.admin_threads",
+        ),
     ] {
         let text = DEV_TOML.replacen(line, replacement, 1);
         assert_ne!(text, DEV_TOML, "{line} is in the dev profile");
@@ -623,6 +644,15 @@ fn listener_parameters_are_strict_and_the_profiles_carry_the_targets() {
     let tcp = DEV_TOML.replacen("listen_tcp = \"\"", "listen_tcp = \"127.0.0.1:5432\"", 1);
     let cfg = parse_config(&tcp).expect("an address is accepted");
     assert_eq!(cfg.network.listen_tcp, "127.0.0.1:5432");
+    // The admin listener (§11, §12.41): absent in every profile, an address
+    // when named — with its runtime threads inside the clamp.
+    let admin = DEV_TOML.replacen(
+        "listen_admin = \"\"",
+        "listen_admin = \"127.0.0.1:5051\"",
+        1,
+    );
+    let cfg = parse_config(&admin).expect("an admin address is accepted");
+    assert_eq!(cfg.network.listen_admin, "127.0.0.1:5051");
 
     for (profile, target) in [
         ("dev", 64),
@@ -633,6 +663,14 @@ fn listener_parameters_are_strict_and_the_profiles_carry_the_targets() {
         let cfg = load_profile(profile).expect("profile");
         assert_eq!(cfg.network.session_target, target, "{profile}");
         assert!(!cfg.network.listen_uds.is_empty(), "{profile}");
+        assert!(
+            cfg.network.listen_admin.is_empty(),
+            "{profile}: no admin listener by default"
+        );
+        assert!(
+            (1..=1024).contains(&cfg.resources.admin_threads),
+            "{profile}"
+        );
     }
 }
 

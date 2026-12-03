@@ -199,6 +199,7 @@ const CODES: &[(u16, u16, &str)] = &[
     (codes::CANCELLED, 0x0318, "CANCELLED"),
     (codes::LIMIT_EXCEEDED, 0x0319, "LIMIT_EXCEEDED"),
     (codes::NO_OPEN_TXN, 0x031A, "NO_OPEN_TXN"),
+    (codes::WRONG_PLANE, 0x031B, "WRONG_PLANE"),
     (codes::INTERNAL, 0x03FF, "INTERNAL"),
 ];
 

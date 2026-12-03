@@ -35,7 +35,8 @@ pub use error::{KernelError, TxError, codes};
 pub use handle::{KernelHandle, WriterPool, conflict_domain, shutdown_shared};
 pub use index::{IndexStats, IndexStore, IndexView};
 pub use kernel::{
-    CheckpointReport, Clock, Kernel, KernelLimits, KernelOptions, OpenReport, WatchEvent,
+    CheckpointReport, Clock, Kernel, KernelLimits, KernelOptions, OpenReport, Standing,
+    StandingCheckpoint, WatchEvent,
 };
 pub use lattice_storage::journal::TxnLsns;
 pub use lock::SubtreeLockTable;

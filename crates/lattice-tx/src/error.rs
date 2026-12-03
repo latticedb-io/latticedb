@@ -40,6 +40,9 @@ pub mod codes {
     pub const LIMIT_EXCEEDED: u16 = 0x0319;
     /// A commit or rollback with no open txn (SPEC-02 §12.19 (4), §12.23).
     pub const NO_OPEN_TXN: u16 = 0x031A;
+    /// A client on the wrong listener (SPEC-02 §1, WPT-1.2): the data plane's
+    /// protocol on the admin listener, or HTTP/2 on a data-plane one.
+    pub const WRONG_PLANE: u16 = 0x031B;
     pub const INTERNAL: u16 = 0x03FF;
 
     /// Registry name of a code (`""` for codes outside the registry).
@@ -71,6 +74,7 @@ pub mod codes {
             CANCELLED => "CANCELLED",
             LIMIT_EXCEEDED => "LIMIT_EXCEEDED",
             NO_OPEN_TXN => "NO_OPEN_TXN",
+            WRONG_PLANE => "WRONG_PLANE",
             INTERNAL => "INTERNAL",
             _ => "",
         }

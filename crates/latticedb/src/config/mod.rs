@@ -138,6 +138,11 @@ pub struct NetworkConfig {
     /// is admitted only where the policy table says so; TLS is T-402's
     /// (SPEC-02 §12.25). Restart-required.
     pub listen_tcp: String,
+    /// The admin plane's listener (SPEC-02 §11, §12.41), `ip:port`; empty =
+    /// none. TLS at origin with a client certificate mandatory — the data
+    /// plane's own `auth.tls_*` files — and only the subjects the policy
+    /// table admits on listener `admin`. Restart-required.
+    pub listen_admin: String,
     /// Sessions this profile targets on one Host — §12.24's trigger, read by
     /// the Host at start (SPEC-02 §12.26). Restart-required.
     pub session_target: u32,
@@ -246,6 +251,9 @@ pub enum SyncMethod {
 pub struct ResourcesConfig {
     /// Kernel worker threads (subtree U-locks; disjoint from async runtime).
     pub worker_threads: u32,
+    /// The admin plane's runtime threads (tonic/tokio, SPEC-02 §12.8) —
+    /// disjoint from the kernel's pools. Restart-required.
+    pub admin_threads: u32,
     /// Sequencer queue depth (single sequencer thread — P15).
     pub sequencer_queue_depth: u32,
     /// Background merge pool size (0 = merges inline; not for production).
@@ -478,6 +486,17 @@ impl HostConfig {
                 "parameter `network.listen_tcp` must be empty or an `ip:port` address".to_string(),
             ));
         }
+        if !n.listen_admin.trim().is_empty()
+            && n.listen_admin
+                .trim()
+                .parse::<std::net::SocketAddr>()
+                .is_err()
+        {
+            return Err(err(
+                "parameter `network.listen_admin` must be empty or an `ip:port` address"
+                    .to_string(),
+            ));
+        }
         clamp_u32(
             "network",
             "session_target",
@@ -705,6 +724,14 @@ impl HostConfig {
             "resources",
             "worker_threads",
             r.worker_threads,
+            1,
+            1024,
+            "threads",
+        )?;
+        clamp_u32(
+            "resources",
+            "admin_threads",
+            r.admin_threads,
             1,
             1024,
             "threads",

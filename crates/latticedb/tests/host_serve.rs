@@ -680,3 +680,63 @@ fn the_binary_serves_and_stops_on_sigterm() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--host <dir> is required"), "{stderr}");
 }
+
+/// §12.41: `network.listen_admin` starts the admin plane over the data
+/// plane's own TLS files with a client certificate mandatory — a missing
+/// certificate or client CA file names its key, and the Host does not
+/// start; with the files the listener is there, and it is absent when the
+/// key is empty.
+#[test]
+fn the_admin_listener_follows_the_config_and_needs_the_tls_files() {
+    fn write_tls_files(dir: &Path) -> (&'static str, &'static str, &'static str) {
+        use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
+        let key = KeyPair::generate().expect("a server key");
+        let mut params = CertificateParams::new(vec!["localhost".to_string()]).expect("params");
+        params
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ServerAuth);
+        let cert = params.self_signed(&key).expect("a self-signed certificate");
+        std::fs::write(dir.join("server-cert.pem"), cert.pem()).expect("the certificate");
+        std::fs::write(dir.join("server-key.pem"), key.serialize_pem()).expect("the key");
+        std::fs::write(dir.join("client-ca.pem"), cert.pem()).expect("the CA");
+        ("server-cert.pem", "server-key.pem", "client-ca.pem")
+    }
+
+    let dir = test_host("admin-listener");
+    let config = load_profile("dev").expect("dev profile");
+    let options = kernel_options(&config, monotonic_clock());
+    two_databases(&dir, &options);
+    write_auth_files(&dir);
+    let mut config = config;
+    config.network.listen_admin = "127.0.0.1:0".into();
+    match start(&command_for(&config, &dir, &[])).map(|_| ()) {
+        Err(HostServeError::Config(text)) => {
+            assert!(text.contains("auth.tls_cert_file"), "{text}")
+        }
+        other => panic!("the missing certificate is named, got {other:?}"),
+    }
+
+    // A certificate without the client CA: the admin listener never starts
+    // weaker than mTLS.
+    let (cert, key, ca) = write_tls_files(&dir);
+    config.auth.tls_cert_file = cert.into();
+    config.auth.tls_key_file = key.into();
+    match start(&command_for(&config, &dir, &[])).map(|_| ()) {
+        Err(HostServeError::Config(text)) => {
+            assert!(text.contains("auth.tls_ca_file"), "{text}")
+        }
+        other => panic!("the missing client CA is named, got {other:?}"),
+    }
+
+    config.auth.tls_ca_file = ca.into();
+    let running =
+        start(&command_for(&config, &dir, &[])).expect("the Host starts with its admin listener");
+    assert!(running.admin_address().is_some(), "the admin plane listens");
+    running.stop().expect("stop");
+
+    config.network.listen_admin.clear();
+    let running =
+        start(&command_for(&config, &dir, &[])).expect("the Host starts without an admin plane");
+    assert!(running.admin_address().is_none(), "no key, no listener");
+    running.stop().expect("stop");
+}

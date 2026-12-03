@@ -63,6 +63,7 @@ pub fn autodetect(specs: &HostSpecs) -> Result<String, super::ConfigError> {
             cursor_window_bytes: 8 * 1024 * 1024,
             listen_uds: "latticedb.sock".into(),
             listen_tcp: String::new(),
+            listen_admin: String::new(),
             session_target: 2048,
             kernel_queue_bound: 1024,
             proxy_protocol: false,
@@ -104,6 +105,7 @@ pub fn autodetect(specs: &HostSpecs) -> Result<String, super::ConfigError> {
         },
         resources: ResourcesConfig {
             worker_threads: specs.cpu_cores.clamp(1, 1024),
+            admin_threads: (specs.cpu_cores / 4).clamp(1, 16),
             sequencer_queue_depth: specs.cpu_cores.saturating_mul(4096).clamp(16, 16_777_216),
             merge_pool_threads: (specs.cpu_cores / 8).clamp(0, 256),
             memory_budget_shares: MemoryShares {

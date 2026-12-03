@@ -970,3 +970,82 @@ fn a_rule_naming_both_scram_variants_takes_either_flag() {
         Err(AuthError::ChannelBinding)
     ));
 }
+
+/// The admin plane's listener (SPEC-02 §4, §11, §12.41): its rules are
+/// checked at load — it authenticates a connection, not a database, and by
+/// client certificate only — and it admits by a rule that names it: a rule
+/// on `any` listener never reaches the admin plane.
+#[test]
+fn the_admin_listener_admits_by_its_own_rule_only() {
+    const ADMIN: &str =
+        "[[rules]]\nlistener = \"admin\"\nmethod = \"client_cert\"\ntls = \"verify_full\"\n";
+
+    // At load.
+    let good = PolicyTable::from_toml(ADMIN).expect("an admin rule");
+    assert_eq!(good.rules[0].database, "any");
+    assert_eq!(good.rules[0].methods, vec![AuthMethod::ClientCert]);
+    for (table, needle) in [
+        (
+            "[[rules]]\nlistener = \"admin\"\ndatabase = \"orders\"\nmethod = \"client_cert\"\n",
+            "database must be `any`",
+        ),
+        (
+            "[[rules]]\nlistener = \"admin\"\nmethod = \"scram_sha_256\"\n",
+            "client certificate only",
+        ),
+        (
+            "[[rules]]\nlistener = \"admin\"\nmethod = [\"client_cert\", \"pooler_token\"]\n",
+            "client certificate only",
+        ),
+        (
+            "[[rules]]\nlistener = \"admni\"\nmethod = \"client_cert\"\n",
+            "listener must be uds, tcp, admin or any",
+        ),
+    ] {
+        let err = PolicyTable::from_toml(table).expect_err("refused at load");
+        assert!(err.contains(needle), "{needle}: {err}");
+    }
+
+    // A certificate's identity the map does not know: the data plane's one
+    // generic answer, with no oracle.
+    let mut engine = AuthEngine::new(PolicyTable::from_toml(ADMIN).expect("an admin rule"));
+    let refused = engine
+        .authenticate_admin("ghost", "10.0.0.9")
+        .expect_err("unknown");
+    assert_eq!(refused, AuthError::AuthFailed);
+
+    // A rule on `any` listener — the data plane's own — never reaches the
+    // admin plane, certificate or not.
+    engine.cert_map.insert("alice".into(), "alice".into());
+    let wide = PolicyTable::from_toml(
+        "[[rules]]\nlistener = \"any\"\nmethod = \"client_cert\"\ntls = \"verify_full\"\nscope = [\"read_subtree\"]\n",
+    )
+    .expect("a wide rule");
+    let mut anyone = AuthEngine::new(wide);
+    anyone.cert_map.insert("alice".into(), "alice".into());
+    let refused = anyone
+        .authenticate_admin("alice", "10.0.0.9")
+        .expect_err("a rule on any listener stays on the data plane");
+    assert_eq!(refused, AuthError::NoMatchingRule);
+
+    // The admin's own rule, with its scope bound.
+    let scoped = PolicyTable::from_toml(
+        "[[rules]]\nlistener = \"admin\"\nmethod = \"client_cert\"\ntls = \"verify_full\"\nscope = [\"administer\"]\n",
+    )
+    .expect("an admin rule");
+    let mut admin = AuthEngine::new(scoped);
+    admin.cert_map.insert("alice".into(), "alice".into());
+    let decision = admin
+        .authenticate_admin("alice", "10.0.0.9")
+        .expect("admitted on listener admin");
+    assert_eq!(decision.subject, "alice");
+    assert_eq!(decision.method, AuthMethod::ClientCert);
+    assert_eq!(decision.scope_ceiling, vec!["administer".to_string()]);
+
+    // The data plane's lookup is untouched by an admin rule: the same table
+    // admits no certificate on `tcp`.
+    let refused = admin
+        .authenticate_cert("tcp", "orders", "10.0.0.9", "alice")
+        .expect_err("an admin rule does not reach the data plane");
+    assert_eq!(refused, AuthError::NoMatchingRule);
+}

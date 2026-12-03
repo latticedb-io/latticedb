@@ -17,6 +17,7 @@ cursor_window_rows = 1048576
 cursor_window_bytes = 8388608
 listen_uds = "latticedb.sock"   # relative to the Host directory
 listen_tcp = ""                    # empty = no TCP listener
+listen_admin = ""                  # empty = no admin listener (SPEC-02 §11; mTLS, `ip:port`)
 kernel_queue_bound = 1024        # requests waiting for one database's kernel thread
 proxy_protocol = false        # SPEC-02 §12.20: the TCP listener is behind a PROXY v2 sender
 session_target = 2048              # SPEC-02 §12.26: above 4096 a runtime is needed
@@ -57,6 +58,7 @@ zstd_level = 3
 zstd_min_part_bytes = 4096
 
 [resources]
+admin_threads = 4              # the admin plane's runtime threads
 worker_threads = 32
 sequencer_queue_depth = 65536
 merge_pool_threads = 4

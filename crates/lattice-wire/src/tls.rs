@@ -72,6 +72,15 @@ impl fmt::Display for TlsError {
 
 impl std::error::Error for TlsError {}
 
+/// What a server asks of its clients' certificates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientAuth {
+    /// A client may present nothing; what it presents is verified.
+    Optional,
+    /// No certificate, no connection.
+    Mandatory,
+}
+
 /// A server's TLS material: its certificate chain and key, and the CAs
 /// whose client certificates are verified when a client presents one.
 #[derive(Debug)]
@@ -114,9 +123,38 @@ impl TlsMaterial {
     }
 
     /// The configuration of a server that terminates TLS on the data
-    /// plane. `alpn` is what the listener answers — `h2` on the admin
-    /// listener only, nothing on the data plane (§12.25).
+    /// plane. `alpn` is what the listener answers — nothing on the data
+    /// plane (§12.25).
     pub fn server_config(&self, alpn: &[&str]) -> Result<Arc<ServerConfig>, TlsError> {
+        self.server_config_with(alpn, ClientAuth::Optional)
+    }
+
+    /// The configuration of the admin listener (SPEC-02 §11, §12.41): TLS
+    /// at origin, `h2` negotiated, and a client certificate mandatory — no
+    /// connection stands without one. A missing client CA file is an error
+    /// naming the key, never a fall-back to a weaker state.
+    pub fn admin_server_config(&self) -> Result<Arc<ServerConfig>, TlsError> {
+        if !self.present() {
+            return Err(TlsError::Config {
+                key: "auth.tls_cert_file",
+                reason: "the admin listener is TLS at origin: a certificate is required".into(),
+            });
+        }
+        if self.client_roots.is_empty() {
+            return Err(TlsError::Config {
+                key: "auth.tls_ca_file",
+                reason: "the admin listener verifies client certificates: the client CA file is required"
+                    .into(),
+            });
+        }
+        self.server_config_with(&["h2"], ClientAuth::Mandatory)
+    }
+
+    fn server_config_with(
+        &self,
+        alpn: &[&str],
+        client_auth: ClientAuth,
+    ) -> Result<Arc<ServerConfig>, TlsError> {
         if !self.present() {
             return Err(TlsError::Config {
                 key: "auth.tls_cert_file",
@@ -137,14 +175,19 @@ impl TlsMaterial {
                 })?;
             }
             // A client may present nothing (`client_cert` is a policy
-            // method); what it presents is verified.
-            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-                .allow_unauthenticated()
-                .build()
-                .map_err(|e| TlsError::Config {
-                    key: "auth.tls_ca_file",
-                    reason: format!("the client CA file does not make a verifier: {e}"),
-                })?;
+            // method); what it presents is verified. Only the admin
+            // listener asks for a certificate outright.
+            let mut verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider(),
+            );
+            if client_auth == ClientAuth::Optional {
+                verifier = verifier.allow_unauthenticated();
+            }
+            let verifier = verifier.build().map_err(|e| TlsError::Config {
+                key: "auth.tls_ca_file",
+                reason: format!("the client CA file does not make a verifier: {e}"),
+            })?;
             builder.with_client_cert_verifier(verifier)
         };
         let mut config = builder
@@ -1231,6 +1274,27 @@ mod tests {
         }
     }
 
+    /// One byte, or the end, within `within`: the deadline is its own error.
+    fn a_byte_within(stream: &mut TlsStream, within: Duration) -> io::Result<u8> {
+        let deadline = std::time::Instant::now() + within;
+        let mut byte = [0u8; 1];
+        loop {
+            match stream.read(&mut byte) {
+                Ok(0) => return Ok(0),
+                Ok(_) => return Ok(byte[0]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "no byte within the budget",
+                        ));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// A line through a stream, its newline left out; `None` at the end.
     fn a_line(stream: &mut TlsStream) -> io::Result<Option<Vec<u8>>> {
         let mut line = Vec::new();
@@ -1339,6 +1403,97 @@ mod tests {
             assert_eq!(a_byte(&mut stream).expect("the end"), 0);
         });
         let config = client_material(&ca, false)
+            .client_config()
+            .expect("a client config");
+        let sock = TcpStream::connect(addr).expect("connect");
+        let stream = TlsStream::connect(sock, config, "localhost", Duration::from_secs(5))
+            .expect("the client's handshake");
+        drop(stream);
+        accepted.join().expect("the listener's side");
+    }
+
+    /// The admin listener (SPEC-02 §11, §12.41): no connection stands
+    /// without a client certificate — the listener refuses, and the client
+    /// (TLS 1.3: its handshake stands until it reads) meets the alert at its
+    /// first byte — while one the CA signed is admitted; `h2` is what the
+    /// listener offers. A missing certificate or client CA file is an error
+    /// naming its key.
+    #[test]
+    fn the_admin_listener_demands_a_client_certificate() {
+        let ca = authority();
+        let none = TlsMaterial::none()
+            .admin_server_config()
+            .expect_err("no certificate is configured");
+        assert!(none.to_string().contains("auth.tls_cert_file"), "{none}");
+        let (bare, _) = material(&ca);
+        let mut bare = bare;
+        bare.client_roots.clear();
+        let no_ca = bare
+            .admin_server_config()
+            .expect_err("no client CA is configured");
+        assert!(no_ca.to_string().contains("auth.tls_ca_file"), "{no_ca}");
+        assert!(
+            bare.server_config(&[]).is_ok(),
+            "the data plane takes the same material as it stands"
+        );
+
+        let (server, _) = material(&ca);
+        let config = server
+            .admin_server_config()
+            .expect("an admin server config");
+        assert_eq!(config.alpn_protocols, vec![b"h2".to_vec()]);
+
+        // Without a certificate: the listener refuses, and the client meets
+        // the alert — no byte of application data crosses.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("an address");
+        let accepted = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().expect("a client");
+            TlsStream::accept(sock, config, Duration::from_secs(5))
+        });
+        let config = client_material(&ca, false)
+            .client_config()
+            .expect("a client config");
+        let sock = TcpStream::connect(addr).expect("connect");
+        let mut stream = TlsStream::connect(sock, config, "localhost", Duration::from_secs(5))
+            .expect("TLS 1.3: the client learns the refusal when it reads");
+        // A refusal comes at once or not at all: the socket's own read
+        // timeout is what makes "not at all" an answer.
+        stream
+            .socket()
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("a read timeout");
+        let met = a_byte_within(&mut stream, Duration::from_secs(5))
+            .expect_err("no byte of application data comes back");
+        assert_ne!(
+            met.kind(),
+            io::ErrorKind::TimedOut,
+            "the listener refused — it did not just stay silent"
+        );
+        let refused = accepted
+            .join()
+            .expect("the listener's side")
+            .err()
+            .expect("the listener refuses");
+        assert!(matches!(refused, TlsError::Tls(_)), "{refused}");
+
+        // With one the CA signed: admitted, and the listener sees it.
+        let config = server
+            .admin_server_config()
+            .expect("an admin server config");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("an address");
+        let accepted = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().expect("a client");
+            let mut stream =
+                TlsStream::accept(sock, config, Duration::from_secs(5)).expect("the handshake");
+            assert!(
+                stream.peer_certificate().is_some(),
+                "the client's certificate"
+            );
+            assert_eq!(a_byte(&mut stream).expect("the end"), 0);
+        });
+        let config = client_material(&ca, true)
             .client_config()
             .expect("a client config");
         let sock = TcpStream::connect(addr).expect("connect");

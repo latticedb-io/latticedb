@@ -8,6 +8,45 @@ repository.workspace = true
 [dependencies]
 lattice-tx = { path = "../lattice-tx" }
 lattice-storage = { path = "../lattice-storage" }
+lattice-wire = { path = "../lattice-wire" }
+tracing = "0.1"
+tonic = { version = "0.14.9", default-features = false, features = [
+    "channel",
+    "codegen",
+    "router",
+    "server",
+] }
+prost = "0.14.6"
+tonic-prost = "0.14.9"
+tokio = { version = "1.54.1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+# HTTP/2 per connection: the listener drives it itself, as tonic's server
+# loop does, to bind each connection's authenticated subject to its requests.
+axum = { version = "0.8.9", default-features = false }
+hyper = { version = "1.12.0", default-features = false }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+hyper-util = { version = "0.1.21", default-features = false, features = [
+    "server-auto",
+    "service",
+    "tokio",
+] }
+# The same provider the data plane's TLS runs on (`lattice_wire::tls`).
+tokio-rustls = { version = "0.26.6", default-features = false, features = [
+    "logging",
+    "ring",
+    "tls12",
+] }
+
+[build-dependencies]
+prost-build = "0.14.6"
+tonic-prost-build = "0.14.9"
+protoc-bin-vendored = "3.3.0"
 
 [lints]
 workspace = true

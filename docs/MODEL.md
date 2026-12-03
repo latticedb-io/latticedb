@@ -623,6 +623,44 @@ checkpoint makes a stream seek again.
   database on `engine.timer_wheel_tick_ms`; SIGINT or SIGTERM stop it
   cleanly. The Host directory must be a Host before the auth files go into it
   (the registry's law, §4); their relative paths resolve against it.
+- **[S] The admin plane's listener** (§11, §12.41 — DEC-41; T-401):
+  `network.listen_admin` — empty in every profile, so none; an address starts
+  one TCP listener, TLS at origin with a client certificate mandatory (the
+  data plane's own `auth.tls_*` material), HTTP/2 only, on
+  `resources.admin_threads` tokio workers inside `lattice-admin`. Tokio lives
+  there and in the tests that drive it, in no kernel crate: a workspace test
+  walks every kernel crate's dependencies and fails on a runtime.
+- **[S] The admin rule** (§4, §12.41): a policy rule on listener `admin` names
+  `database = "any"` and `client_cert` only — refused at load otherwise, as is
+  a rule whose `listener` is not `uds`, `tcp`, `admin` or `any`. A verified
+  certificate names a subject through the identity map and is admitted only by
+  a rule that names listener `admin`: a rule on `any` listener stays on the
+  data plane. The connection stands at `verify_full`; the rule's scope bound
+  travels with it. A TLS 1.3 client's handshake completes from its own side
+  before the listener's verdict — the refusal is an alert at its first byte,
+  and no call of it is served.
+- **[D] Every admin call crosses the kernel thread's queue** (`Request::Admin`),
+  as a wire request does; the standing and the counters are read in the kernel
+  thread itself. A full queue or a thread that does not answer in the
+  listener's keepalive budget is `UNAVAILABLE`, by name.
+- **[D] What `Health` reports** (§12.41): the last LSN; the compaction state is
+  the MANIFEST's standing — generation, snapshot id, parts, the last LSN the
+  checkpoint folded in (a fresh database stands at its first, empty snapshot:
+  no LSN folded in, no parts) — and the automatic checkpoints run and failed
+  since open; the journal lag is the journal beyond the last checkpoint, in
+  bytes and in LSNs: what a recovery would replay.
+- **[S] The wrong plane** (WPT-1.2 — `WRONG_PLANE 0x031B`, DEC-41): the HTTP/2
+  client preface on a data-plane listener is answered by the wire's ERROR with
+  that code, and the connection ends before any AUTH could be read; a wire
+  HELLO on the admin listener gets the same frame on that listener's TLS,
+  echoing the request's id, and nothing of it reaches HTTP/2. No execution
+  crosses either way.
+- **[D] Metrics over the admin plane** (§11, §12.41): `Metrics.Scrape` and a
+  plain `GET /metrics` serve the same Prometheus text, every sample labeled
+  `database="<key>"`; one database failing fails a scrape whole. Memory arenas
+  are exposed nowhere until the allocator is wired (ED-70) — no number is
+  invented; lock contention reads zero on the wire path, whose only executor
+  is the kernel thread (the lock table is the library handle's).
 
 ## 9. Words with exactly one meaning
 
@@ -728,3 +766,8 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-409 mutations | three mutants (M22, M22b, M26) counted as killed while failing to compile | a compile failure is not a kill: no test ran, so three of §5's resume behaviors were uncovered — and one truly was (a watch that sent nothing) | re-pointed, a test written (ED-65); the script reports `BROKEN`, never `killed`, when no test ran |
 | T-409 spec draft | DEC-33's field table written from memory: choices as `u8` codes, `form` as a `u16` | the codec carries a choice as its token (`dense`, `finalizing`, `by_state`…) and `form` as a `u64` index; `created_at_us`/`age_us` are the only wide scalars beside the counts | the table re-derived from the codec before the entry landed — a name is not a definition (AGENTS rule 11) |
 | T-314 kernel | cursors were removed only by a fetch of their own session: a session that ended with cursors open kept them forever | §8: "idle cursor TTL 60 s, server-side GC" | `forget_cursors` at session end, `gc_cursors` past the TTL |
+| T-401 listener | "compaction state" and "journal lag" taken as names to fill later | defined nowhere in the contract; a name is not a definition (rule 11) | DEC-41 defines both from the MANIFEST and the checkpoint counters; written here in §8a |
+| T-401 listener | mTLS tested as "the client's handshake fails" — and it passes: in TLS 1.3 the client completes before the server's verdict on its certificate | the refusal is the server's alert, met at the client's first byte | the tests assert the first byte or the call; the unit test says why (DEC-41 (2)) |
+| T-401 listener | the first byte was read to classify a connection and re-prepended for HTTP/2 — and the wire refusal read that copy back as part of the header: a 15 KiB wait that never ended; the WPT-1.2 test hung for the run's whole cap | one byte, two readers | the wire refusal reads the raw stream (`refuse_wire`); WPT-1.2's reads are bounded |
+| T-401 tests | "no refused connection authenticated" asserted on a count over the process-wide log | tests in one binary share one process and one log; the count moved under other tests, and the admin's own certificate is an authentication too | dropped for the structural fact: each refused connection ended before AUTH (closed after the ERROR frame) |
+| T-401 spec | §7's closed code list lacked `NO_OPEN_TXN 0x031A` | §12.19 and §12.23 added it to the registry; the list never followed | the list names it, and `WRONG_PLANE 0x031B` (DEC-41) |

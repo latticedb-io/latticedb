@@ -345,8 +345,12 @@ journal facts; re-derivable at replay; wall-clock never enters predicates.
 
 ## 12. Observability
 
-- Admin gRPC: health, metrics (Prometheus exposition), `plan_schema_txn` dry-run,
-  compaction controls, audit journal streaming/export (phase v1.x), slow-cursor traces.
+- Admin gRPC (SPEC-02 §11, §12.41): health, metrics (Prometheus exposition — `Metrics.Scrape`
+  and a plain `GET /metrics`), `plan_schema_txn` dry-run, compaction controls, audit journal
+  streaming/export (phase v1.x), slow-cursor traces. Its listener is `network.listen_admin`:
+  TLS at origin with a client certificate mandatory, HTTP/2 only, on `resources.admin_threads`
+  tokio workers confined to `lattice-admin` (§3); a rule on listener `admin` admits a subject,
+  and every call crosses the kernel thread's bounded queue like a wire request.
 - Watch bus doubles as the audit feed: every state motion, action, and authorization
   decision is an epoch-ordered event.
 

@@ -1,0 +1,70 @@
+// LatticeDB admin plane, v1 (SPEC-02 §11): a separate listener, mandatory
+// mTLS, the Host's dedicated subjects. It reads and dry-runs; data-plane
+// write semantics are never exposed here.
+syntax = "proto3";
+
+package latticedb.admin.v1;
+
+// A call names the database it is about by the key HELLO names (SPEC-02 §3).
+message DatabaseRequest {
+  string key = 1;
+}
+
+// Health (§11): liveness, readiness, the compaction state, the journal lag.
+service Health {
+  // Liveness: an answer is the proof — the admin plane's own threads run.
+  rpc Liveness(LivenessRequest) returns (LivenessResponse) {}
+  // Readiness: the database is served and its kernel thread answers.
+  rpc Readiness(DatabaseRequest) returns (ReadinessResponse) {}
+  // The database's standing: its last LSN, its compaction state.
+  rpc Status(DatabaseRequest) returns (StatusResponse) {}
+}
+
+message LivenessRequest {}
+
+message LivenessResponse {}
+
+message ReadinessResponse {
+  bool ready = 1;
+  // Empty when ready; otherwise why not.
+  string reason = 2;
+}
+
+message StatusResponse {
+  uint64 last_lsn = 1;
+  CompactionState compaction = 2;
+}
+
+// The compaction's standing (SPEC-03 §7). The journal lag is what a
+// recovery would replay: the journal beyond the last checkpoint.
+message CompactionState {
+  // Absent until a checkpoint stands (this open's or an earlier one's).
+  Checkpoint last_checkpoint = 1;
+  uint64 journal_bytes_since_checkpoint = 2;
+  uint64 lsns_since_checkpoint = 3;
+  // The automatic checkpoints that ran, and failed to run, since open
+  // (SPEC-03 §9.13).
+  uint64 checkpoints_auto = 4;
+  uint64 checkpoint_failures = 5;
+}
+
+// What a checkpoint left: the MANIFEST's own standing.
+message Checkpoint {
+  uint64 generation = 1;
+  uint64 snapshot_id = 2;
+  uint64 parts = 3;
+  // The last LSN the checkpoint folded in.
+  uint64 created_lsn = 4;
+}
+
+// Metrics (§11): the Prometheus exposition. `Scrape` carries it as text;
+// a plain `GET /metrics` on the listener's own address serves the same
+// text to a scraper, under the same mTLS.
+service Metrics {
+  rpc Scrape(DatabaseRequest) returns (ScrapeResponse) {}
+}
+
+message ScrapeResponse {
+  // Prometheus text exposition format 0.0.4.
+  string exposition = 1;
+}

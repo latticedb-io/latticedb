@@ -128,6 +128,32 @@ pub struct CheckpointReport {
     pub created_lsn: u64,
 }
 
+/// What a checkpoint left, as the MANIFEST holds it: the standing that
+/// survives a reopen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandingCheckpoint {
+    pub generation: u64,
+    pub snapshot_id: u64,
+    pub parts: u64,
+    /// The last LSN the checkpoint folded in.
+    pub created_lsn: u64,
+}
+
+/// The database's standing for the admin plane (SPEC-02 §11): its last
+/// LSN, and the compaction's — the checkpoint and the journal beyond it,
+/// the journal lag a recovery would replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Standing {
+    pub last_lsn: u64,
+    /// `None` until a checkpoint stands — this open's or an earlier one's.
+    pub checkpoint: Option<StandingCheckpoint>,
+    pub journal_bytes_since_checkpoint: u64,
+    pub lsns_since_checkpoint: u64,
+    /// The automatic checkpoints that ran, and failed to run, since open.
+    pub checkpoints_auto: u64,
+    pub checkpoint_failures: u64,
+}
+
 /// What one open recovered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenReport {
@@ -1255,6 +1281,27 @@ impl Kernel {
 
     pub fn last_lsn(&self) -> u64 {
         self.journal.next_lsn() - 1
+    }
+
+    /// The database's standing as the admin plane reports it (SPEC-02
+    /// §11): [`Standing`], read from the journal, the MANIFEST and the
+    /// checkpoint counters. Writes nothing.
+    pub fn standing(&self) -> Standing {
+        let last_lsn = self.last_lsn();
+        let created_lsn = self.manifest.created_lsn;
+        Standing {
+            last_lsn,
+            checkpoint: (self.manifest.snapshot_id > 0).then_some(StandingCheckpoint {
+                generation: self.manifest.generation,
+                snapshot_id: self.manifest.snapshot_id,
+                parts: self.manifest.parts.len() as u64,
+                created_lsn,
+            }),
+            journal_bytes_since_checkpoint: self.journal_since_checkpoint,
+            lsns_since_checkpoint: last_lsn.saturating_sub(created_lsn),
+            checkpoints_auto: self.auto_checkpoints,
+            checkpoint_failures: self.checkpoint_failures,
+        }
     }
 
     pub fn in_txn(&self, session: u64) -> bool {

@@ -206,6 +206,22 @@ and, where a contract decision is involved, its DEC.
   kernel half — a hundred writes counted against the journal's own frames
   and the clock's own span; the outcome partition; a discarded txn; reads
   and the exposition; contention); 11 mutations killed in all.
+- **T-401 (2/3): the admin plane's listener** (SPEC-02 §11, DEC-41).
+  `network.listen_admin` starts it — TLS at origin with a client certificate
+  mandatory, HTTP/2 only, `resources.admin_threads` workers — admitting a
+  subject only by a policy rule on listener `admin`. It serves gRPC `Health`
+  (`Liveness`, `Readiness`, `Status`: the last LSN, the compaction state and
+  the journal lag) and `Metrics.Scrape` (the Prometheus exposition, labeled by
+  database), and a plain `GET /metrics` for a scraper. New registry code
+  `WRONG_PLANE` (0x031B): each listener refuses the other's plane (WPT-1.2).
+  Policy tables are stricter at load: a rule's `listener` must be `uds`,
+  `tcp`, `admin` or `any`, and an `admin` rule names `database = "any"` and
+  `client_cert` only. First tokio in the workspace, confined to
+  `lattice-admin`; a workspace test now walks every kernel crate's
+  dependencies and fails on an async runtime (replacing the text search).
+  Tests: `latticedb` admin, 6 (WPT-11.1's Host half, WPT-1.2); host_serve, 1;
+  `lattice-wire` auth_wpt4, 1, and the mandatory TLS config; config_wpt10
+  (two keys); the dependency fence, 3; 18 mutations killed in all.
 
 
 ### Changed
