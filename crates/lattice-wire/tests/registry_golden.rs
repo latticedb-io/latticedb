@@ -298,6 +298,7 @@ const EVENT_REFS: &[(u16, u16, &str)] = &[
     (evref::MISSING, 0x018A, "event: missing"),
     (evref::ON_DEADLINE, 0x018B, "event: on_deadline"),
     (evref::CANCEL_SIBLINGS, 0x018C, "event: cancel_siblings"),
+    (evref::ARMED, 0x018D, "event: armed"),
 ];
 
 /// §12.33: the schema plane's envelope.
@@ -441,7 +442,7 @@ fn the_event_references_are_the_registry() {
     let refs = check("event reference", EVENT_REFS);
     let mut numbers = refs.to_vec();
     numbers.sort();
-    assert_eq!(numbers, (0x0180..=0x018C).collect::<Vec<u16>>());
+    assert_eq!(numbers, (0x0180..=0x018D).collect::<Vec<u16>>());
     for (name, table) in [
         ("control", CONTROL),
         ("write", WRITE),
@@ -478,6 +479,7 @@ fn the_event_references_are_the_registry() {
             missing: vec![lattice_schema::key::Key::parse("has_title").expect("a key")],
             on_deadline: Some(lattice_schema::key::Key::parse("expire").expect("a key")),
             cancelled: vec![lattice_core::ids::NodeId(3)],
+            armed: Some(lattice_schema::key::Key::parse("linger").expect("a key")),
         },
     );
     let mut keys = written.keys();
@@ -492,6 +494,7 @@ fn the_event_references_are_the_registry() {
     assert_eq!(read.actor_class.as_deref(), Some("guard"));
     assert_eq!(read.what.as_deref(), Some("edge_linked"));
     assert_eq!(read.cancel_siblings, vec![3]);
+    assert_eq!(read.armed.as_deref(), Some("linger"));
 }
 
 /// §12.23's pools above 0x0100: each family inside the pool §12.32 gives

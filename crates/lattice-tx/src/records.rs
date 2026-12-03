@@ -107,6 +107,10 @@ pub enum RecordData {
         payload: Option<Value>,
         from: Key,
         to: Key,
+        /// The transition the timer was armed for, when a deadline fired
+        /// `transition` in its place (SPEC-03 §9.15): the timer's record
+        /// alone carries it, and a record written before it carries none.
+        armed: Option<Key>,
     },
     SchemaTxn {
         ops: Vec<SchemaOp>,
@@ -265,7 +269,11 @@ impl Record {
                 payload,
                 from,
                 to,
+                armed,
             } => {
+                // The transition the timer was armed for belongs to the
+                // timer's record alone (SPEC-03 §9.15).
+                debug_assert!(armed.is_none() || *actor == ActorClass::Timer);
                 out.extend_from_slice(&node.to_le_bytes());
                 put_key(&mut out, transition);
                 out.push(actor_code(*actor));
@@ -279,6 +287,12 @@ impl Record {
                 }
                 put_key(&mut out, from);
                 put_key(&mut out, to);
+                // Written only where carried: a record without it ends at
+                // `to`, as every record written before it does.
+                if let Some(armed) = armed {
+                    out.push(1);
+                    put_key(&mut out, armed);
+                }
             }
             SchemaTxn { ops } => out.extend_from_slice(&lattice_schema::opslog::encode_ops(ops)),
             Grant { grant } => {
@@ -445,6 +459,26 @@ impl Record {
                 };
                 let from = r.key()?;
                 let to = r.key()?;
+                // The transition the timer was armed for (SPEC-03 §9.15): a
+                // record that ends here was written before it carried one.
+                let armed = if r.finished() {
+                    None
+                } else {
+                    match r.u8()? {
+                        1 => Some(r.key()?),
+                        other => {
+                            return Err(RecordError::BadTag {
+                                field: "armed",
+                                tag: other,
+                            });
+                        }
+                    }
+                };
+                if armed.is_some() && actor != ActorClass::Timer {
+                    return Err(RecordError::NotTheTimer {
+                        actor: actor_code(actor),
+                    });
+                }
                 RecordData::Action {
                     node,
                     transition,
@@ -453,6 +487,7 @@ impl Record {
                     payload,
                     from,
                     to,
+                    armed,
                 }
             }
             RecordKind::SchemaTxn => RecordData::SchemaTxn {
@@ -629,12 +664,31 @@ fn decode_ops(r: &mut Reader<'_>) -> Result<Vec<SchemaOp>, RecordError> {
 /// is the authority: the caller refuses rather than guesses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordError {
-    Truncated { need: usize, have: usize },
-    Trailing { bytes: usize },
-    BadText { reason: String },
-    BadValue { reason: String },
-    BadOps { reason: String },
-    BadTag { field: &'static str, tag: u8 },
+    Truncated {
+        need: usize,
+        have: usize,
+    },
+    Trailing {
+        bytes: usize,
+    },
+    BadText {
+        reason: String,
+    },
+    BadValue {
+        reason: String,
+    },
+    BadOps {
+        reason: String,
+    },
+    BadTag {
+        field: &'static str,
+        tag: u8,
+    },
+    /// An ACTION record names the transition it was armed for, but its
+    /// actor is not the timer: only the timer's record can (SPEC-03 §9.15).
+    NotTheTimer {
+        actor: u8,
+    },
 }
 
 impl fmt::Display for RecordError {
@@ -649,6 +703,12 @@ impl fmt::Display for RecordError {
             Self::BadOps { reason } => write!(f, "record op-log invalid: {reason}"),
             Self::BadTag { field, tag } => {
                 write!(f, "record field `{field}` has unknown tag {tag:#04x}")
+            }
+            Self::NotTheTimer { actor } => {
+                write!(
+                    f,
+                    "record field `armed` names the timer's place, but the actor is {actor}"
+                )
             }
         }
     }

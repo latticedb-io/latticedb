@@ -533,8 +533,8 @@ checkpoint makes a stream seek again.
   enabled?}` and its references (SPEC-02 §12.34, DEC-34 and DEC-35; T-410): flat optional
   tags `0x0180–0x018C` — `from`/`to`/`by_subject`/`actor_class`/`cause` on a state event,
   `attr` on an attribute event, `what`/`type`/`parent`/`other` on a structure event,
-  `missing` on a disabling, `on_deadline` on a deadline's action, `cancel_siblings` on a
-  guard's firing. **Pinned where the event is emitted** (the owner's law, DEC-34): what the
+  `missing` on a disabling, `on_deadline` and `armed` on a deadline's action,
+  `cancel_siblings` on a guard's firing. **Pinned where the event is emitted** (the owner's law, DEC-34): what the
   emission point knows — the unit's own records and the state there — is carried, what it
   does not know is absent, and a later lookup is never equivalent. A node's initial state
   carries no cause (it is the creation, which the unit's `node_added` says); an event is a
@@ -676,6 +676,7 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-410 kernel | a node spawned by an action's effect had a state event and no `node_added`; the guard path had both | SPEC-04 §6: `node_added {node, type, parent}` for every creation | emitted at the engine-authored `ADD_VERTEX` record (ED-67) |
 | T-410 kernel | a rewrite of the guard-firing loop dropped the cancelled sibling's action event | DEC-11: the cancellation is one action event naming the transition | restored before merge — `dec_11_a_guard_fired_transition_cancels_siblings_as_derived_state` caught it |
 | T-410 tests | a deadline drawn `open → failed` in a test schema | the catalog ranks states: with that edge `fail` (`running → failed`) goes backward — refused by name | the deadline sits on `running`, beside its alternatives |
+| T-410 spec | `deadline_fired {node, transition, on_deadline}` read with one transition on the wire: the armed one "is not in the record, so not on the wire" (SQ-71 as first written) | the shape names two; the owner's answer: a record carries what happened and why — the armed transition is the timer's record's field (SPEC-03 §9.15), and the event's reference `armed` | `ACTION {…, armed?}`, a tagged tail; wire `0x018D armed` |
 | T-319 listener | a client's PONG fell to the session loop's last arm: `ERROR "unexpected frame"` | §5: PING/PONG both directions — a client answering a keepalive got a frame it never asked for, and one pairing replies in order got that ERROR as its next reply | taken, answered with nothing (ED-68); `a_pong_answering_the_keepalive_is_taken_and_leaves_nothing_on_the_stream` |
 | T-319 listener | Nagle left on every accepted TCP connection | a reply and its unit's events are two small segments; the second waits for a delayed ACK — 40.9 ms a pair, measured on loopback | `TCP_NODELAY` at accept, on both ends by DEC-36 (ED-69) |
 | T-410 tests | MCT-6.2's wire half was believed covered: the kernel filters the feed by grants, and a socket test showed only a refusal | the binding row says zero events from outside a granted subtree across 500 mutations — nothing showed it over a socket, and no mutant pinned the feed's filter | `mct_6_2_wire_a_granted_subtree_hears_nothing_from_outside_it`; M171 |

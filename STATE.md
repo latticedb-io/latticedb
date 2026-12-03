@@ -348,3 +348,6 @@ no unplanned features. Every test is functional (data/state assertions), never "
   the tree; never share a call between starting it and a command that can fail; before any
   commit, read `git diff` of every file the script touches.
 - The name filter is a prefix: `M1` runs M1 and every M1xx.
+- SQ-71 closed (2026-12-02): `RecordData::Action { armed: Option<Key> }` - a tagged tail
+  `[1][key]` after `to` (SPEC-03 §9.15); legal only for the timer (RecordError::NotTheTimer);
+  `References.armed`, wire `event_tags::ARMED = 0x018D`. Every constructor of Action names it.

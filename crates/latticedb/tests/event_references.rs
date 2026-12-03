@@ -526,12 +526,15 @@ fn a_guard_a_mirror_and_a_deadline_say_what_moved_the_node() {
             by_subject: r("timer"),
             actor_class: r("timer"),
             on_deadline: r("expire"),
+            // The journal's record says in whose place it fired (SPEC-03
+            // §9.15) — `transition` to the gateway's `deadline_fired`.
+            armed: r("linger"),
             ..Default::default()
         },
         "{}",
         show(fired)
     );
-    assert_eq!(fired.transition, r("expire"));
+    assert_eq!(fired.transition, r("expire"), "the one that fired");
     let swept = one(&expired, KIND_STATE, late_task, None);
     assert_eq!(
         refs_of(swept),

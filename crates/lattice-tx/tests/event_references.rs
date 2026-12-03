@@ -15,7 +15,8 @@ use lattice_schema::key::Key;
 use lattice_schema::txn::SchemaOp;
 use lattice_storage::journal::{self, RecordKind};
 use lattice_tx::{
-    Cause, Command, EngineState, Event, EventKind, Kernel, Record, References, Reply, StructKind,
+    Cause, Command, EngineState, Event, EventKind, Kernel, Record, RecordData, References, Reply,
+    StructKind,
 };
 
 type Refusal = Result<Reply, lattice_tx::KernelError>;
@@ -259,7 +260,7 @@ fn show(e: &Event) -> String {
             .unwrap_or_default()
     };
     format!(
-        "{:?} node={} transition={} enabled={:?} from={} to={} subject={:?} actor={:?} cause={:?} attr={} type={} parent={} what={:?} other={} missing=[{}] on_deadline={} cancelled=[{}]",
+        "{:?} node={} transition={} enabled={:?} from={} to={} subject={:?} actor={:?} cause={:?} attr={} type={} parent={} what={:?} other={} missing=[{}] on_deadline={} armed={} cancelled=[{}]",
         e.kind,
         e.node.0,
         word(&e.transition),
@@ -284,6 +285,7 @@ fn show(e: &Event) -> String {
             .collect::<Vec<_>>()
             .join(","),
         word(&r.on_deadline),
+        word(&r.armed),
         r.cancelled
             .iter()
             .map(|n| n.0.to_string())
@@ -643,12 +645,13 @@ fn a_cancelled_sibling_is_said_with_its_motion() {
     kernel.close().expect("close");
 }
 
-/// A deadline is the timer's doing: its action event carries the actor
-/// `timer` and the transition that fired in the armed one's place, and the
-/// state event says `cause: timer`.
+/// A deadline is the timer's doing: its record names the transition that
+/// fired and the one it was armed for (SPEC-03 §9.15) — its action event
+/// carries the actor `timer`, `on_deadline`, and `armed` — and the state
+/// event says `cause: timer`.
 #[test]
 fn a_deadline_fires_as_the_timer() {
-    let (mut kernel, _dir) = open("refs-deadline");
+    let (mut kernel, wait_dir) = open("refs-deadline");
     schema(&mut kernel, deadline_ops()).expect("a deadline");
     let wait = create(&mut kernel, "wait", None, vec![]);
     action(&mut kernel, wait, "begin").expect("pending: `finish` is armed");
@@ -669,10 +672,33 @@ fn a_deadline_fires_as_the_timer() {
             subject: Some("timer".into()),
             actor: Some(ActorClass::Timer),
             on_deadline: k("give_up"),
+            armed: k("finish"),
             ..Default::default()
         },
         "{}",
         show(fired)
+    );
+    // The journal says why: the record carries the armed transition, and
+    // replay reads it back.
+    let mut said = Vec::new();
+    journal::recover(&wait_dir.join("journal"), |txn| {
+        for rec in &txn.records {
+            if rec.kind == RecordKind::Action {
+                let RecordData::Action { armed, .. } = Record::decode(rec.kind, &rec.payload)
+                    .expect("decodes")
+                    .data
+                else {
+                    panic!("an ACTION record");
+                };
+                said.push(armed.map(|k| k.as_str().to_string()));
+            }
+        }
+    })
+    .expect("the journal recovers");
+    assert_eq!(
+        said,
+        vec![None, Some("finish".to_string())],
+        "a subject's record carries none; the timer's carries the armed one"
     );
     assert_eq!(
         one(&events, EventKind::State, wait).refs,

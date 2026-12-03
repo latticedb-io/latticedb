@@ -669,6 +669,7 @@ fn sgt_9_2_state_motion_is_one_journaled_action_record() {
         payload,
         from,
         to,
+        ..
     } = &txns.last().expect("action txn").2[0].data
     else {
         panic!("last record must be an ACTION");

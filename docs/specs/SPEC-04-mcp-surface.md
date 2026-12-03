@@ -210,9 +210,10 @@ concurrent subscriptions per session: 16.
    sibling); a structure event carries `what` — `node_added` | `node_removed` |
    `edge_linked` | `edge_unlinked` — with `type`, `parent` (absent for a root) and, for an
    edge, `other`; `action_fired` gains `cancel_siblings` (a guard's firing) and, for a
-   deadline, `on_deadline` — `deadline_fired` **is** an `action_fired` with
-   `actor_class: timer` (no event kind is added for it: §9's bit 5 stays reserved), whose
-   `transition` is the one that fired in the armed one's place; the armed transition is
-   not in the journal's record and so is not on the wire (SQ-71). A field the gateway
-   does not find on the wire is absent in the shape — never filled by a read (DEC-34).
-   Implementation: T-410.
+   deadline, `on_deadline` and `armed` — `deadline_fired` **is** an `action_fired` with
+   `actor_class: timer` (no event kind is added for it: §9's bit 5 stays reserved): its
+   `transition` is `armed`, the transition the timer was armed for, and its `on_deadline`
+   the one that fired in its place. The armed transition is in the journal's record
+   (SPEC-03 §9.15 — SQ-71, decided by the owner) and on the wire as `armed` (SPEC-02
+   §12.37). A field the gateway does not find on the wire is absent in the shape — never
+   filled by a read (DEC-34). Implementation: T-410.

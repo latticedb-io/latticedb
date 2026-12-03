@@ -1169,14 +1169,25 @@ pub fn history_events(
                 from,
                 to,
                 payload,
+                armed,
             } if *n == node => out.push(event(
-                "action",
-                format!(
-                    "`{transition}` {from} → {to} ({actor:?}){}",
-                    payload
-                        .as_ref()
-                        .map_or_else(String::new, |p| format!(" with payload {p:?}"))
-                ),
+                if armed.is_some() {
+                    "deadline_fired"
+                } else {
+                    "action"
+                },
+                match armed {
+                    // The record says why (SPEC-03 §9.15).
+                    Some(armed) => {
+                        format!("`{armed}`'s deadline fired `{transition}` {from} → {to}")
+                    }
+                    None => format!(
+                        "`{transition}` {from} → {to} ({actor:?}){}",
+                        payload
+                            .as_ref()
+                            .map_or_else(String::new, |p| format!(" with payload {p:?}"))
+                    ),
+                },
                 Some(subject.clone()),
             )),
             _ => {}

@@ -437,6 +437,10 @@ pub mod event_tags {
     pub const ON_DEADLINE: u16 = 0x018B;
     /// `list<u32>` — `action`: the siblings a guard's firing cancelled.
     pub const CANCEL_SIBLINGS: u16 = 0x018C;
+    /// `string` — `action` by the timer: the transition that was armed, in
+    /// whose place `on_deadline` fired — `transition` to SPEC-04 §6's
+    /// `deadline_fired` (the journal's record carries it, SPEC-03 §9.15).
+    pub const ARMED: u16 = 0x018D;
 }
 
 /// An EVENT frame's references, as a client reads them (§12.34).
@@ -454,6 +458,8 @@ pub struct EventReferences {
     pub other: Option<u32>,
     pub missing: Vec<String>,
     pub on_deadline: Option<String>,
+    /// The transition that was armed, in whose place `on_deadline` fired.
+    pub armed: Option<String>,
     pub cancel_siblings: Vec<u32>,
 }
 
@@ -498,6 +504,7 @@ pub fn put_references(t: &mut TlvMap, refs: &lattice_tx::References) {
         t.put(event_tags::MISSING, crate::tlv::encode_list(&rules));
     }
     word(t, event_tags::ON_DEADLINE, &refs.on_deadline);
+    word(t, event_tags::ARMED, &refs.armed);
     if !refs.cancelled.is_empty() {
         let siblings: Vec<Vec<u8>> = refs
             .cancelled
@@ -610,6 +617,7 @@ pub fn references_of(t: &TlvMap) -> Result<EventReferences, WatchError> {
         other: node(event_tags::OTHER)?,
         missing,
         on_deadline: text(event_tags::ON_DEADLINE)?,
+        armed: text(event_tags::ARMED)?,
         cancel_siblings,
     })
 }

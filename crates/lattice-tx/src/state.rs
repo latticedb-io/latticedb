@@ -195,6 +195,9 @@ pub struct References {
     pub missing: Vec<Key>,
     /// `deadline_fired`: the transition that fired in the armed one's place.
     pub on_deadline: Option<Key>,
+    /// `deadline_fired`: the transition that was armed — in whose place the
+    /// timer fired (`transition` to SPEC-04's shape).
+    pub armed: Option<Key>,
     /// A guard's firing: the siblings it cancelled.
     pub cancelled: Vec<NodeId>,
 }
@@ -824,6 +827,10 @@ impl EngineState {
                             Self::containment(instance_of, parent_type.as_ref(), &type_key)?;
                         }
                     }
+                    // The record says what happened and why (SPEC-03 §9.15):
+                    // the transition that fired, and the armed one in whose
+                    // place — known here, to the planner, and nowhere else
+                    // once the record applies.
                     records.push(Record::new(RecordData::Action {
                         node: due.node.0,
                         transition: on_deadline.clone(),
@@ -832,6 +839,7 @@ impl EngineState {
                         payload: None,
                         from,
                         to,
+                        armed: Some(due.transition.clone()),
                     }));
                     for (offset, instance_of) in spawned.iter().enumerate() {
                         records.push(Record::new(RecordData::AddVertex {
@@ -1462,6 +1470,7 @@ impl EngineState {
             payload: payload.cloned(),
             from: check.from.clone(),
             to: check.to.clone(),
+            armed: None,
         }));
         for (i, (instance_of, _)) in check.spawns.iter().enumerate() {
             records.push(Record::new(RecordData::AddVertex {
@@ -2339,6 +2348,7 @@ impl EngineState {
                 payload,
                 from,
                 to,
+                armed,
             } => {
                 let node = NodeId(*node);
                 let outcome = self
@@ -2392,6 +2402,7 @@ impl EngineState {
                         subject: Some(subject.clone()),
                         actor: Some(*actor),
                         on_deadline: timer.then(|| transition.clone()),
+                        armed: armed.clone(),
                         cancelled: outcome
                             .cancelled
                             .iter()

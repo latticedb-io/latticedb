@@ -234,6 +234,7 @@ fn action_layout() {
             payload: None,
             from: key("open"),
             to: key("running"),
+            armed: None,
         }),
         RecordKind::Action,
         // node | "start" | human | "alice" | no payload | "open" | "running"
@@ -248,11 +249,106 @@ fn action_layout() {
             payload: Some(Value::str("go").unwrap()),
             from: key("open"),
             to: key("running"),
+            // A timer's record written before §9.15: no armed transition.
+            armed: None,
         }),
         RecordKind::Action,
         // … | timer(3) | "timer" | payload: len 7 = tag Str, len 2, "go" | …
         "0400000005007374617274030500000074696d657201070000000502000000676f04006f70656e070072756e6e696e67",
     );
+    golden(
+        Record::new(RecordData::Action {
+            node: 4,
+            transition: key("expire"),
+            actor: ActorClass::Timer,
+            subject: "timer".into(),
+            payload: None,
+            from: key("pending"),
+            to: key("expired"),
+            armed: Some(key("approve")),
+        }),
+        RecordKind::Action,
+        // … | "pending" | "expired" | armed: tag 1, then the key `approve` —
+        // its u16 length (7) and its seven bytes (SPEC-03 §9.15)
+        "040000000600657870697265030500000074696d657200070070656e64696e67070065787069726564010700617070726f7665",
+    );
+}
+
+/// SPEC-03 §9.15: the armed transition is a tagged tail — a record written
+/// before it ends at `to` and decodes with none; an unknown tail tag, or an
+/// armed transition on anything but the timer's record, is refused by name.
+#[test]
+fn the_armed_transition_is_a_tagged_tail() {
+    let old = Record::new(RecordData::Action {
+        node: 4,
+        transition: key("expire"),
+        actor: ActorClass::Timer,
+        subject: "timer".into(),
+        payload: None,
+        from: key("pending"),
+        to: key("expired"),
+        armed: None,
+    })
+    .encode();
+    let new = Record::new(RecordData::Action {
+        node: 4,
+        transition: key("expire"),
+        actor: ActorClass::Timer,
+        subject: "timer".into(),
+        payload: None,
+        from: key("pending"),
+        to: key("expired"),
+        armed: Some(key("approve")),
+    })
+    .encode();
+    // The new record is the old one and ten bytes more: a tag, a u16
+    // length, seven letters. Nothing else moved.
+    assert_eq!(&new[..old.len()], &old[..]);
+    assert_eq!(
+        &new[old.len()..],
+        &[1, 7, 0, b'a', b'p', b'p', b'r', b'o', b'v', b'e']
+    );
+
+    let decoded = |bytes: &[u8]| Record::decode(RecordKind::Action, bytes);
+    let armed = |d: &RecordData| match d {
+        RecordData::Action { armed, .. } => armed.clone(),
+        other => panic!("an ACTION record, got {other:?}"),
+    };
+    assert_eq!(
+        armed(&decoded(&old).expect("a record from before").data),
+        None
+    );
+    assert_eq!(
+        armed(&decoded(&new).expect("a record from after").data),
+        Some(key("approve"))
+    );
+
+    // An unknown tail section.
+    let mut bytes = old.clone();
+    bytes.push(2);
+    assert!(matches!(
+        decoded(&bytes),
+        Err(RecordError::BadTag {
+            field: "armed",
+            tag: 2
+        })
+    ));
+    // A cut tail.
+    let mut bytes = old.clone();
+    bytes.extend_from_slice(&[1, 7, 0, b'a']);
+    assert!(matches!(
+        decoded(&bytes),
+        Err(RecordError::Truncated { .. })
+    ));
+    // The armed transition on a subject's own action.
+    let mut bytes = old.clone();
+    // node (4), the key `expire` (2 + 6): the actor byte.
+    bytes[12] = 0;
+    bytes.extend_from_slice(&[1, 7, 0, b'a', b'p', b'p', b'r', b'o', b'v', b'e']);
+    assert!(matches!(
+        decoded(&bytes),
+        Err(RecordError::NotTheTimer { actor: 0 })
+    ));
 }
 
 #[test]

@@ -2279,6 +2279,9 @@ fn sgt_9_3_kernel_a_deadline_fires_through_the_journal_as_a_timer_authored_actio
             payload: None,
             from: key("pending"),
             to: key("expired"),
+            // The record says why: the deadline that elapsed was `approve`'s
+            // (SPEC-03 §9.15).
+            armed: Some(key("approve")),
         }
     );
 

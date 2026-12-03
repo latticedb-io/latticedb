@@ -357,6 +357,14 @@ and, where a contract decision is involved, its DEC.
   default. Replay emits the same references, event for event.
   **New wire tags:** the event references `0x0180–0x018C` (DEC-35).
   **New host parameters:** none.
+  **`deadline_fired` names the transition that was armed** (SQ-71, the
+  owner's decision; SPEC-03 §9.15, SPEC-02 §12.37): the timer-authored
+  `ACTION` record carries `armed` — a tagged tail, written only where
+  carried, so no record written before changes a byte; the event carries it
+  as `0x018D armed`. A record that names an armed transition for any actor
+  but the timer is refused by name. A database in which a deadline has
+  fired cannot be opened by a version from before this change (the format
+  has no version byte; it is refused at that record, never applied wrong).
   Tests: `lattice-tx` event_references 8; `latticedb` event_references 5
   (MCT-6.1's and MCT-6.2's wire halves); the registry golden 8. 154
   mutations killed in all, each by a test that ran.
