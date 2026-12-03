@@ -20,6 +20,7 @@ pub mod schema;
 pub mod scram;
 pub mod secrets;
 pub mod session;
+pub mod tls;
 pub mod tlv;
 pub mod value;
 pub mod watches;

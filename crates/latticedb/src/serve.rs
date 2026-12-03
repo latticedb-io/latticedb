@@ -56,6 +56,7 @@ use lattice_wire::handshake::{
     Capabilities, PROXY_V2_SIGNATURE, WIRE_PROTOCOL_VERSION, process_hello, strip_proxy_v2,
 };
 use lattice_wire::reads::{self, ArrowMeta, Options, notice_tags};
+use lattice_wire::tls::TlsStream;
 use lattice_wire::tlv::TlvMap;
 use lattice_wire::watches::watch_tags::{
     CURRENT_EPOCH, EVENT_ENABLED, EVENT_EPOCH, EVENT_KIND, EVENT_NODE, EVENT_TRANSITION, KINDS,
@@ -611,7 +612,7 @@ impl Stream {
         match self {
             Stream::Uds(s) => s.as_raw_fd(),
             Stream::Tcp(s) => s.as_raw_fd(),
-            Stream::Tls(s) => s.sock.as_raw_fd(),
+            Stream::Tls(s) => s.fd(),
         }
     }
 
@@ -620,7 +621,7 @@ impl Stream {
     fn buffered(&self) -> bool {
         match self {
             Stream::Uds(_) | Stream::Tcp(_) => false,
-            Stream::Tls(s) => s.plaintext > 0 || s.closed,
+            Stream::Tls(s) => s.buffered(),
         }
     }
 
@@ -668,9 +669,9 @@ impl Stream {
         budget: Duration,
     ) -> Result<Stream, String> {
         match self {
-            Stream::Tcp(sock) => {
-                TlsStream::accept(sock, config, budget).map(|tls| Stream::Tls(Box::new(tls)))
-            }
+            Stream::Tcp(sock) => TlsStream::accept(sock, config, budget)
+                .map(|tls| Stream::Tls(Box::new(tls)))
+                .map_err(|e| e.to_string()),
             other => Ok(other),
         }
     }
@@ -712,162 +713,6 @@ impl Stream {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "a negative peer pid")
         })?;
         Ok((cred.uid, pid))
-    }
-}
-
-/// One socket read under TLS: a TLS record carries at most 16 KiB of
-/// plaintext, so one read takes a record whole where the kernel has it.
-const TLS_CHUNK: usize = 17 * 1024;
-
-/// A TCP stream under TLS (§12.25): the connection rustls keeps and the
-/// socket under it. Each `read` takes at most one socket read, so the
-/// caller's poll gates every one of them as it does a plaintext frame's;
-/// a record that holds no plaintext for us (the handshake's end, a key
-/// update, an alert) reads as "nothing yet".
-struct TlsStream {
-    conn: rustls::ServerConnection,
-    sock: TcpStream,
-    /// Plaintext the connection holds for us, and whether the peer has
-    /// sent its close_notify — what the last `process_new_packets` said.
-    plaintext: usize,
-    closed: bool,
-}
-
-impl TlsStream {
-    /// The server side of the handshake on `sock`, inside `budget`.
-    fn accept(
-        sock: TcpStream,
-        config: Arc<rustls::ServerConfig>,
-        budget: Duration,
-    ) -> Result<Self, String> {
-        let conn = rustls::ServerConnection::new(config).map_err(|e| format!("tls: {e}"))?;
-        let mut stream = Self {
-            conn,
-            sock,
-            plaintext: 0,
-            closed: false,
-        };
-        let deadline = Instant::now() + budget;
-        let mut chunk = [0u8; TLS_CHUNK];
-        while stream.conn.is_handshaking() {
-            stream.pump()?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || !wait_readable(stream.sock.as_raw_fd(), remaining)? {
-                return Err("the TLS handshake did not complete in the keepalive budget".into());
-            }
-            let n = stream
-                .sock
-                .read(&mut chunk)
-                .map_err(|e| format!("tls: {e}"))?;
-            if n == 0 {
-                return Err("the connection ended in the TLS handshake".into());
-            }
-            stream.feed(&chunk[..n])?;
-        }
-        stream.pump()?;
-        Ok(stream)
-    }
-
-    /// One socket read's worth of ciphertext through the connection. The
-    /// connection takes what its buffer holds at a time (reading advances
-    /// `rest` itself); what is left is fed after it, and what the
-    /// connection then wants to send goes out at once: its flights, its
-    /// alerts.
-    fn feed(&mut self, ciphertext: &[u8]) -> Result<(), String> {
-        let mut rest = ciphertext;
-        while !rest.is_empty() {
-            let taken = self
-                .conn
-                .read_tls(&mut rest)
-                .map_err(|e| format!("tls: {e}"))?;
-            let state = match self.conn.process_new_packets() {
-                Ok(state) => state,
-                Err(e) => {
-                    // A fatal fault: the alert the connection queued goes
-                    // out, then the connection ends.
-                    let _ = self.pump();
-                    self.plaintext = 0;
-                    self.closed = true;
-                    return Err(format!("tls: {e}"));
-                }
-            };
-            self.plaintext = state.plaintext_bytes_to_read();
-            self.closed = state.peer_has_closed();
-            self.pump()?;
-            if taken == 0 {
-                return Err("tls: the connection stopped taking ciphertext".into());
-            }
-        }
-        Ok(())
-    }
-
-    /// Write out everything the connection has queued.
-    fn pump(&mut self) -> Result<(), String> {
-        while self.conn.wants_write() {
-            self.conn
-                .write_tls(&mut self.sock)
-                .map_err(|e| format!("tls: {e}"))?;
-        }
-        Ok(())
-    }
-
-    /// The client's certificate, when it presented one the host CA verified.
-    fn peer_certificate(&self) -> Option<rustls::pki_types::CertificateDer<'static>> {
-        self.conn.peer_certificates()?.first().cloned()
-    }
-}
-
-impl Drop for TlsStream {
-    fn drop(&mut self) {
-        // The peer is told the connection ends (RFC 8446 §6.1): the
-        // close_notify goes out before the socket closes, best effort — a
-        // connection that ended otherwise (a fault, a handshake that never
-        // completed) has nothing to say.
-        if !self.closed && !self.conn.is_handshaking() {
-            self.conn.send_close_notify();
-            let _ = self.pump();
-        }
-    }
-}
-
-impl Read for TlsStream {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.plaintext == 0 {
-            if self.closed {
-                // The peer's close_notify: the TLS connection's end.
-                return Ok(0);
-            }
-            let mut chunk = [0u8; TLS_CHUNK];
-            let n = self.sock.read(&mut chunk)?;
-            if n == 0 {
-                return Ok(0);
-            }
-            self.feed(&chunk[..n]).map_err(std::io::Error::other)?;
-            if self.plaintext == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "no plaintext in this record",
-                ));
-            }
-        }
-        let n = self.conn.reader().read(buf)?;
-        self.plaintext = self.plaintext.saturating_sub(n);
-        Ok(n)
-    }
-}
-
-impl Write for TlsStream {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.conn.writer().write(buf)?;
-        // What the connection encrypted leaves at once: `write_all` does
-        // not flush, and a frame must not wait in the connection.
-        self.pump().map_err(std::io::Error::other)?;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.pump().map_err(std::io::Error::other)?;
-        self.sock.flush()
     }
 }
 

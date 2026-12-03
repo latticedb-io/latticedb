@@ -15,9 +15,18 @@ lattice-engine = { path = "../lattice-engine" }
 getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
+# `ring`: the leaner of rustls's two providers — a C toolchain builds it, no cmake.
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "logging",
+    "tls12",
+] }
+rustls-pemfile = "2"
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["json", "registry"] }
+rcgen = "0.13"
 
 [lints]
 workspace = true

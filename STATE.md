@@ -351,3 +351,9 @@ no unplanned features. Every test is functional (data/state assertions), never "
 - SQ-71 closed (2026-12-02): `RecordData::Action { armed: Option<Key> }` - a tagged tail
   `[1][key]` after `to` (SPEC-03 §9.15); legal only for the timer (RecordError::NotTheTimer);
   `References.armed`, wire `event_tags::ARMED = 0x018D`. Every constructor of Action names it.
+- T-405 step 1 (2026-12-02): `lattice_wire::tls` (TlsMaterial, ClientMaterial, TlsStream both
+  ways; handshake budget by a timed read). SQ-72 asked: the pooler cannot AUTH the fresh upstream
+  connection - options (a) trusted-proxy RESUME without AUTH (recommended), (b) BL-04 now,
+  (c) the client resumes itself. Until decided: build the decision-independent half (verbatim
+  proxy, one upstream per client, refusals: uds_peer / scram_plus / STARTTLS; the client's own
+  RESUME through the pooler).

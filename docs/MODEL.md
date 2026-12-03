@@ -540,6 +540,12 @@ checkpoint makes a stream seek again.
   carries no cause (it is the creation, which the unit's `node_added` says); an event is a
   real flip, so a transition disabled from a node's birth is no event. `delta` (`0x0078`)
   stays reserved, never written.
+- **[S] The TLS stream is the wire crate's, both ways** (§3, §12.25; T-402 in `latticedb`,
+  moved for T-405): `lattice_wire::tls::{TlsMaterial, ClientMaterial, TlsStream}` —
+  `TlsStream::accept` is the listener's side, `TlsStream::connect` the pooler's towards
+  its upstream; the handshake completes inside its budget (a timed read under it), the
+  socket is blocking after it, and a record with no plaintext for us reads as "nothing
+  yet". `latticedb::tls` re-exports it.
 - **[S] `TCP_NODELAY`, both ends** (§5, DEC-36; ED-69): a reply and the frames behind
   it go out back to back — Nagle would hold the second for the client's delayed ACK, 40.9 ms
   a pair, measured. The listener sets it on every TCP connection it accepts (the same

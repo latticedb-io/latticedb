@@ -29,7 +29,6 @@ rustls = { version = "0.23", default-features = false, features = [
     "logging",
     "tls12",
 ] }
-rustls-pemfile = "2"
 
 [dev-dependencies]
 lattice-storage = { path = "../lattice-storage" }

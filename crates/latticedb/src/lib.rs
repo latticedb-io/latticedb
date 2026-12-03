@@ -21,4 +21,4 @@ pub mod release;
 pub mod serve;
 pub mod smoke;
 /// TLS at origin (SPEC-02 §3, §12.25): the listener's material and a client certificate's identity.
-pub mod tls;
+pub use lattice_wire::tls;

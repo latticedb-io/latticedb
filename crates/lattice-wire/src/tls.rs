@@ -1,6 +1,9 @@
 //! TLS at origin (SPEC-02 §3, §12.25 — DEC-25; T-402): the listener's TLS
 //! material from the host's files, the server configuration built from it,
-//! and the identity a client certificate offers the policy table.
+//! and the identity a client certificate offers the policy table. And the
+//! stream itself, both ways (T-405): [`TlsStream::accept`] is the listener's
+//! side, [`TlsStream::connect`] the pooler's towards its upstream, where it
+//! is the TLS client.
 //!
 //! The library is **rustls** — no system OpenSSL — over the `ring` crypto
 //! provider, named here rather than installed as a process default: two
@@ -13,11 +16,13 @@
 //! host CA, and a chain that does not verify fails the handshake.
 
 use std::fmt;
-use std::io::BufReader;
+use std::io::{self, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use lattice_wire::auth::{PolicyTable, TlsState};
+use crate::auth::{PolicyTable, TlsState};
 use rustls::SupportedProtocolVersion;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{RootCertStore, ServerConfig};
@@ -46,6 +51,11 @@ pub enum TlsError {
     Config { key: &'static str, reason: String },
     /// The TLS library refused the material or the configuration.
     Tls(String),
+    /// A handshake did not complete: it stalled past its budget, the
+    /// connection ended, or the library refused it.
+    Handshake(String),
+    /// The socket under the TLS connection failed.
+    Io(String),
 }
 
 impl fmt::Display for TlsError {
@@ -54,6 +64,8 @@ impl fmt::Display for TlsError {
             Self::File { key, path, reason } => write!(f, "{key}: `{path}`: {reason}"),
             Self::Config { key, reason } => write!(f, "{key}: {reason}"),
             Self::Tls(reason) => write!(f, "tls: {reason}"),
+            Self::Handshake(reason) => write!(f, "the TLS handshake: {reason}"),
+            Self::Io(reason) => write!(f, "the connection under TLS: {reason}"),
         }
     }
 }
@@ -488,10 +500,295 @@ impl<'a> Der<'a> {
     }
 }
 
+/// One socket read under TLS: a TLS record carries at most 16 KiB of
+/// plaintext, so one read takes a record whole where the kernel has it.
+const TLS_CHUNK: usize = 17 * 1024;
+
+/// A client's TLS material (the pooler's towards its upstream, §12.28): the
+/// CAs whose server certificates it verifies, and — for mutual TLS — the
+/// certificate and key it presents.
+#[derive(Debug)]
+pub struct ClientMaterial {
+    /// The CA certificates a server's chain is verified against. Required:
+    /// a connection is never made without saying to whom it is made.
+    pub roots: Vec<CertificateDer<'static>>,
+    /// What the client presents; empty: it presents nothing.
+    pub chain: Vec<CertificateDer<'static>>,
+    /// The key of the first certificate of `chain`.
+    pub key: Option<PrivateKeyDer<'static>>,
+}
+
+impl ClientMaterial {
+    /// The configuration of a TLS client. Who the server's certificate must
+    /// name is said at the connection ([`TlsStream::connect`]).
+    pub fn client_config(&self) -> Result<Arc<rustls::ClientConfig>, TlsError> {
+        if self.roots.is_empty() {
+            return Err(TlsError::Config {
+                key: "tls.ca_file",
+                reason: "a TLS client verifies its server against a CA: the file is required"
+                    .into(),
+            });
+        }
+        let mut roots = RootCertStore::empty();
+        for cert in &self.roots {
+            roots.add(cert.clone()).map_err(|e| TlsError::Config {
+                key: "tls.ca_file",
+                reason: format!("a CA certificate does not load: {e}"),
+            })?;
+        }
+        let builder = rustls::ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| TlsError::Tls(e.to_string()))?
+            .with_root_certificates(roots);
+        let config = match (&self.chain.is_empty(), &self.key) {
+            (false, Some(key)) => builder
+                .with_client_auth_cert(self.chain.clone(), key.clone_key())
+                .map_err(|e| TlsError::Config {
+                    key: "tls.cert_file",
+                    reason: format!("the client's certificate and key do not load: {e}"),
+                })?,
+            (true, None) => builder.with_no_client_auth(),
+            _ => {
+                return Err(TlsError::Config {
+                    key: "tls.key_file",
+                    reason: "a client certificate and its key come together".into(),
+                });
+            }
+        };
+        Ok(Arc::new(config))
+    }
+}
+
+/// A TCP stream under TLS (§12.25): the connection rustls keeps and the
+/// socket under it — the listener's side ([`TlsStream::accept`]) or a
+/// client's ([`TlsStream::connect`]). Each `read` takes at most one socket
+/// read, so the caller's poll gates every one of them as it does a
+/// plaintext frame's; a record that holds no plaintext for us (the
+/// handshake's end, a key update, an alert) reads as "nothing yet".
+pub struct TlsStream {
+    conn: rustls::Connection,
+    sock: TcpStream,
+    /// Plaintext the connection holds for us, and whether the peer has
+    /// sent its close_notify — what the last `process_new_packets` said.
+    plaintext: usize,
+    closed: bool,
+}
+
+impl TlsStream {
+    /// The server side of the handshake on `sock`, inside `budget`.
+    pub fn accept(
+        sock: TcpStream,
+        config: Arc<rustls::ServerConfig>,
+        budget: Duration,
+    ) -> Result<Self, TlsError> {
+        let conn =
+            rustls::ServerConnection::new(config).map_err(|e| TlsError::Tls(e.to_string()))?;
+        let mut stream = Self {
+            conn: rustls::Connection::Server(conn),
+            sock,
+            plaintext: 0,
+            closed: false,
+        };
+        stream.handshake(budget)?;
+        Ok(stream)
+    }
+
+    /// The client side: the handshake on `sock` with `server_name`, inside
+    /// `budget`.
+    pub fn connect(
+        sock: TcpStream,
+        config: Arc<rustls::ClientConfig>,
+        server_name: &str,
+        budget: Duration,
+    ) -> Result<Self, TlsError> {
+        let name = rustls::pki_types::ServerName::try_from(server_name.to_string())
+            .map_err(|e| TlsError::Config {
+                key: "tls.server_name",
+                reason: format!("{server_name:?} is not a server name: {e}"),
+            })?
+            .to_owned();
+        let conn = rustls::ClientConnection::new(config, name)
+            .map_err(|e| TlsError::Tls(e.to_string()))?;
+        let mut stream = Self {
+            conn: rustls::Connection::Client(conn),
+            sock,
+            plaintext: 0,
+            closed: false,
+        };
+        stream.handshake(budget)?;
+        Ok(stream)
+    }
+
+    /// The socket under the connection: its descriptor, its options.
+    pub fn socket(&self) -> &TcpStream {
+        &self.sock
+    }
+
+    /// The socket's descriptor — what a caller polls (Unix).
+    #[cfg(unix)]
+    pub fn fd(&self) -> std::os::unix::io::RawFd {
+        use std::os::unix::io::AsRawFd;
+        self.sock.as_raw_fd()
+    }
+
+    /// Whether the connection already holds plaintext for us, or has
+    /// ended: `poll(2)` on the socket cannot say so, so a caller waits on
+    /// the socket only when this is `false`.
+    pub fn buffered(&self) -> bool {
+        self.plaintext > 0 || self.closed
+    }
+
+    /// The handshake, to completion, inside `budget`. What the connection
+    /// wants to send goes out first (a client's hello, a server's reply);
+    /// then a read feeds it until it is done. The socket is blocking
+    /// afterwards: whoever reads polls first, as the session loop does.
+    fn handshake(&mut self, budget: Duration) -> Result<(), TlsError> {
+        let deadline = Instant::now() + budget;
+        let mut chunk = [0u8; TLS_CHUNK];
+        self.pump().map_err(|e| TlsError::Io(e.to_string()))?;
+        while self.conn.is_handshaking() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(TlsError::Handshake(
+                    "it did not complete in the keepalive budget".into(),
+                ));
+            }
+            self.sock
+                .set_read_timeout(Some(remaining))
+                .map_err(|e| TlsError::Io(e.to_string()))?;
+            let n = match self.sock.read(&mut chunk) {
+                Ok(n) => n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err(TlsError::Handshake(
+                        "it did not complete in the keepalive budget".into(),
+                    ));
+                }
+                Err(e) => return Err(TlsError::Io(e.to_string())),
+            };
+            if n == 0 {
+                return Err(TlsError::Handshake("the connection ended".into()));
+            }
+            self.feed(&chunk[..n])?;
+        }
+        self.sock
+            .set_read_timeout(None)
+            .map_err(|e| TlsError::Io(e.to_string()))?;
+        self.pump().map_err(|e| TlsError::Io(e.to_string()))
+    }
+
+    /// One socket read's worth of ciphertext through the connection. The
+    /// connection takes what its buffer holds at a time (reading advances
+    /// `rest` itself); what is left is fed after it, and what the
+    /// connection then wants to send goes out at once: its flights, its
+    /// alerts.
+    fn feed(&mut self, ciphertext: &[u8]) -> Result<(), TlsError> {
+        let mut rest = ciphertext;
+        while !rest.is_empty() {
+            let taken = self
+                .conn
+                .read_tls(&mut rest)
+                .map_err(|e| TlsError::Tls(e.to_string()))?;
+            let state = match self.conn.process_new_packets() {
+                Ok(state) => state,
+                Err(e) => {
+                    // A fatal fault: the alert the connection queued goes
+                    // out, then the connection ends.
+                    let _ = self.pump();
+                    self.plaintext = 0;
+                    self.closed = true;
+                    return Err(TlsError::Tls(e.to_string()));
+                }
+            };
+            self.plaintext = state.plaintext_bytes_to_read();
+            self.closed = state.peer_has_closed();
+            self.pump().map_err(|e| TlsError::Io(e.to_string()))?;
+            if taken == 0 {
+                return Err(TlsError::Tls(
+                    "the connection stopped taking ciphertext".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Write out everything the connection has queued.
+    fn pump(&mut self) -> io::Result<()> {
+        while self.conn.wants_write() {
+            self.conn.write_tls(&mut self.sock)?;
+        }
+        Ok(())
+    }
+
+    /// The peer's certificate, when it presented one — on the listener's
+    /// side, a client certificate the host CA verified.
+    pub fn peer_certificate(&self) -> Option<CertificateDer<'static>> {
+        self.conn.peer_certificates()?.first().cloned()
+    }
+}
+
+impl Drop for TlsStream {
+    fn drop(&mut self) {
+        // The peer is told the connection ends (RFC 8446 §6.1): the
+        // close_notify goes out before the socket closes, best effort — a
+        // connection that ended otherwise (a fault, a handshake that never
+        // completed) has nothing to say.
+        if !self.closed && !self.conn.is_handshaking() {
+            self.conn.send_close_notify();
+            let _ = self.pump();
+        }
+    }
+}
+
+impl Read for TlsStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.plaintext == 0 {
+            if self.closed {
+                // The peer's close_notify: the TLS connection's end.
+                return Ok(0);
+            }
+            let mut chunk = [0u8; TLS_CHUNK];
+            let n = self.sock.read(&mut chunk)?;
+            if n == 0 {
+                return Ok(0);
+            }
+            self.feed(&chunk[..n]).map_err(io::Error::other)?;
+            if self.plaintext == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "no plaintext in this record",
+                ));
+            }
+        }
+        let n = self.conn.reader().read(buf)?;
+        self.plaintext = self.plaintext.saturating_sub(n);
+        Ok(n)
+    }
+}
+
+impl Write for TlsStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.conn.writer().write(buf)?;
+        // What the connection encrypted leaves at once: `write_all` does
+        // not flush, and a frame must not wait in the connection.
+        self.pump().map_err(io::Error::other)?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.pump().map_err(io::Error::other)?;
+        self.sock.flush()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lattice_wire::auth::{AuthMethod, PolicyRule};
+    use crate::auth::{AuthMethod, PolicyRule};
     use rcgen::{
         BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
         KeyPair, SanType,
@@ -908,5 +1205,246 @@ mod tests {
             "{no_config:?}"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// One byte through a stream: a record that holds no plaintext for us
+    /// reads as "nothing yet" (WouldBlock), and is read past.
+    fn a_byte(stream: &mut TlsStream) -> io::Result<u8> {
+        let mut byte = [0u8; 1];
+        loop {
+            match stream.read(&mut byte) {
+                Ok(0) => return Ok(0),
+                Ok(_) => return Ok(byte[0]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// A line through a stream, its newline left out; `None` at the end.
+    fn a_line(stream: &mut TlsStream) -> io::Result<Option<Vec<u8>>> {
+        let mut line = Vec::new();
+        loop {
+            match a_byte(stream)? {
+                0 if line.is_empty() => return Ok(None),
+                0 => return Ok(Some(line)),
+                b'\n' => return Ok(Some(line)),
+                b => line.push(b),
+            }
+        }
+    }
+
+    /// A client's certificate, signed by `ca`, with the client-auth usage.
+    fn client_leaf(ca: &Authority) -> (Certificate, KeyPair) {
+        let key = KeyPair::generate().expect("a client key");
+        let mut params = CertificateParams::new(Vec::<String>::new()).expect("client params");
+        params
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ClientAuth);
+        let cert = params
+            .signed_by(&key, &ca.cert, &ca.key)
+            .expect("a client certificate");
+        (cert, key)
+    }
+
+    fn client_material(ca: &Authority, present: bool) -> ClientMaterial {
+        let (cert, key) = client_leaf(ca);
+        ClientMaterial {
+            roots: vec![ca.cert.der().clone()],
+            chain: if present {
+                vec![cert.der().clone()]
+            } else {
+                Vec::new()
+            },
+            key: if present {
+                Some(PrivateKeyDer::Pkcs8(key.serialize_der().into()))
+            } else {
+                None
+            },
+        }
+    }
+
+    /// T-405: one stream, both ways. The listener's side accepts, a client
+    /// connects; the client's certificate is verified, the server's name is
+    /// what it was told; plaintext crosses both ways and the client's
+    /// close_notify reads as the end.
+    #[test]
+    fn a_tls_stream_carries_plaintext_both_ways() {
+        let ca = authority();
+        let (server, _) = material(&ca);
+        let config = server.server_config(&[]).expect("a server config");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("an address");
+        let accepted = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().expect("a client");
+            let mut stream =
+                TlsStream::accept(sock, config, Duration::from_secs(5)).expect("the handshake");
+            let presented = stream
+                .peer_certificate()
+                .expect("the client presented its certificate");
+            assert!(stream.socket().read_timeout().expect("a timeout").is_none());
+            let line = a_line(&mut stream).expect("a line").expect("a whole line");
+            stream.write_all(&line).expect("the echo");
+            stream.write_all(b"\n").expect("a newline");
+            stream.flush().expect("flushed");
+            assert_eq!(a_byte(&mut stream).expect("close_notify"), 0, "the end");
+            presented
+        });
+
+        let config = client_material(&ca, true)
+            .client_config()
+            .expect("a client config");
+        let sock = TcpStream::connect(addr).expect("connect");
+        sock.set_nodelay(true).expect("TCP_NODELAY");
+        let mut stream = TlsStream::connect(sock, config, "localhost", Duration::from_secs(5))
+            .expect("the client's handshake");
+        assert!(
+            stream.peer_certificate().is_some(),
+            "the server's certificate"
+        );
+        stream.write_all(b"hello over tls\n").expect("a line");
+        stream.flush().expect("flushed");
+        let echoed = a_line(&mut stream)
+            .expect("the echo")
+            .expect("a whole line");
+        assert_eq!(echoed, b"hello over tls");
+        drop(stream);
+        accepted.join().expect("the listener's side");
+    }
+
+    /// A client without a certificate is admitted when the server verifies
+    /// none is required, and presents nothing.
+    #[test]
+    fn a_client_may_present_nothing() {
+        let ca = authority();
+        let (server, _) = material(&ca);
+        let config = server.server_config(&[]).expect("a server config");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("an address");
+        let accepted = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().expect("a client");
+            let mut stream =
+                TlsStream::accept(sock, config, Duration::from_secs(5)).expect("the handshake");
+            assert!(stream.peer_certificate().is_none(), "nothing was presented");
+            assert_eq!(a_byte(&mut stream).expect("the end"), 0);
+        });
+        let config = client_material(&ca, false)
+            .client_config()
+            .expect("a client config");
+        let sock = TcpStream::connect(addr).expect("connect");
+        let stream = TlsStream::connect(sock, config, "localhost", Duration::from_secs(5))
+            .expect("the client's handshake");
+        drop(stream);
+        accepted.join().expect("the listener's side");
+    }
+
+    /// The server's name is checked: a certificate for another name is
+    /// refused by the client, and the listener's side sees the alert.
+    #[test]
+    fn a_server_of_another_name_is_refused() {
+        let ca = authority();
+        let (server, _) = material(&ca);
+        let config = server.server_config(&[]).expect("a server config");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("an address");
+        let accepted = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().expect("a client");
+            TlsStream::accept(sock, config, Duration::from_secs(5))
+        });
+        let config = client_material(&ca, false)
+            .client_config()
+            .expect("a client config");
+        let sock = TcpStream::connect(addr).expect("connect");
+        let refused = TlsStream::connect(sock, config, "elsewhere.invalid", Duration::from_secs(5))
+            .err()
+            .expect("another name");
+        assert!(matches!(refused, TlsError::Tls(_)), "{refused}");
+        let refused = accepted
+            .join()
+            .expect("the listener's side")
+            .err()
+            .expect("the client's alert");
+        assert!(
+            matches!(refused, TlsError::Tls(_) | TlsError::Handshake(_)),
+            "{refused}"
+        );
+    }
+
+    /// A handshake that never starts ends in its budget — both sides.
+    #[test]
+    fn a_silent_handshake_ends_in_its_budget() {
+        let ca = authority();
+        let (server, _) = material(&ca);
+        let config = server.server_config(&[]).expect("a server config");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("an address");
+        let accepted = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().expect("a client");
+            let started = Instant::now();
+            let refused = TlsStream::accept(sock, config, Duration::from_millis(200))
+                .err()
+                .expect("nothing was said");
+            assert!(matches!(refused, TlsError::Handshake(_)), "{refused}");
+            started.elapsed()
+        });
+        // Says nothing for longer than the budget.
+        let _silent = TcpStream::connect(addr).expect("connect");
+        let elapsed = accepted.join().expect("the listener's side");
+        assert!(elapsed >= Duration::from_millis(190), "{elapsed:?}");
+
+        // The client's side: a listener that says nothing.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("an address");
+        let silent = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("a client");
+            let mut byte = [0u8; 1];
+            let _ = sock.read(&mut byte);
+            // Silent past the client's budget, then gone.
+            std::thread::sleep(Duration::from_millis(400));
+        });
+        let config = client_material(&ca, false)
+            .client_config()
+            .expect("a client config");
+        let sock = TcpStream::connect(addr).expect("connect");
+        let refused = TlsStream::connect(sock, config, "localhost", Duration::from_millis(200))
+            .err()
+            .expect("nothing came back");
+        assert!(matches!(refused, TlsError::Handshake(_)), "{refused}");
+        silent.join().expect("the silent listener");
+    }
+
+    /// A TLS client verifies its server against a CA: none configured is
+    /// refused by name, never a fall-back to trusting anyone.
+    #[test]
+    fn a_client_without_a_ca_is_refused() {
+        let refused = ClientMaterial {
+            roots: Vec::new(),
+            chain: Vec::new(),
+            key: None,
+        }
+        .client_config()
+        .expect_err("no CA");
+        assert!(matches!(
+            refused,
+            TlsError::Config {
+                key: "tls.ca_file",
+                ..
+            }
+        ));
+        let (ca_cert, _) = client_leaf(&authority());
+        let refused = ClientMaterial {
+            roots: vec![ca_cert.der().clone()],
+            chain: vec![ca_cert.der().clone()],
+            key: None,
+        }
+        .client_config()
+        .expect_err("a certificate without its key");
+        assert!(matches!(
+            refused,
+            TlsError::Config {
+                key: "tls.key_file",
+                ..
+            }
+        ));
     }
 }
