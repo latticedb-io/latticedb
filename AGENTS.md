@@ -127,3 +127,17 @@ v1, no multi-master distribution, no manual state management. Full list: MANIFES
     a milestone's scope — stops and asks. Milestones are independent stages: while
     one is in progress, a later milestone's questions are not raised; they are
     researched right before their milestone and decided then.
+
+15. **Long runs show their progress (owner-mandated, 2026-12-02).** A test or
+    mutation run that takes minutes is never a silent line in a process list. It
+    runs detached (`setsid nohup … &`), never inside the call that started it — an
+    interrupted wait must not kill it — and it reports as it goes: how many of what
+    are done, the time elapsed, the time remaining (an estimate from the average so
+    far). The wait for it is polled in short slices that print that line, so the
+    owner sees movement and can stop at any point without losing the run. The
+    mutation runner works in a copy of the tree (`/tmp/opencode/mutsync.sh`, then
+    run in `/tmp/opencode/mutcopy` with `CARGO_TARGET_DIR=/tmp/opencode/mut-target`)
+    and writes `/tmp/opencode/mutate.status`;
+    `/tmp/opencode/wait_on.sh <mutate|stress> <slice-seconds>` shows it. The `timeout`
+    on such a run is a cap of last resort against a hanging mutant, never the plan.
+

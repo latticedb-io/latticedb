@@ -374,3 +374,9 @@ no unplanned features. Every test is functional (data/state assertions), never "
   handshake needs a keepalive budget wider than 40 ms x 3.
   Next by the owner's sequence: T-401 (admin gRPC, delegated plan), T-407 (audit export
   seed), then M4 close; then the Kotlin track.
+- Owner's instruction (2026-12-02): long runs must show progress and remaining time.
+  Done: `mutate2.py` prints `[i/N] verdict - XmYs elapsed, ~Zm remaining` per mutant,
+  unbuffered, and writes `/tmp/opencode/mutate.status`; `/tmp/opencode/wait_on.sh` polls
+  it in short slices (exit 3 = still running, 0 = finished) for `mutate` and `stress`.
+  Rule 15 in AGENTS.md. Always start runs detached; always wait in slices.
+
