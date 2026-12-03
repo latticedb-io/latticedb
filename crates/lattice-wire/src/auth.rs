@@ -19,6 +19,10 @@ pub enum AuthMethod {
     UdsPeer,
     /// Library mode only — never on wire listeners.
     Trust,
+    /// A pooler's resumption credential (§12.38, BL-04): the host's own
+    /// signed statement that a subject authenticated, bound to the
+    /// certificate of the proxy that presents it.
+    PoolerToken,
 }
 
 impl AuthMethod {
@@ -32,6 +36,7 @@ impl AuthMethod {
             "client_cert" => Self::ClientCert,
             "uds_peer" => Self::UdsPeer,
             "trust" => Self::Trust,
+            "pooler_token" => Self::PoolerToken,
             _ => return None,
         })
     }
@@ -43,6 +48,7 @@ impl AuthMethod {
             Self::ClientCert => "client_cert",
             Self::UdsPeer => "uds_peer",
             Self::Trust => "trust",
+            Self::PoolerToken => "pooler_token",
         }
     }
 }
@@ -270,6 +276,19 @@ impl PolicyTable {
         if let Some(r) = current.take() {
             rules.push(r);
         }
+        // A pooler's credential is bound to a verified client certificate
+        // (§12.38): a rule that admits the method asks for at least that.
+        for r in &rules {
+            if r.method == AuthMethod::PoolerToken
+                && !matches!(r.tls_state, TlsState::VerifyCa | TlsState::VerifyFull)
+            {
+                return Err(format!(
+                    "policy: method `pooler_token` binds its credential to a verified client \
+                     certificate: tls must be verify_ca or verify_full, not `{}`",
+                    r.tls_state.name()
+                ));
+            }
+        }
         Ok(Self { rules })
     }
 
@@ -346,8 +365,13 @@ pub struct AuthEngine {
     /// (ED-44); it ends on the engine's clock, and the source starts over.
     pub failure_cooldown_ms: u64,
     /// The engine's monotonic clock in milliseconds — the cooldown's time
-    /// source (the process's own by default; tests move one by hand).
+    /// source (the process's own by default; tests move one by hand), and
+    /// the resumption credential's.
     pub now_ms: ClockMs,
+    /// The key the resumption credentials are signed with (§12.38): random
+    /// per engine the first time one is issued, so no credential outlives
+    /// the process that issued it; tests set one.
+    pub(crate) pooler_key: Option<[u8; 32]>,
     /// Injected server nonce fn (deterministic tests; host RNG in prod).
     pub nonce_fn: crate::scram::NonceFn,
 }
@@ -365,6 +389,7 @@ impl AuthEngine {
             failure_cooldown_ms: 10_000,
             now_ms: process_clock_ms(),
             nonce_fn: default_nonce,
+            pooler_key: None,
         }
     }
 
@@ -386,7 +411,7 @@ impl AuthEngine {
     /// Cooldown check: refused WITHOUT attempting authn (no DB roundtrip)
     /// until `failure_cooldown_ms` have passed on the engine's clock — then
     /// the source starts over (its failure count with it).
-    fn cooldown_active(&mut self, source: &str) -> bool {
+    pub(crate) fn cooldown_active(&mut self, source: &str) -> bool {
         let key = Self::source_key(source);
         match self.cooldowns.get(&key) {
             Some(until) if (self.now_ms)() < *until => true,
@@ -399,15 +424,17 @@ impl AuthEngine {
         }
     }
 
-    fn record_failure(&mut self, source: &str) {
+    pub(crate) fn record_failure(&mut self, source: &str, method: AuthMethod) {
         let counter = self.failures.entry(Self::source_key(source)).or_insert(0);
         *counter += 1;
-        // Audit channel (ARCHITECTURE §12.1): outcome, method and source only —
-        // never a proof, a verifier or anything that could authenticate.
+        // Audit channel (ARCHITECTURE §12.1): outcome, method and source —
+        // never a proof, a verifier or anything that could authenticate, and
+        // never the subject that was attempted (no user oracle, WPT-4.5).
         tracing::warn!(
             target: "latticedb::security",
             event = "security.auth_failed",
             source,
+            method = method.name(),
             consecutive_failures = *counter
         );
         if *counter >= self.failure_threshold {
@@ -423,11 +450,14 @@ impl AuthEngine {
         }
     }
 
-    fn record_success(&mut self, source: &str) {
+    pub(crate) fn record_success(&mut self, source: &str, subject: &str, method: AuthMethod) {
+        // Audit channel (ARCHITECTURE §12.1): subject, source, method, outcome.
         tracing::info!(
             target: "latticedb::security",
             event = "security.auth_succeeded",
-            source
+            source,
+            subject,
+            method = method.name()
         );
         self.failures.remove(&Self::source_key(source));
         self.cooldowns.remove(&Self::source_key(source));
@@ -485,7 +515,7 @@ impl AuthEngine {
         let nonce_fn = nonce_fn.unwrap_or(self.nonce_fn);
         ScramServer::handle_client_first(client_first, nonce_fn, &self.scram_verifiers).map_err(
             |e| {
-                self.record_failure(source);
+                self.record_failure(source, AuthMethod::ScramSha256);
                 AuthError::Scram(e)
             },
         )
@@ -510,7 +540,7 @@ impl AuthEngine {
                     .policy
                     .resolve_scopes(listener, database, &subject, source, tls)
                     .ok_or(AuthError::NoMatchingRule)?;
-                self.record_success(source);
+                self.record_success(source, &subject, AuthMethod::ScramSha256);
                 Ok((
                     server_final,
                     AuthDecision {
@@ -522,7 +552,7 @@ impl AuthEngine {
                 ))
             }
             Err(e) => {
-                self.record_failure(source);
+                self.record_failure(source, AuthMethod::ScramSha256);
                 Err(match e {
                     ScramError::AuthFailed => AuthError::AuthFailed,
                     other => AuthError::Scram(other),
@@ -547,7 +577,7 @@ impl AuthEngine {
         // policy lookup for the mapped subject.
         let Some(subject) = self.cert_map.get(cert_identity).cloned() else {
             // Oracle resistance: same error as wrong password.
-            self.record_failure(source);
+            self.record_failure(source, AuthMethod::ClientCert);
             return Err(AuthError::AuthFailed);
         };
         let Some((rule, scopes)) =
@@ -562,7 +592,7 @@ impl AuthEngine {
                 attempted: AuthMethod::ClientCert,
             });
         }
-        self.record_success(source);
+        self.record_success(source, &subject, AuthMethod::ClientCert);
         Ok(AuthDecision {
             subject,
             method: AuthMethod::ClientCert,
@@ -598,7 +628,7 @@ impl AuthEngine {
             .or_else(|| self.uds_map.get(&uid.to_string()))
             .cloned()
         else {
-            self.record_failure(source);
+            self.record_failure(source, AuthMethod::UdsPeer);
             return Err(AuthError::AuthFailed);
         };
         let Some((rule, scopes)) =
@@ -613,7 +643,7 @@ impl AuthEngine {
                 attempted: AuthMethod::UdsPeer,
             });
         }
-        self.record_success(source);
+        self.record_success(source, &subject, AuthMethod::UdsPeer);
         Ok(AuthDecision {
             subject,
             method: AuthMethod::UdsPeer,

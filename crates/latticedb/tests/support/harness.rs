@@ -419,6 +419,58 @@ impl Conn {
         Self::Uds(UnixStream::connect(path).expect("connect uds"))
     }
 
+    /// The same, from a given local address — a pooler's connection comes
+    /// from the pooler's own (§12.38: its policy rule is keyed on source).
+    fn tcp_from(local: Option<std::net::IpAddr>, addr: SocketAddr) -> Self {
+        let stream = match local {
+            None => TcpStream::connect(addr).expect("connect tcp"),
+            // A client bound to a local address first: std has no bind-then-
+            // connect, so the socket is made by hand (IPv4, as the tests use).
+            Some(std::net::IpAddr::V4(local)) => {
+                use std::os::unix::io::FromRawFd;
+                // SAFETY: a fresh TCP socket; on any failure below it is
+                // closed before the panic.
+                let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+                assert!(fd >= 0, "a socket");
+                let sa = |ip: std::net::Ipv4Addr, port: u16| libc::sockaddr_in {
+                    sin_family: libc::AF_INET as u16,
+                    sin_port: port.to_be(),
+                    sin_addr: libc::in_addr { s_addr: u32::from(ip).to_be() },
+                    sin_zero: [0; 8],
+                };
+                let mine = sa(local, 0);
+                let theirs = match addr {
+                    SocketAddr::V4(peer) => sa(*peer.ip(), peer.port()),
+                    SocketAddr::V6(_) => unreachable!("the tests speak IPv4"),
+                };
+                // SAFETY: both addresses are live `sockaddr_in`s of their own size.
+                let bound = unsafe {
+                    libc::bind(fd, &mine as *const _ as *const libc::sockaddr, size_of::<libc::sockaddr_in>() as u32)
+                };
+                let connected = if bound == 0 {
+                    // SAFETY: as above.
+                    unsafe {
+                        libc::connect(fd, &theirs as *const _ as *const libc::sockaddr, size_of::<libc::sockaddr_in>() as u32)
+                    }
+                } else {
+                    -1
+                };
+                if bound != 0 || connected != 0 {
+                    let e = std::io::Error::last_os_error();
+                    // SAFETY: the descriptor is open and nothing else owns it.
+                    unsafe { libc::close(fd) };
+                    panic!("connect tcp from {local}: {e}");
+                }
+                // SAFETY: the descriptor is open, connected, and nothing
+                // else owns it; the stream closes it when it drops.
+                unsafe { TcpStream::from_raw_fd(fd) }
+            }
+            Some(std::net::IpAddr::V6(_)) => panic!("the tests bind IPv4 loopback addresses"),
+        };
+        stream.set_nodelay(true).expect("TCP_NODELAY");
+        Self::Tcp(stream)
+    }
+
     /// A TCP client as §5 asks every client to be (DEC-36): no Nagle — a
     /// request and the frame behind it are not held apart.
     fn tcp(addr: SocketAddr) -> Self {

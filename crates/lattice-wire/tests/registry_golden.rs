@@ -41,6 +41,7 @@ const CONTROL: &[(u16, u16, &str)] = &[
     (control::CREDIT_BYTES, 0x0023, "credit_bytes"),
     (control::SESSION_ID, 0x0024, "session_id"),
     (control::TARGET_REQUEST_ID, 0x0025, "target_request_id"),
+    (control::POOLER_TOKEN, 0x0026, "pooler_token"),
     (control::NONCE, 0x0030, "nonce"),
     (control::AUTH_METHOD, 0x0080, "auth_method"),
     (control::AUTH_STEP, 0x0081, "auth_step"),

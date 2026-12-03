@@ -973,3 +973,426 @@ fn the_host_serves_tls_from_its_files_and_refuses_what_the_policy_needs() {
     assert!(err.contains("auth.tls_ca_file"), "{err}");
     assert!(err.contains("verify_full"), "{err}");
 }
+
+// -- the pooler's resumption credential (SPEC-02 §12.38; T-405) ----------------------
+
+const POOLER_TOKEN: u16 = 0x0026;
+/// The address a pooler connects from: its policy rule is keyed on it.
+const POOLER_IP: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
+
+/// A host whose TCP listener carries TLS. SCRAM is admitted from anywhere;
+/// with `admitted`, the pooler's method is admitted from `POOLER_IP` alone
+/// — the policy keys on source, never on the method attempted (§4), so the
+/// pooler's address is what tells its connections from everyone else's.
+struct Front {
+    pki: Pki,
+    addr: SocketAddr,
+    tune: Tune,
+}
+
+fn front_pooler(name: &str, admitted: bool) -> (Fixture, ServeHandle, Front) {
+    let fx = database(name);
+    let pki = Pki::new();
+    let tune = Tune {
+        tls: Some(pki.server_config()),
+        ..Tune::default()
+    };
+    let mut rules = Vec::new();
+    if admitted {
+        rules.push(PolicyRule {
+            listener: "tcp".into(),
+            database: "any".into(),
+            subject_pattern: "*".into(),
+            source: POOLER_IP.to_string(),
+            tls_state: TlsState::VerifyCa,
+            method: AuthMethod::PoolerToken,
+            scope_bound: vec!["all".into()],
+        });
+    }
+    rules.push(PolicyRule {
+        listener: "tcp".into(),
+        database: "any".into(),
+        subject_pattern: "*".into(),
+        source: "any".into(),
+        tls_state: TlsState::Require,
+        method: AuthMethod::ScramSha256,
+        scope_bound: vec!["all".into()],
+    });
+    let mut engine = AuthEngine::new(PolicyTable { rules });
+    engine.set_verifier("alice", "a");
+    let handle = start(&fx, tune.clone(), engine, true);
+    let addr = handle.tcp.expect("a tcp listener");
+    (fx.clone(), handle, Front { pki, addr, tune })
+}
+
+/// HELLO and STARTTLS from `local`, presenting `client` when given.
+fn tls_from(
+    local: Option<std::net::IpAddr>,
+    front: &Front,
+    client: Option<&(rcgen::Certificate, rcgen::KeyPair)>,
+) -> Conn {
+    let mut conn = Conn::tcp_from(local, front.addr);
+    let params = hello(
+        &mut conn,
+        PIPELINE | WATCH | RESUME_CAP | STARTTLS_CAP,
+        64 * 1024,
+    );
+    assert_eq!(
+        params.get_u64(CAPABILITIES),
+        Some(PIPELINE | WATCH | RESUME_CAP | STARTTLS_CAP)
+    );
+    conn.send(FrameType::StartTls, &tlv(&[]));
+    conn.start_tls(front.pki.client_config(client, &versions()))
+}
+
+/// SCRAM over `conn`: the session its READY starts, and that READY.
+fn scram_ready(conn: Conn, user: &str, password: &str, expected_id: u64) -> (Session, TlvMap) {
+    let mut conn = conn;
+    let mut client = ScramClient::new(user, password);
+    let mut frames = scram(&mut conn, &mut client);
+    let last = frames.pop().expect("READY or ERROR");
+    assert_eq!(last.frame_type, FrameType::Ready, "{}", describe(&last));
+    let ready = decode(&last);
+    (Session::from_ready(conn, &ready, expected_id), ready)
+}
+
+fn base64(bytes: &[u8]) -> String {
+    lattice_wire::crypto::base64_encode(bytes)
+}
+
+/// WPT-4.7: the credential is issued in READY — only where the policy
+/// admits the method, only to a connection that presented a certificate the
+/// host CA verified — and a session starts all the same without one.
+#[test]
+fn wpt_4_7_a_verified_client_receives_the_credential_where_the_policy_admits_it() {
+    capture_logs();
+    for admitted in [true, false] {
+        let (_fx, handle, front) = front_pooler(&format!("pooler-token-{admitted}"), admitted);
+        let pooler = front.pki.client("pooler", &[]);
+        let with = front.pki.client_config(Some(&pooler), &versions());
+        let without = front.pki.client_config(None, &versions());
+
+        let (mut session, ready) =
+            scram_ready(tls_from(None, &front, Some(&pooler)), "alice", "a", 1);
+        let credential = ready.get(POOLER_TOKEN);
+        if admitted {
+            assert_eq!(
+                credential.map(<[u8]>::len),
+                Some(lattice_wire::pooler::MIN_LEN + "alice".len()),
+                "the host's statement about the subject that authenticated"
+            );
+            assert!(
+                logged_within(
+                    &[
+                        "security.auth_succeeded",
+                        "\"method\":\"scram_sha_256\"",
+                        "\"subject\":\"alice\""
+                    ],
+                    Duration::from_secs(2)
+                ),
+                "the security log names the subject and the method (ARCHITECTURE §12)"
+            );
+        } else {
+            assert!(
+                credential.is_none(),
+                "no rule admits the method: nothing is issued"
+            );
+        }
+        assert_eq!(session.create("project", None).frame_type, FrameType::Ack);
+        session.bye();
+
+        // No certificate: no binder, so no credential — whichever the policy says.
+        let (mut session, ready) = scram_ready(tls_from(None, &front, None), "alice", "a", 2);
+        assert!(
+            ready.get(POOLER_TOKEN).is_none(),
+            "no certificate, no credential"
+        );
+        assert_eq!(session.create("project", None).frame_type, FrameType::Ack);
+        session.bye();
+        let _ = (with, without, handle.shutdown().expect("kernel back"));
+    }
+}
+
+/// WPT-4.8: the pooler's fresh connection — from its own address, with its
+/// own certificate — offers the client's token and authenticates with the
+/// credential. The session is reattached under its own subject: what
+/// accrued while the client was away arrives, the pooler's connection
+/// writes as that subject, and the READY carries a fresh token, secret and
+/// credential.
+#[test]
+fn wpt_4_8_the_credential_resumes_the_session_from_the_poolers_address_and_certificate() {
+    capture_logs();
+    let (fx, handle, front) = front_pooler("pooler-resume", true);
+    let pooler = front.pki.client("pooler", &[]);
+
+    // The client's own connection.
+    let (mut session, ready) = scram_ready(tls_from(None, &front, Some(&pooler)), "alice", "a", 1);
+    let session_id = session.session_id;
+    let token = ready.get(RESUME_TOKEN).expect("a token").to_vec();
+    let credential = ready.get(POOLER_TOKEN).expect("the credential").to_vec();
+    let sub = decode(&session.request(FrameType::WatchSub, TlvMap::new()));
+    let watch = sub.get_u64(WATCH_ID).expect("watch id");
+    let project = node_of(&session.create("project", None));
+    drop(session);
+    settle();
+
+    // While the client is away, another session's unit accrues.
+    let (mut other, _) = scram_ready(tls_from(None, &front, None), "alice", "a", 2);
+    let accrued = node_of(&other.create("task", Some(project)));
+    other.bye();
+    settle();
+
+    // The pooler's fresh connection: RESUME, then AUTH by the credential.
+    let mut conn = tls_from(Some(POOLER_IP), &front, Some(&pooler));
+    conn.send(
+        FrameType::Resume,
+        &tlv(&[(REQUEST_ID, u64le(2)), (RESUME_TOKEN, token.clone())]),
+    );
+    auth(&mut conn, "pooler_token", 1, &base64(&credential));
+    let ready = conn.recv().expect("READY or ERROR");
+    assert_eq!(ready.frame_type, FrameType::Ready, "{}", describe(&ready));
+    let ready = decode(&ready);
+    assert_eq!(
+        ready.get_u64(SESSION_ID),
+        Some(session_id),
+        "the same session, reattached"
+    );
+    assert_ne!(
+        ready.get(RESUME_TOKEN),
+        Some(token.as_slice()),
+        "a fresh token"
+    );
+    let fresh = ready.get(POOLER_TOKEN).expect("a fresh credential");
+    assert_ne!(fresh, credential.as_slice());
+    let mut resumed = Session::from_ready(conn, &ready, session_id);
+
+    // What accrued arrives, and the connection acts as the subject.
+    let written = node_of(&resumed.create("task", Some(project)));
+    assert_eq!(resumed.ping().frame_type, FrameType::Pong);
+    let events = resumed.events();
+    assert!(
+        events.iter().any(|e| {
+            e.get_u64(WATCH_ID) == Some(watch)
+                && get_u32(e, EVENT_NODE) == Some(accrued)
+                && e.get(EVENT_KIND) == Some(&[KIND_STRUCT][..])
+        }),
+        "the unit that committed while the client was away: {}",
+        events
+            .iter()
+            .map(|e| format!("{e:?}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    assert!(
+        logged_within(
+            &[
+                "security.auth_succeeded",
+                "\"method\":\"pooler_token\"",
+                "\"subject\":\"alice\""
+            ],
+            Duration::from_secs(2)
+        ),
+        "the security log names the method and the subject it carried"
+    );
+    resumed.bye();
+    let kernel = handle.shutdown().expect("kernel back");
+    assert_eq!(nodes(&kernel), 3, "project, the other's task, the pooler's");
+    assert_eq!(state_of(&kernel, written), key("open").as_str());
+    let units = journal_units(&fx.dir);
+    let last_allow = units
+        .iter()
+        .flatten()
+        .filter_map(|r| match r {
+            RecordData::Authz { subject, allow, .. } => Some((subject.clone(), *allow)),
+            _ => None,
+        })
+        .next_back();
+    assert_eq!(
+        last_allow,
+        Some(("alice".to_string(), true)),
+        "the pooler's connection is authorized, and journaled, as its subject"
+    );
+}
+
+/// Every fault of a credential is the one generic answer (§4, WPT-4.5) —
+/// another certificate, the wrong address, no certificate, a flipped bit,
+/// not a credential at all — and each counts towards the source's cooldown.
+#[test]
+fn every_fault_of_a_credential_is_the_generic_refusal() {
+    capture_logs();
+    let (_fx, handle, front) = front_pooler("pooler-refusals", true);
+    let a = front.pki.client("pooler-a", &[]);
+    let b = front.pki.client("pooler-b", &[]);
+    let (session, ready) = scram_ready(tls_from(None, &front, Some(&a)), "alice", "a", 1);
+    let credential = ready.get(POOLER_TOKEN).expect("the credential").to_vec();
+    session.bye();
+    let refused = |local: Option<std::net::IpAddr>,
+                   client: Option<&(rcgen::Certificate, rcgen::KeyPair)>,
+                   what: &str,
+                   data: String| {
+        let mut conn = tls_from(local, &front, client);
+        auth(&mut conn, "pooler_token", 1, &data);
+        let reply = conn.recv().expect("READY or ERROR");
+        assert_eq!(
+            reply.frame_type,
+            FrameType::Error,
+            "{what}: {}",
+            describe(&reply)
+        );
+        assert_eq!(error_of(&reply).0, codes::AUTH_FAILED, "{what}");
+    };
+    refused(
+        None,
+        Some(&a),
+        "the client's address, where the rule wants SCRAM",
+        base64(&credential),
+    );
+    // Five times over: a fault the listener answers before the engine is
+    // cheap and cannot succeed, so it is no authentication failure — the
+    // source's count does not move.
+    for _ in 0..5 {
+        refused(
+            Some(POOLER_IP),
+            None,
+            "no certificate to bind to",
+            base64(&credential),
+        );
+    }
+    refused(
+        Some(POOLER_IP),
+        Some(&a),
+        "not base64",
+        "!not base64!".to_string(),
+    );
+    // None of those reached the engine, so none counts: a good credential
+    // is still admitted from the source.
+    let mut conn = tls_from(Some(POOLER_IP), &front, Some(&a));
+    auth(&mut conn, "pooler_token", 1, &base64(&credential));
+    let ready = conn.recv().expect("READY or ERROR");
+    assert_eq!(
+        ready.frame_type,
+        FrameType::Ready,
+        "no failure counted yet: {}",
+        describe(&ready)
+    );
+    let admitted = Session::from_ready(conn, &decode(&ready), 2);
+    admitted.bye();
+    // What reaches the engine and fails counts. First the binder's own
+    // refusal: the same credential from another certificate the same CA
+    // signed.
+    refused(
+        Some(POOLER_IP),
+        Some(&b),
+        "another certificate",
+        base64(&credential),
+    );
+    // Then tampered credentials, until the source is in cooldown — and a
+    // good one is refused before the credential is read at all.
+    let min_len = lattice_wire::pooler::MIN_LEN;
+    for at in [
+        9,
+        20,
+        min_len - 1,
+        credential.len() - 1,
+        credential.len() - 2,
+    ] {
+        let mut tampered = credential.clone();
+        tampered[at] ^= 0x80;
+        refused(
+            Some(POOLER_IP),
+            Some(&a),
+            &format!("a flipped bit at {at}"),
+            base64(&tampered),
+        );
+    }
+    refused(
+        Some(POOLER_IP),
+        Some(&a),
+        "the cooldown",
+        base64(&credential),
+    );
+    assert!(logged(&[
+        "security.auth_failed",
+        "\"method\":\"pooler_token\""
+    ]));
+    assert!(logged(&["security.cooldown_active"]));
+    assert!(
+        !logged(&["security.auth_failed", "\"subject\":\"alice\""]),
+        "a failure never names the subject it attempted"
+    );
+    handle.shutdown().expect("kernel back");
+}
+
+/// A credential past its TTL is refused like any other — on the engine's
+/// own clock, with nothing else against the source.
+#[test]
+fn a_credential_past_its_ttl_is_refused() {
+    capture_logs();
+    let fx = database("pooler-expired");
+    let pki = Pki::new();
+    let tune = Tune {
+        tls: Some(pki.server_config()),
+        ..Tune::default()
+    };
+    let mut engine = AuthEngine::new(PolicyTable {
+        rules: vec![
+            PolicyRule {
+                listener: "tcp".into(),
+                database: "any".into(),
+                subject_pattern: "*".into(),
+                source: POOLER_IP.to_string(),
+                tls_state: TlsState::VerifyCa,
+                method: AuthMethod::PoolerToken,
+                scope_bound: vec!["all".into()],
+            },
+            PolicyRule {
+                listener: "tcp".into(),
+                database: "any".into(),
+                subject_pattern: "*".into(),
+                source: "any".into(),
+                tls_state: TlsState::Require,
+                method: AuthMethod::ScramSha256,
+                scope_bound: vec!["all".into()],
+            },
+        ],
+    });
+    engine.set_verifier("alice", "a");
+    let now = Arc::new(std::sync::atomic::AtomicU64::new(5_000));
+    let clock = Arc::clone(&now);
+    engine.now_ms = Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst));
+    let ttl_ms = tune.resume_ttl_s.saturating_mul(1000);
+    let handle = start(&fx, tune, engine, true);
+    let addr = handle.tcp.expect("a tcp listener");
+    let front = Front {
+        pki,
+        addr,
+        tune: Tune::default(),
+    };
+    let pooler = front.pki.client("pooler", &[]);
+    let (session, ready) = scram_ready(tls_from(None, &front, Some(&pooler)), "alice", "a", 1);
+    let credential = ready.get(POOLER_TOKEN).expect("the credential").to_vec();
+    session.bye();
+    let present = |what: &str| {
+        let mut conn = tls_from(Some(POOLER_IP), &front, Some(&pooler));
+        auth(&mut conn, "pooler_token", 1, &base64(&credential));
+        let reply = conn.recv().expect("READY or ERROR");
+        assert_eq!(
+            reply.frame_type,
+            FrameType::Ready,
+            "{what}: {}",
+            describe(&reply)
+        );
+        Session::from_ready(conn, &decode(&reply), 2)
+    };
+    // Inside its life: a session of its subject, on the pooler's connection.
+    let mut inside = present("inside the TTL");
+    assert_eq!(inside.create("project", None).frame_type, FrameType::Ack);
+    inside.bye();
+    // The TTL is the resume TTL; past it, refused.
+    now.fetch_add(ttl_ms + 1, std::sync::atomic::Ordering::SeqCst);
+    let mut conn = tls_from(Some(POOLER_IP), &front, Some(&pooler));
+    auth(&mut conn, "pooler_token", 1, &base64(&credential));
+    let reply = conn.recv().expect("READY or ERROR");
+    assert_eq!(error_of(&reply).0, codes::AUTH_FAILED, "past the TTL");
+    handle.shutdown().expect("kernel back");
+}

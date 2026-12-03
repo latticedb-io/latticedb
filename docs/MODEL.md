@@ -546,6 +546,16 @@ checkpoint makes a stream seek again.
   its upstream; the handshake completes inside its budget (a timed read under it), the
   socket is blocking after it, and a record with no plaintext for us reads as "nothing
   yet". `latticedb::tls` re-exports it.
+- **[S] The pooler's resumption credential** (§4, §12.38, DEC-38 — BL-04 in v1; T-405):
+  `pooler_token` is an auth method like any other. The credential is the **host's** signed
+  statement that a subject authenticated until T, bound (SHA-256 of its DER) to the
+  certificate of the proxy that presents it; the pooler asserts nothing and relays it. It
+  is issued in READY (`0x0026`) only against a verified client certificate and only where
+  a policy rule admits the method; every fault of it is the one `AUTH_FAILED`, counted
+  towards the cooldown. RESUME is unchanged — after AUTH, by the session's subject — and
+  the subject *did* authenticate: by the host's own statement. The policy never keys on
+  the method attempted, so a listener serving clients and poolers tells them apart by
+  source (the pooler's address). A resume the server refuses ends the client's connection.
 - **[S] `TCP_NODELAY`, both ends** (§5, DEC-36; ED-69): a reply and the frames behind
   it go out back to back — Nagle would hold the second for the client's delayed ACK, 40.9 ms
   a pair, measured. The listener sets it on every TCP connection it accepts (the same

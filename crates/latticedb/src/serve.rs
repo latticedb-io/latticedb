@@ -46,8 +46,8 @@ use lattice_wire::commands::tags as wire;
 use lattice_wire::control::tags::{
     AUTH_DATA, AUTH_METHOD, AUTH_STEP, CAPABILITIES, CREDIT, CREDIT_BYTES, DATABASE, EDGE_ID,
     ERROR_CODE, ERROR_DETAIL, ERROR_HINT, FIRST_LSN, LAST_LSN, MAX_FRAME, NODE, NONCE,
-    PROTOCOL_VERSION, REQUEST_ID, RESUME_TOKEN, RESUME_TTL, SESSION_ID, SESSION_SECRET, STATE,
-    TARGET_REQUEST_ID,
+    POOLER_TOKEN, PROTOCOL_VERSION, REQUEST_ID, RESUME_TOKEN, RESUME_TTL, SESSION_ID,
+    SESSION_SECRET, STATE, TARGET_REQUEST_ID,
 };
 use lattice_wire::frame::{
     Frame, FrameError, FrameType, HEADER_LEN, check_frame_bound, parse_frame,
@@ -636,6 +636,16 @@ impl Stream {
                 None => TlsState::Require,
             },
         }
+    }
+
+    /// The binder of the client's certificate (§12.38): SHA-256 of the DER
+    /// of a certificate the host CA verified — `None` without one.
+    fn tls_binder(&self) -> Option<[u8; 32]> {
+        let Stream::Tls(s) = self else {
+            return None;
+        };
+        s.peer_certificate()
+            .map(|cert| lattice_wire::pooler::binder_of(&cert))
     }
 
     /// The identities the client's certificate offers the identity map
@@ -1577,6 +1587,10 @@ fn serve_connection(
     // -- AUTH, then the session and READY: the one the token reattaches, or
     // a fresh one after `RESUME_EXPIRED`.
     let (subject, request_id) = authenticate(&mut stream, &shared, listener, &source, first)?;
+    // The pooler's resumption credential (§12.38): issued where the policy
+    // admits the method and the connection presented a certificate the host
+    // CA verified — the host's statement that this subject authenticated.
+    let credential = issue_pooler_token(&stream, &shared, listener, &subject);
     // The session's secret (§5): READY carries it, CANCEL proves with it.
     let secret = (shared.secret_fn)().map_err(|e| format!("os entropy: {e}"))?;
     let resumable = negotiated.capabilities.contains(Capabilities::RESUME);
@@ -1661,8 +1675,11 @@ fn serve_connection(
         &line,
         max_frame,
         request_id,
-        token_bytes,
-        &secret,
+        &Issued {
+            token: token_bytes,
+            secret,
+            credential,
+        },
     ) {
         Ok((delivery, bye)) => (delivery, Ok(bye)),
         Err((delivery, e)) => (delivery, Err(e)),
@@ -1679,6 +1696,16 @@ fn serve_connection(
         }
     });
     ended.map(|_| ())
+}
+
+/// What READY hands a session on its connection (§5, §12.38).
+struct Issued {
+    /// The raw resume token (empty: the client negotiated no RESUME).
+    token: Vec<u8>,
+    /// The session's secret: READY carries it, CANCEL proves with it.
+    secret: [u8; 32],
+    /// The pooler's resumption credential (empty: none issued).
+    credential: Vec<u8>,
 }
 
 /// A CANCEL on a connection of its own (§5: "MAY be sent on a dedicated
@@ -1852,17 +1879,20 @@ fn session_loop(
     line: &Line,
     max_frame: u64,
     request_id: u64,
-    // The raw token READY carries (empty: the client negotiated no RESUME).
-    token: Vec<u8>,
-    secret: &[u8],
+    // What READY hands the session on its connection.
+    issued: &Issued,
 ) -> Result<(Delivery, bool), (Delivery, String)> {
     let failed = |e: String| (Delivery::default(), e);
+    let (token, secret, credential) = (&issued.token, &issued.secret, &issued.credential);
     let mut ready = TlvMap::new();
     ready.put_u64(REQUEST_ID, request_id);
     ready.put_u64(SESSION_ID, line.session);
     ready.put(SESSION_SECRET, secret.to_vec());
     if !token.is_empty() {
-        ready.put(RESUME_TOKEN, token);
+        ready.put(RESUME_TOKEN, token.clone());
+    }
+    if !credential.is_empty() {
+        ready.put(POOLER_TOKEN, credential.to_vec());
     }
     let hot = shared.hot();
     ready.put(CREDIT, hot.credit_frames.to_le_bytes().to_vec());
@@ -2379,6 +2409,30 @@ fn authenticate(
                     .map_err(|_| refused(stream, auth_id, ""))?;
                 Ok((decision, None))
             }
+            // A pooler's resumption credential (§12.38): one frame, bound to
+            // the certificate this connection presented. Every fault of it
+            // is the one generic answer.
+            "pooler_token" => {
+                let Some(binder) = stream.tls_binder() else {
+                    drop(engine);
+                    return Err(refused(stream, auth_id, ""));
+                };
+                let Some(credential) = lattice_wire::crypto::base64_decode(&data) else {
+                    drop(engine);
+                    return Err(refused(stream, auth_id, ""));
+                };
+                let decision = engine
+                    .authenticate_pooler_token(
+                        listener,
+                        &database,
+                        source,
+                        tls,
+                        &credential,
+                        &binder,
+                    )
+                    .map_err(|_| refused(stream, auth_id, ""))?;
+                Ok((decision, None))
+            }
             "scram_sha_256" | "scram_sha_256_plus" if step == 1 => {
                 let (server_first, server) = engine
                     .authenticate_scram(listener, &database, source, tls, &data, None)
@@ -2450,6 +2504,39 @@ fn authenticate(
         send(stream, &Frame::new(FrameType::Auth, r.encode()))?;
     }
     Ok((subject, auth_id))
+}
+
+/// The pooler's resumption credential for an authenticated session (§12.38):
+/// nothing unless the listener's policy admits `pooler_token` and the
+/// connection presented a certificate the host CA verified. Its life is
+/// the resume TTL — it exists to resume.
+fn issue_pooler_token(
+    stream: &Stream,
+    shared: &Arc<Shared>,
+    listener: &str,
+    subject: &Subject,
+) -> Vec<u8> {
+    let Some(binder) = stream.tls_binder() else {
+        return Vec::new();
+    };
+    let ttl_ms = shared.resume_ttl_s.saturating_mul(1000);
+    if !locked(&shared.auth).admits_pooler_token(listener) {
+        return Vec::new();
+    }
+    let mut engine = locked(&shared.auth);
+    match engine.issue_credential(&subject.id, &binder, ttl_ms) {
+        Ok(credential) => credential,
+        Err(e) => {
+            // A session that cannot hand its proxy a credential still
+            // starts: the proxy will not be able to resume it upstream.
+            tracing::warn!(
+                target: "latticedb::host",
+                event = "host.pooler_token_failed",
+                reason = %e
+            );
+            Vec::new()
+        }
+    }
 }
 
 /// TXN_BEGIN / COMMIT / ROLLBACK through the queue; the kernel thread owns

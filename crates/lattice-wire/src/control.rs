@@ -41,6 +41,12 @@ pub mod tags {
     pub const SESSION_ID: u16 = 0x0024;
     /// `u64` — CANCEL: the request it aborts (§5). Omitted: nothing specific.
     pub const TARGET_REQUEST_ID: u16 = 0x0025;
+    /// `bytes` — READY: the pooler's resumption credential (§12.38), when
+    /// the connection presented a certificate the host CA verified and the
+    /// listener's policy admits `pooler_token`. A client that is not a
+    /// pooler ignores it; a pooler presents it as its AUTH on a fresh
+    /// connection, and never forwards it.
+    pub const POOLER_TOKEN: u16 = 0x0026;
 
     /// `u64` — PING / PONG: the nonce the PONG echoes.
     pub const NONCE: u16 = 0x0030;

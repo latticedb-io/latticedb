@@ -64,6 +64,12 @@ domain neutrality (§7) · polyglot split (P10) · timer wheel as the only time 
 - **Pooler (sidecar, first-party)** — identity translation (mTLS/SPIFFE → kernel subject +
   scopes), churn absorption, credential mapping, short-lived token issuance (phase v1.x).
   Thin, stateless besides credentials; connects upstream over few long-lived mTLS sessions.
+  In v1 (SPEC-02 §12.28, §12.38 — BL-04, DEC-38) it is the churn absorber: one upstream
+  connection per client, no pooling across subjects, no client credential in it; it
+  terminates TLS for its clients, forwards the handshake and the AUTH exchange, and
+  resumes a session on a fresh upstream connection with the host-issued resumption
+  credential — the host's own statement that the subject authenticated, bound to the
+  pooler's certificate and admitted by the policy table like any method.
 - **MCP gateway** — Kotlin process on the SDK; speaks the wire protocol; maps MCP tools to
   commands; binds tool→scope.
 - **REST/WS gateway** — Kotlin; same protocol client; serves the SPA read views.

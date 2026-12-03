@@ -15,6 +15,7 @@ pub mod control;
 pub mod crypto;
 pub mod frame;
 pub mod handshake;
+pub mod pooler;
 pub mod reads;
 pub mod schema;
 pub mod scram;
