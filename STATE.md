@@ -354,6 +354,10 @@ no unplanned features. Every test is functional (data/state assertions), never "
 - T-405 step 1 (2026-12-02): `lattice_wire::tls` (TlsMaterial, ClientMaterial, TlsStream both
   ways; handshake budget by a timed read). SQ-72 asked: the pooler cannot AUTH the fresh upstream
   connection - options (a) trusted-proxy RESUME without AUTH (recommended), (b) BL-04 now,
-  (c) the client resumes itself. Until decided: build the decision-independent half (verbatim
+  (c) the client resumes itself. (a) WITHDRAWN on the owner's critique (a carve-out in §12.23,
+  the proxy made an authority, vouching for a subject it does not own); now recommended: (b)
+  BL-04 in v1 as a Host-issued, proxy-bound resumption credential; (c) stays as its fallback.
+  SQ-74: ARCH §13's M4 exit criteria name identity translation, BL-04 says v1.x.
+  Until decided: build the decision-independent half (verbatim
   proxy, one upstream per client, refusals: uds_peer / scram_plus / STARTTLS; the client's own
   RESUME through the pooler).
