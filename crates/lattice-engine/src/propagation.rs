@@ -137,6 +137,11 @@ pub struct Propagator {
 }
 
 impl Propagator {
+    /// How many items wait on the worklist — its depth (SPEC-02 §11).
+    pub fn worklist_depth(&self) -> usize {
+        self.queue.len()
+    }
+
     /// Takes the machine by value: the propagator is the sole owner while
     /// a batch is in flight (single-writer discipline, P15). Callers reach
     /// the machine through the public `machine` field.
