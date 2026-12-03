@@ -27,6 +27,7 @@ rustls-pemfile = "2"
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["json", "registry"] }
 rcgen = "0.13"
+libc = "0.2"
 
 [lints]
 workspace = true

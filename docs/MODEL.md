@@ -556,6 +556,19 @@ checkpoint makes a stream seek again.
   the subject *did* authenticate: by the host's own statement. The policy never keys on
   the method attempted, so a listener serving clients and poolers tells them apart by
   source (the pooler's address). A resume the server refuses ends the client's connection.
+- **[S] The pooler's connection** (§12.28, §12.38, §12.39; T-405): one thread polls both
+  sockets and forwards every frame verbatim with four edits — PARAMS loses `STARTTLS`,
+  AUTH lets `scram_sha_256` cross and refuses the rest by name, READY's credential is
+  kept, RESUME and CANCEL are rewritten once the Host's token and secret have moved
+  past the client's. The upstream leg speaks the wire as a client does: HELLO in
+  plaintext, PARAMS, STARTTLS — there is no implicit TLS on the Host's listener. Two
+  addresses: the Host's policy admits one method a connection class, so the pooler's
+  own resume connections come from `upstream.resume_local_address` and every other
+  from the clients' address. A lost upstream is replaced at once; a client with two
+  keepalives unanswered is not resumed (one in flight is not silence); a refused
+  resume ends the client's connection. **A frame already in hand is taken before the
+  socket is read for more, and a frame only begun is not pending** — the loop's one
+  law, learned twice (§11).
 - **[S] `TCP_NODELAY`, both ends** (§5, DEC-36; ED-69): a reply and the frames behind
   it go out back to back — Nagle would hold the second for the client's delayed ACK, 40.9 ms
   a pair, measured. The listener sets it on every TCP connection it accepts (the same
@@ -693,6 +706,14 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-410 kernel | a rewrite of the guard-firing loop dropped the cancelled sibling's action event | DEC-11: the cancellation is one action event naming the transition | restored before merge — `dec_11_a_guard_fired_transition_cancels_siblings_as_derived_state` caught it |
 | T-410 tests | a deadline drawn `open → failed` in a test schema | the catalog ranks states: with that edge `fail` (`running → failed`) goes backward — refused by name | the deadline sits on `running`, beside its alternatives |
 | T-410 spec | `deadline_fired {node, transition, on_deadline}` read with one transition on the wire: the armed one "is not in the record, so not on the wire" (SQ-71 as first written) | the shape names two; the owner's answer: a record carries what happened and why — the armed transition is the timer's record's field (SPEC-03 §9.15), and the event's reference `armed` | `ACTION {…, armed?}`, a tagged tail; wire `0x018D armed` |
+| T-405 pooler | TLS at the origin read as implicit TLS on connect | the Host's TCP listener speaks the wire in plaintext and upgrades with STARTTLS after PARAMS (§3, §12.31): the pooler's first upstream connection got `corrupt message of type InvalidContentType` | the upstream leg does what a client does: HELLO, PARAMS, STARTTLS (§12.39) |
+| T-405 pooler | a loop that marked both sides ready when either held buffered bytes | a pull is a blocking socket read: it blocked on the client's silent socket while the upstream held data | only the side with bytes is pulled |
+| T-405 pooler | `pending()` counted any five buffered bytes — a frame only begun | the loop skipped `poll` for a begun frame that never completed, and the client starved behind it | pending means a whole frame is in hand |
+| T-405 pooler | `pull` read the socket before extracting a frame already in the buffer | RESUME and AUTH arrive in one read; the second call waited on the socket for bytes already held | `take()` first, the socket only for what is not in hand |
+| T-405 pooler | READY forgot the mapping by `client_token`, which on a fresh connection is empty | the client's offered token was never stored on the session | the offered token is the client's own until the READY makes it the Host's |
+| T-405 design | one source address for the pooler | §4 admits one method a connection class: the client's SCRAM over the pooler's connection and the pooler's own `pooler_token` cannot both be admitted from one address | two addresses (§12.39); SQ-75 asks whether a rule may admit several methods |
+| T-405 tests | `closes_within` used to prove a silent client's connection ended | the keepalive PINGs come first: the check is true only when the first byte is EOF | read what arrives, then the end |
+| T-405 tests | a silent client's handshake cut by 40 ms × 3 of keepalive | a loaded machine's handshake needs a wider budget (WPT-5.6's own note) | 25 misses, as that test has |
 | T-319 listener | a client's PONG fell to the session loop's last arm: `ERROR "unexpected frame"` | §5: PING/PONG both directions — a client answering a keepalive got a frame it never asked for, and one pairing replies in order got that ERROR as its next reply | taken, answered with nothing (ED-68); `a_pong_answering_the_keepalive_is_taken_and_leaves_nothing_on_the_stream` |
 | T-319 listener | Nagle left on every accepted TCP connection | a reply and its unit's events are two small segments; the second waits for a delayed ACK — 40.9 ms a pair, measured on loopback | `TCP_NODELAY` at accept, on both ends by DEC-36 (ED-69) |
 | T-410 tests | MCT-6.2's wire half was believed covered: the kernel filters the feed by grants, and a socket test showed only a refusal | the binding row says zero events from outside a granted subtree across 500 mutations — nothing showed it over a socket, and no mutant pinned the feed's filter | `mct_6_2_wire_a_granted_subtree_hears_nothing_from_outside_it`; M171 |

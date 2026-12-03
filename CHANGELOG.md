@@ -344,6 +344,18 @@ and, where a contract decision is involved, its DEC.
   killed. Repaired; one of them then survived until a test covered a watch
   that sent nothing resuming from where it was subscribed (§5). The mutation
   script now reports a mutant no test ran against as broken, not killed.
+- **The pooler — `lattice-pooler`, the sidecar** (SPEC-02 §12.28, §12.38,
+  §12.39 — DEC-38, DEC-39; BL-04, moved from v1.x; `docs/POOLER.md`): v1's
+  churn absorber. Each client gets one upstream connection of its own
+  subject; nothing is pooled across subjects and no client credential lives
+  in it. It terminates its clients' TLS, forwards the handshake and the AUTH
+  exchange, and when the upstream connection is lost it resumes the session
+  on a fresh one by the host-issued credential — the client never learns
+  (WPT-5.7). New auth method `pooler_token`; new wire tag `pooler_token
+  0x0026` in READY. The Host's policy admits one method a connection class,
+  so the pooler connects from two addresses (`upstream.resume_local_address`).
+  **New binary:** `lattice-pooler --config <file.toml>` (SIGINT/SIGTERM to
+  stop).
 - **T-410, an event's references** (SPEC-02 §9, §12.34, DEC-34 and DEC-35;
   SPEC-04 §6): a watch's `EVENT` carries what it refers to, read where the
   event is emitted and never looked up afterwards — `state_changed` with the

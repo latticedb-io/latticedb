@@ -361,3 +361,16 @@ no unplanned features. Every test is functional (data/state assertions), never "
   Until decided: build the decision-independent half (verbatim
   proxy, one upstream per client, refusals: uds_peer / scram_plus / STARTTLS; the client's own
   RESUME through the pooler).
+
+- T-405 DONE (2026-12-02, review): the pooler - `crates/lattice-pooler` (config, link, proxy,
+  main; `docs/POOLER.md`). DEC-38 (host side: `pooler_token`, credential `0x0026`), DEC-39
+  (pooler side: four edits, STARTTLS on the upstream leg, two addresses, the silent-client
+  rule, the sent-is-written limit). SQ-72/74 closed, BL-04 done, SQ-75 open (a rule with
+  several methods - ergonomics). Tests: tls.rs 4 (host), lattice-wire pooler 7 + tls 6,
+  lattice-pooler 8 + binary 3; 678 x3; 191 mutations. Retired as equivalent: M207.
+  Loop law (learned four times): only the side with bytes is pulled; a whole frame in hand
+  is taken before the socket is read; a begun frame is not pending; the client's offered
+  token is its own until READY. Tests: read what arrives before `closes_within`; a loaded
+  handshake needs a keepalive budget wider than 40 ms x 3.
+  Next by the owner's sequence: T-401 (admin gRPC, delegated plan), T-407 (audit export
+  seed), then M4 close; then the Kotlin track.

@@ -518,6 +518,16 @@ pub struct ClientMaterial {
     pub key: Option<PrivateKeyDer<'static>>,
 }
 
+impl Clone for ClientMaterial {
+    fn clone(&self) -> Self {
+        Self {
+            roots: self.roots.clone(),
+            chain: self.chain.clone(),
+            key: self.key.as_ref().map(|key| key.clone_key()),
+        }
+    }
+}
+
 impl ClientMaterial {
     /// The configuration of a TLS client. Who the server's certificate must
     /// name is said at the connection ([`TlsStream::connect`]).
@@ -1446,5 +1456,113 @@ mod tests {
                 ..
             }
         ));
+    }
+    /// `buf` whole out of `stream` before `by`: "nothing yet" is polled
+    /// past; past `by` it is `TimedOut`.
+    fn read_exact_by(stream: &mut TlsStream, buf: &mut [u8], by: Instant) -> io::Result<()> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            if !stream.buffered() {
+                if Instant::now() >= by {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "no more came"));
+                }
+                let mut fds = [libc::pollfd {
+                    fd: stream.fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                }];
+                // SAFETY: one initialized pollfd, and the count says so.
+                let ready = unsafe { libc::poll(fds.as_mut_ptr(), 1, 50) };
+                if ready <= 0 {
+                    continue;
+                }
+            }
+            match stream.read(&mut buf[filled..]) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the end")),
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// The frames waiting on `stream` until `by`, each exactly as sent.
+    fn frames_until(stream: &mut TlsStream, by: Instant) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        loop {
+            let mut header = [0u8; 5];
+            match read_exact_by(stream, &mut header, by) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => return out,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("a header: {e}"),
+            }
+            let mut body =
+                vec![0u8; u32::from_le_bytes(header[1..].try_into().expect("4 bytes")) as usize];
+            eprintln!("DBG header {:?} buffered={}", header, stream.buffered());
+            match read_exact_by(stream, &mut body, by) {
+                Ok(()) => {}
+                Err(e) => {
+                    eprintln!(
+                        "DBG body failed {e} buffered={} len {}",
+                        stream.buffered(),
+                        body.len()
+                    );
+                    return out;
+                }
+            }
+            out.push(vec![header[0], body[0]]);
+        }
+    }
+
+    /// T-405: a stream delivers each frame exactly once, whichever side
+    /// reads — several frames in separate writes, read between and after
+    /// them, with "nothing yet" in between.
+    #[test]
+    fn every_frame_is_delivered_once_on_both_sides() {
+        for client_reads in [true, false] {
+            let ca = authority();
+            let (server, _) = material(&ca);
+            let config = server.server_config(&[]).expect("a server config");
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("an address");
+            let config_client = client_material(&ca, false)
+                .client_config()
+                .expect("a client config");
+            let (mut writer, mut reader) = if client_reads {
+                let writer = std::thread::spawn(move || {
+                    let (sock, _) = listener.accept().expect("a client");
+                    TlsStream::accept(sock, config, Duration::from_secs(5)).expect("the handshake")
+                });
+                let sock = TcpStream::connect(addr).expect("connect");
+                let reader =
+                    TlsStream::connect(sock, config_client, "localhost", Duration::from_secs(5))
+                        .expect("the client's handshake");
+                (writer.join().expect("the server"), reader)
+            } else {
+                let reader = std::thread::spawn(move || {
+                    let (sock, _) = listener.accept().expect("a client");
+                    TlsStream::accept(sock, config, Duration::from_secs(5)).expect("the handshake")
+                });
+                let sock = TcpStream::connect(addr).expect("connect");
+                let writer =
+                    TlsStream::connect(sock, config_client, "localhost", Duration::from_secs(5))
+                        .expect("the client's handshake");
+                (writer, reader.join().expect("the server"))
+            };
+            for i in 0..5u8 {
+                writer.write_all(&[0x06, 1, 0, 0, 0, i]).expect("a frame");
+                writer.flush().expect("flushed");
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            let by = Instant::now() + Duration::from_millis(700);
+            let frames = frames_until(&mut reader, by);
+            assert_eq!(
+                frames,
+                (0..5u8).map(|i| vec![0x06, i]).collect::<Vec<_>>(),
+                "each exactly once (client reads: {client_reads})"
+            );
+        }
     }
 }
