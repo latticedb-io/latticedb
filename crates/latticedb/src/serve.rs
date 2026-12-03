@@ -925,7 +925,17 @@ fn accept_loop(acceptor: Acceptor, shared: Arc<Shared>) {
                 }
             },
             Acceptor::Tcp(l) => match l.accept() {
-                Ok((s, peer)) => (Stream::Tcp(s), "tcp", peer.ip().to_string()),
+                Ok((s, peer)) => {
+                    // A reply and the frames behind it go out back to back
+                    // (SPEC-02 §5, DEC-36): Nagle would hold the second
+                    // until the client's delayed ACK — 40 ms a pair (ED-69).
+                    // The same socket carries STARTTLS.
+                    if let Err(e) = s.set_nodelay(true) {
+                        tracing::warn!(target: "latticedb::host", event = "host.accept_failed", listener = "tcp", reason = %e);
+                        continue;
+                    }
+                    (Stream::Tcp(s), "tcp", peer.ip().to_string())
+                }
                 Err(e) => {
                     if shared.stopping.load(Ordering::SeqCst) {
                         break;
@@ -2159,6 +2169,11 @@ fn session_body(
                 r.put_u64(NONCE, nonce);
                 Frame::new(FrameType::Pong, r.encode())
             }
+            // The keepalive's answer (§5: PING/PONG both directions). It asks
+            // for nothing and is answered with nothing: any frame from the
+            // client already cleared the misses, and a reply to it would be
+            // a frame the client never asked for (ED-68).
+            FrameType::Pong => continue,
             FrameType::Bye => return Ok(true),
             FrameType::Cancel => {
                 // CANCEL carries the session's secret (§5, §12.19): another

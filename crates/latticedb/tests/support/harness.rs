@@ -419,8 +419,12 @@ impl Conn {
         Self::Uds(UnixStream::connect(path).expect("connect uds"))
     }
 
+    /// A TCP client as §5 asks every client to be (DEC-36): no Nagle — a
+    /// request and the frame behind it are not held apart.
     fn tcp(addr: SocketAddr) -> Self {
-        Self::Tcp(TcpStream::connect(addr).expect("connect tcp"))
+        let stream = TcpStream::connect(addr).expect("connect tcp");
+        stream.set_nodelay(true).expect("TCP_NODELAY");
+        Self::Tcp(stream)
     }
 
     fn timeout(&self, d: Option<Duration>) {

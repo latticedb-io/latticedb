@@ -540,6 +540,13 @@ checkpoint makes a stream seek again.
   carries no cause (it is the creation, which the unit's `node_added` says); an event is a
   real flip, so a transition disabled from a node's birth is no event. `delta` (`0x0078`)
   stays reserved, never written.
+- **[S] `TCP_NODELAY`, both ends** (§5, DEC-36; ED-69): a reply and the frames behind
+  it go out back to back — Nagle would hold the second for the client's delayed ACK, 40.9 ms
+  a pair, measured. The listener sets it on every TCP connection it accepts (the same
+  socket carries STARTTLS); a client sets it on every connection it opens.
+- **[S] A client's PONG is taken** (§5: PING/PONG both directions; ED-68): answered with
+  nothing. The keepalive measures silence — any frame from the client clears the misses;
+  the server does not check the nonce.
 - **[S] RESUME (§5, §12.23):** a connection that ends without BYE leaves its
   session resumable by its token for the TTL — its watches, its open txn, its
   place under the cap. The reconnect sends `RESUME {token}` between PARAMS and
@@ -669,6 +676,8 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-410 kernel | a node spawned by an action's effect had a state event and no `node_added`; the guard path had both | SPEC-04 §6: `node_added {node, type, parent}` for every creation | emitted at the engine-authored `ADD_VERTEX` record (ED-67) |
 | T-410 kernel | a rewrite of the guard-firing loop dropped the cancelled sibling's action event | DEC-11: the cancellation is one action event naming the transition | restored before merge — `dec_11_a_guard_fired_transition_cancels_siblings_as_derived_state` caught it |
 | T-410 tests | a deadline drawn `open → failed` in a test schema | the catalog ranks states: with that edge `fail` (`running → failed`) goes backward — refused by name | the deadline sits on `running`, beside its alternatives |
+| T-319 listener | a client's PONG fell to the session loop's last arm: `ERROR "unexpected frame"` | §5: PING/PONG both directions — a client answering a keepalive got a frame it never asked for, and one pairing replies in order got that ERROR as its next reply | taken, answered with nothing (ED-68); `a_pong_answering_the_keepalive_is_taken_and_leaves_nothing_on_the_stream` |
+| T-319 listener | Nagle left on every accepted TCP connection | a reply and its unit's events are two small segments; the second waits for a delayed ACK — 40.9 ms a pair, measured on loopback | `TCP_NODELAY` at accept, on both ends by DEC-36 (ED-69) |
 | T-410 tests | MCT-6.2's wire half was believed covered: the kernel filters the feed by grants, and a socket test showed only a refusal | the binding row says zero events from outside a granted subtree across 500 mutations — nothing showed it over a socket, and no mutant pinned the feed's filter | `mct_6_2_wire_a_granted_subtree_hears_nothing_from_outside_it`; M171 |
 | T-410 mutations | a mutant on the engine's reported `to` of a cancelled sibling survived | it equals the state the node is left in, which the emission reads anyway; only `from` is the engine's alone | retired as equivalent; the mutant asks for `from` |
 | T-409 mutations | three mutants (M22, M22b, M26) counted as killed while failing to compile | a compile failure is not a kill: no test ran, so three of §5's resume behaviors were uncovered — and one truly was (a watch that sent nothing) | re-pointed, a test written (ED-65); the script reports `BROKEN`, never `killed`, when no test ran |

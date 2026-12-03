@@ -786,6 +786,130 @@ fn a_grant_then_a_revoke_over_the_wire_change_what_a_subject_may_do() {
     assert_eq!(nodes(&kernel), 1);
 }
 
+/// §5: the keepalive is a round trip. The server's PING is answered with a
+/// PONG, and the answer is taken — no ERROR for it, nothing left on the
+/// stream, and the next request's reply is its own. (ED-68: the listener
+/// had no arm for a client's PONG and answered it "unexpected frame"; on a
+/// machine slow enough for a keepalive to land inside a handshake, the
+/// stale ERROR came back as the next request's reply.)
+#[test]
+fn a_pong_answering_the_keepalive_is_taken_and_leaves_nothing_on_the_stream() {
+    let fx = database("keepalive-pong");
+    // A PING every 40 ms; a budget of twenty intervals, so the session
+    // outlives the idle that gathers them.
+    let tune = Tune {
+        keepalive_ms: 40,
+        keepalive_misses: 20,
+        ..Tune::default()
+    };
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
+    let mut a = Session::connect_uds(&fx, &tune, 1);
+    // Idle past three intervals: as many keepalive PINGs are waiting.
+    std::thread::sleep(Duration::from_millis(150));
+    // A request behind them; each PING is answered as a client must (§5).
+    let mut pings = 0u32;
+    let id = a.send(FrameType::Ping, tlv(&[(NONCE, u64le(5))]));
+    let by = Instant::now() + Duration::from_secs(2);
+    loop {
+        assert!(Instant::now() < by, "the PING is answered");
+        let f = a.conn.recv().expect("a frame, the stream in sync");
+        match f.frame_type {
+            FrameType::Ping => {
+                pings += 1;
+                let mut pong = TlvMap::new();
+                pong.put_u64(REQUEST_ID, 0);
+                pong.put_u64(NONCE, decode(&f).get_u64(NONCE).unwrap_or(0));
+                a.conn.send(FrameType::Pong, &pong);
+            }
+            FrameType::Pong => {
+                assert_eq!(decode(&f).get_u64(REQUEST_ID), Some(id), "the whole PING");
+                break;
+            }
+            other => panic!("nothing else — no ERROR for a PONG: {other:?}"),
+        }
+    }
+    assert!(
+        pings >= 2,
+        "each idle interval brought a keepalive PING: {pings}"
+    );
+    // The answers were taken: the next request's reply is its own — not an
+    // ERROR left over from them.
+    let project = node_of(&a.create("project", None));
+    assert_eq!(project, 0);
+    assert_eq!(node_of(&a.create("task", Some(project))), 1);
+    let kernel = handle.shutdown().expect("kernel back");
+    assert_eq!(nodes(&kernel), 2, "both creations were committed");
+}
+
+/// §5 (DEC-36): on TCP a reply and the frames behind it are not held apart
+/// by Nagle's wait for a delayed ACK — 40 ms a pair without `TCP_NODELAY`
+/// (ED-69). On a warmed-up connection — quickack long gone — the ACK of a
+/// create and the first event of its unit follow one another at once.
+#[test]
+fn a_tcp_reply_and_the_frames_behind_it_go_out_back_to_back() {
+    let fx = database("nodelay");
+    let tune = Tune::default();
+    let handle = start(
+        &fx,
+        tune.clone(),
+        scram_engine(&[("alice", "a")], TlsState::Any),
+        true,
+    );
+    let tcp = handle.tcp.expect("a tcp listener");
+    let mut conn = Conn::tcp(tcp);
+    hello(&mut conn, PIPELINE | WATCH, 64 * 1024);
+    let mut client = ScramClient::new("alice", "a");
+    let frames = scram(&mut conn, &mut client);
+    let last = frames.last().expect("READY");
+    assert_eq!(last.frame_type, FrameType::Ready, "{}", describe(last));
+    let mut a = Session::from_ready(conn, &decode(last), 1);
+    let sub = decode(&a.request(FrameType::WatchSub, TlvMap::new()));
+    let watch = sub.get_u64(WATCH_ID).expect("watch id");
+
+    // Warmed up: forty round trips of one small frame each way.
+    for _ in 0..40 {
+        assert_eq!(
+            a.request(FrameType::Ping, tlv(&[(NONCE, u64le(1))]))
+                .frame_type,
+            FrameType::Pong
+        );
+    }
+    // The gap between a create's ACK and the first event of its unit.
+    let mut gaps = Vec::new();
+    for i in 0..7u32 {
+        let acked = Instant::now();
+        assert_eq!(
+            node_of(&a.create("project", None)),
+            i,
+            "one project a create"
+        );
+        let mut gap = None;
+        while let Some(f) = a.conn.recv_within(Duration::from_secs(2)) {
+            if f.frame_type == FrameType::Event {
+                gap = Some(acked.elapsed());
+                break;
+            }
+        }
+        let gap = gap.expect("the unit's event follows its ACK");
+        gaps.push(gap);
+    }
+    gaps.sort();
+    let median = gaps[gaps.len() / 2];
+    assert!(
+        median < Duration::from_millis(20),
+        "a reply and the frames behind it go out back to back: {gaps:?}"
+    );
+    assert!(
+        a.events()
+            .iter()
+            .any(|e| e.get_u64(WATCH_ID) == Some(watch)),
+        "the events were the watch's"
+    );
+    a.bye();
+    let kernel = handle.shutdown().expect("kernel back");
+    assert_eq!(nodes(&kernel), 7);
+}
+
 /// §4: `trust` is library mode only — refused on the wire; so is every
 /// method this listener does not carry.
 #[test]

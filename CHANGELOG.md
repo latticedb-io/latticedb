@@ -362,6 +362,15 @@ and, where a contract decision is involved, its DEC.
   mutations killed in all, each by a test that ran.
 - **A node spawned by an action had no `node_added`** (ED-67): a guard's
   spawn raised one, an action's did not. Both do, with the type and parent.
+- **The listener answered a client's PONG with an ERROR** (ED-68): §5 says
+  PING/PONG both directions, but the session loop had no arm for a PONG.
+  A client that answered a keepalive got a frame it never asked for, and one
+  that pairs replies in order got that ERROR as its next reply (found on CI
+  by WPT-5.6). A PONG is taken, answered with nothing.
+- **Nagle was left on every TCP connection** (ED-69): a reply and the frames
+  behind it are two small segments, and the second waited for the client's
+  delayed ACK — 40.9 ms a pair, measured. The listener sets `TCP_NODELAY` on
+  every connection it accepts, and SPEC-02 §12.36 asks clients to do the same.
 - **`LINK`'s `aux` was read as a `u64`** (ED-58): the spec's `u32` read as
   0, silently. It is read as the `u32` it is, and a wrong width is
   `INVALID_KEY`.

@@ -335,3 +335,16 @@ no unplanned features. Every test is functional (data/state assertions), never "
   SQ-71 (confirm/veto), ED-46 closed, ED-67. Harness: `ops_frame`/`OPS` now live in the
   harness. A kernel test that needs `one(&since(..))` must bind the Vec first (E0716).
   Next: T-405 (pooler), T-401, T-407; M4 close.
+- ED-68/ED-69 (2026-12-02, after T-410): the owner's CI run failed WPT-5.6. The listener had
+  no arm for a client's PONG (ERROR "unexpected frame" -> stale reply desync) and never set
+  TCP_NODELAY (40.9 ms per back-to-back pair; a fresh connection hides it - quickack).
+  Fixed: Pong arm, set_nodelay at accept, harness Conn::tcp sets it too. DEC-36.
+  Tests cannot see Nagle on a fresh connection: warm up 40 round trips first.
+- Mutation runs live in a COPY from now on: `/tmp/opencode/mutsync.sh` (rsync of the tree to
+  /tmp/opencode/mutcopy), then `cd /tmp/opencode/mutcopy && CARGO_TARGET_DIR=/tmp/opencode/mut-target
+  python3 /tmp/opencode/mutate2.py`. Why: a run killed with its process group (the tool call's
+  foreground script failed) left M1 applied in the tree, hidden inside a file already modified
+  on purpose; only the hardened script's SKIP and a `git diff` read caught it. Never run it in
+  the tree; never share a call between starting it and a command that can fail; before any
+  commit, read `git diff` of every file the script touches.
+- The name filter is a prefix: `M1` runs M1 and every M1xx.
