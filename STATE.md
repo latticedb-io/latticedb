@@ -387,3 +387,7 @@ no unplanned features. Every test is functional (data/state assertions), never "
   (vendored protoc) decided. Order inside T-401: metrics registry in the kernel (with WPT-11.1's
   truth test) -> the proto and the tonic server over mTLS -> SchemaAdmin (dry run by
   `schema_plan_as`, policy reload, subjects) and Storage (checkpoint trigger/status) -> WPT-11.2.
+- 2026-12-02: SQ-68, SQ-69, SQ-75 presented to the owner (description, options,
+  recommendation each). T-405b proposed in TASKS on SQ-75's answer. To-do: T-401 (in
+  progress) -> T-407 -> T-405b if approved -> M4 close; then the Kotlin track.
+
