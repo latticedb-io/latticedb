@@ -32,7 +32,8 @@ pub struct Config {
     /// The local address upstream connections are made from; `None`: any.
     pub upstream_local_address: Option<IpAddr>,
     /// The local address the pooler's own connections are made from — the
-    /// ones on which it resumes a session; `None`: `upstream_local_address`.
+    /// ones on which it resumes a session; `None`: where every connection
+    /// comes from (`upstream_local_address`).
     ///
     /// Why it exists: the Host's policy admits one method per connection
     /// class (§4: first match on listener, database, subject, source and TLS
@@ -248,7 +249,7 @@ impl Config {
                 .map_err(|e| PoolerError::Config(format!("pooler config: `{key}`: {text:?}: {e}")))
         };
         let upstream_resume_local_address = match file.upstream.resume_local_address.as_deref() {
-            Some("") | None => upstream_local_address,
+            Some("") | None => None,
             Some(address) => Some(parse_ip("upstream.resume_local_address", address)?),
         };
         Ok(Self {

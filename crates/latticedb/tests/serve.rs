@@ -1641,7 +1641,7 @@ fn a_host_serves_several_databases_and_hello_picks_one() {
             subject_pattern: "*".into(),
             source: "any".into(),
             tls_state: TlsState::Any,
-            method: AuthMethod::UdsPeer,
+            methods: vec![AuthMethod::UdsPeer],
             scope_bound: vec!["all".into()],
         }],
     };

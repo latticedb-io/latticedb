@@ -278,7 +278,7 @@ fn rule(listener: &str, method: AuthMethod, tls: TlsState) -> PolicyRule {
         subject_pattern: "*".into(),
         source: "any".into(),
         tls_state: tls,
-        method,
+        methods: vec![method],
         scope_bound: vec!["all".into()],
     }
 }

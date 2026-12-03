@@ -111,7 +111,12 @@ impl TlsState {
 }
 
 /// One ordered policy rule (SPEC-02 §4):
-/// `(listener, database, subject_pattern, source, tls_state) → (method, scope_bound)`.
+/// `(listener, database, subject_pattern, source, tls_state) → (methods, scope_bound)`.
+///
+/// A rule names the methods its connection class may authenticate by — one,
+/// as `method = "scram_sha_256"`, or several, as
+/// `method = ["scram_sha_256", "pooler_token"]` (§12.40): the rule's scope
+/// bound applies to each. A list is never empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyRule {
     pub listener: String,
@@ -119,8 +124,53 @@ pub struct PolicyRule {
     pub subject_pattern: String,
     pub source: String,
     pub tls_state: TlsState,
-    pub method: AuthMethod,
+    pub methods: Vec<AuthMethod>,
     pub scope_bound: Vec<String>,
+}
+
+impl PolicyRule {
+    /// Whether this rule admits `method`.
+    pub fn admits(&self, method: AuthMethod) -> bool {
+        self.methods.contains(&method)
+    }
+
+    /// The first method the rule names: what a refusal names.
+    pub fn primary(&self) -> Option<AuthMethod> {
+        self.methods.first().copied()
+    }
+
+    /// Whether the rule's five keys match a connection: listener, database,
+    /// subject (exact, or a trailing-`*` prefix), source, and a TLS state the
+    /// connection's satisfies.
+    fn covers(
+        &self,
+        listener: &str,
+        database: &str,
+        subject: &str,
+        source: &str,
+        tls_state: TlsState,
+    ) -> bool {
+        let subject_matches = |pattern: &str| -> bool {
+            match pattern.strip_suffix('*') {
+                Some(prefix) => subject.starts_with(prefix),
+                None => pattern == subject,
+            }
+        };
+        (self.listener == "any" || self.listener == listener)
+            && (self.database == "any" || self.database == database)
+            && (self.subject_pattern == "*" || subject_matches(&self.subject_pattern))
+            && (self.source == "any" || self.source == source)
+            && tls_state.satisfies(self.tls_state)
+    }
+
+    /// The methods as the policy writes them, joined.
+    pub fn method_names(&self) -> String {
+        self.methods
+            .iter()
+            .map(|m| m.name())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
 }
 
 /// The policy table: ordered rules, FIRST MATCH wins (pg_hba discipline).
@@ -194,6 +244,34 @@ impl fmt::Display for AuthError {
 
 impl std::error::Error for AuthError {}
 
+/// A rule's `method` value: one name, or a list of them —
+/// `["scram_sha_256", "pooler_token"]` (§12.40). Every name is known, and
+/// the list is never empty.
+fn parse_methods(value: &str) -> Result<Vec<AuthMethod>, String> {
+    let names: Vec<&str> = if let Some(inner) = value.trim().strip_prefix('[') {
+        let inner = inner.strip_suffix(']').ok_or_else(|| {
+            format!("policy: `method = {value}` opens a list and never closes it")
+        })?;
+        inner
+            .split(',')
+            .map(|name| name.trim().trim_matches('"'))
+            .filter(|name| !name.is_empty())
+            .collect()
+    } else {
+        vec![value.trim().trim_matches('"')]
+    };
+    let names: Vec<&str> = names.into_iter().filter(|name| !name.is_empty()).collect();
+    if names.is_empty() {
+        return Err(format!("policy: `method = {value}` names no method"));
+    }
+    names
+        .into_iter()
+        .map(|name| {
+            AuthMethod::from_str(name).ok_or_else(|| format!("policy: unknown method `{name}`"))
+        })
+        .collect()
+}
+
 impl PolicyTable {
     /// Parse from TOML ([[rules]] array). Strict: unknown keys named.
     pub fn from_toml(text: &str) -> Result<Self, String> {
@@ -240,8 +318,8 @@ impl PolicyTable {
                         }
                     }
                     "method" => {
-                        r.method = AuthMethod::from_str(value)
-                            .ok_or_else(|| format!("policy: unknown method `{value}`"))?
+                        // One name, or a list of them (§12.40).
+                        r.methods = parse_methods(value)?;
                     }
                     "scope" => {
                         let inner = value
@@ -266,7 +344,7 @@ impl PolicyTable {
                     subject_pattern: "*".into(),
                     source: "any".into(),
                     tls_state: TlsState::Any,
-                    method: AuthMethod::ScramSha256,
+                    methods: vec![AuthMethod::ScramSha256],
                     scope_bound: Vec::new(),
                 };
                 set(&mut r)?;
@@ -279,7 +357,7 @@ impl PolicyTable {
         // A pooler's credential is bound to a verified client certificate
         // (§12.38): a rule that admits the method asks for at least that.
         for r in &rules {
-            if r.method == AuthMethod::PoolerToken
+            if r.admits(AuthMethod::PoolerToken)
                 && !matches!(r.tls_state, TlsState::VerifyCa | TlsState::VerifyFull)
             {
                 return Err(format!(
@@ -292,7 +370,7 @@ impl PolicyTable {
         Ok(Self { rules })
     }
 
-    /// First-match lookup (pg_hba discipline).
+    /// First-match lookup by the five keys (pg_hba discipline).
     pub fn match_rule(
         &self,
         listener: &str,
@@ -301,23 +379,17 @@ impl PolicyTable {
         source: &str,
         tls_state: TlsState,
     ) -> Option<&PolicyRule> {
-        // `subject` matching: exact, or trailing-`*` prefix (`svc_*`).
-        let subject_matches = |pattern: &str| -> bool {
-            match pattern.strip_suffix('*') {
-                Some(prefix) => subject.starts_with(prefix),
-                None => pattern == subject,
-            }
-        };
-        self.rules.iter().find(|r| {
-            (r.listener == "any" || r.listener == listener)
-                && (r.database == "any" || r.database == database)
-                && (r.subject_pattern == "*" || subject_matches(&r.subject_pattern))
-                && (r.source == "any" || r.source == source)
-                && tls_state.satisfies(r.tls_state)
-        })
+        self.rules
+            .iter()
+            .find(|r| r.covers(listener, database, subject, source, tls_state))
     }
 
-    /// Resolve the scope ceiling for a subject (first-match rule).
+    /// The rule that admits one of `attempted` on this connection, with its
+    /// scope ceiling (§12.40). First match stands, taken among the rules that
+    /// match the connection's five keys: the first of them that admits an
+    /// attempted method wins; the others are passed over, not a refusal. No
+    /// rule matching the connection is `NoMatchingRule`; rules matching but
+    /// none admitting is `MethodMismatch`, naming the first rule's method.
     pub fn resolve_scopes(
         &self,
         listener: &str,
@@ -325,9 +397,28 @@ impl PolicyTable {
         subject: &str,
         source: &str,
         tls: TlsState,
-    ) -> Option<(&PolicyRule, Vec<String>)> {
-        let rule = self.match_rule(listener, database, subject, source, tls)?;
-        Some((rule, rule.scope_bound.clone()))
+        attempted: &[AuthMethod],
+    ) -> Result<(&PolicyRule, Vec<String>), AuthError> {
+        let mut first: Option<&PolicyRule> = None;
+        for rule in self
+            .rules
+            .iter()
+            .filter(|r| r.covers(listener, database, subject, source, tls))
+        {
+            if first.is_none() {
+                first = Some(rule);
+            }
+            if attempted.iter().any(|method| rule.admits(*method)) {
+                return Ok((rule, rule.scope_bound.clone()));
+            }
+        }
+        Err(match first {
+            None => AuthError::NoMatchingRule,
+            Some(rule) => AuthError::MethodMismatch {
+                required: rule.primary().unwrap_or(attempted[0]),
+                attempted: attempted[0],
+            },
+        })
     }
 }
 
@@ -491,16 +582,17 @@ impl AuthEngine {
             .split_once(",n=")
             .and_then(|(_, r)| r.split_once(",r=").map(|(u, _)| u.to_string()))
             .unwrap_or_default();
-        let (rule, _scopes) = self
-            .policy
-            .resolve_scopes(listener, database, &subject, source, tls)
-            .ok_or(AuthError::NoMatchingRule)?;
-        if rule.method != AuthMethod::ScramSha256 && rule.method != AuthMethod::ScramSha256Plus {
-            return Err(AuthError::MethodMismatch {
-                required: rule.method,
-                attempted: AuthMethod::ScramSha256,
-            });
-        }
+        // Either SCRAM variant is admitted by the rule the five keys and the
+        // pair resolve to (§12.40); which one this client attempts — whether
+        // it binds — is checked just below.
+        let (rule, _scopes) = self.policy.resolve_scopes(
+            listener,
+            database,
+            &subject,
+            source,
+            tls,
+            &[AuthMethod::ScramSha256, AuthMethod::ScramSha256Plus],
+        )?;
         // Channel binding (§4, §12.25): the gs2 flag says whether the client
         // binds the exchange to the connection's TLS channel
         // (`p=tls-server-end-point`, RFC 5929). A `scram_sha_256_plus` rule
@@ -508,7 +600,10 @@ impl AuthEngine {
         // channel to bind, so a `p=` flag is refused whatever the rule. The
         // server-final of step 2 checks the flag again inside the proof.
         let offers_binding = client_first.starts_with("p=");
-        let bound = rule.method == AuthMethod::ScramSha256Plus;
+        // A rule naming only the bound variant takes nothing else; one naming
+        // both leaves the choice to the client's flag.
+        let bound =
+            rule.admits(AuthMethod::ScramSha256Plus) && !rule.admits(AuthMethod::ScramSha256);
         if (bound && !offers_binding) || (offers_binding && tls == TlsState::None) {
             return Err(AuthError::ChannelBinding);
         }
@@ -536,10 +631,14 @@ impl AuthEngine {
             Ok((server_final, _known_user)) => {
                 // The username rides in client-first (validated by proof).
                 let subject = server.username().to_string();
-                let (_, scopes) = self
-                    .policy
-                    .resolve_scopes(listener, database, &subject, source, tls)
-                    .ok_or(AuthError::NoMatchingRule)?;
+                let (_, scopes) = self.policy.resolve_scopes(
+                    listener,
+                    database,
+                    &subject,
+                    source,
+                    tls,
+                    &[AuthMethod::ScramSha256, AuthMethod::ScramSha256Plus],
+                )?;
                 self.record_success(source, &subject, AuthMethod::ScramSha256);
                 Ok((
                     server_final,
@@ -580,18 +679,14 @@ impl AuthEngine {
             self.record_failure(source, AuthMethod::ClientCert);
             return Err(AuthError::AuthFailed);
         };
-        let Some((rule, scopes)) =
-            self.policy
-                .resolve_scopes(listener, database, &subject, source, TlsState::VerifyFull)
-        else {
-            return Err(AuthError::NoMatchingRule);
-        };
-        if rule.method != AuthMethod::ClientCert {
-            return Err(AuthError::MethodMismatch {
-                required: rule.method,
-                attempted: AuthMethod::ClientCert,
-            });
-        }
+        let (_rule, scopes) = self.policy.resolve_scopes(
+            listener,
+            database,
+            &subject,
+            source,
+            TlsState::VerifyFull,
+            &[AuthMethod::ClientCert],
+        )?;
         self.record_success(source, &subject, AuthMethod::ClientCert);
         Ok(AuthDecision {
             subject,
@@ -631,18 +726,14 @@ impl AuthEngine {
             self.record_failure(source, AuthMethod::UdsPeer);
             return Err(AuthError::AuthFailed);
         };
-        let Some((rule, scopes)) =
-            self.policy
-                .resolve_scopes(listener, database, &subject, source, TlsState::None)
-        else {
-            return Err(AuthError::NoMatchingRule);
-        };
-        if rule.method != AuthMethod::UdsPeer {
-            return Err(AuthError::MethodMismatch {
-                required: rule.method,
-                attempted: AuthMethod::UdsPeer,
-            });
-        }
+        let (_rule, scopes) = self.policy.resolve_scopes(
+            listener,
+            database,
+            &subject,
+            source,
+            TlsState::None,
+            &[AuthMethod::UdsPeer],
+        )?;
         self.record_success(source, &subject, AuthMethod::UdsPeer);
         Ok(AuthDecision {
             subject,

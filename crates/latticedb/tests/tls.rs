@@ -367,7 +367,7 @@ fn wpt_4_3_a_client_certificate_names_its_subject() {
             subject_pattern: "svc_*".into(),
             source: "any".into(),
             tls_state: TlsState::VerifyFull,
-            method: AuthMethod::ClientCert,
+            methods: vec![AuthMethod::ClientCert],
             scope_bound: vec!["all".into()],
         }],
     });
@@ -636,7 +636,7 @@ fn scram_sha_256_plus_takes_only_a_client_bound_to_the_channel() {
     };
     let plus = |tls_rule: TlsState| {
         let mut engine = scram_engine(&[("alice", "a")], tls_rule);
-        engine.policy.rules[1].method = AuthMethod::ScramSha256Plus;
+        engine.policy.rules[1].methods = vec![AuthMethod::ScramSha256Plus];
         engine
     };
     let handle = start(&fx, tune, plus(TlsState::Require), true);
@@ -1005,7 +1005,7 @@ fn front_pooler(name: &str, admitted: bool) -> (Fixture, ServeHandle, Front) {
             subject_pattern: "*".into(),
             source: POOLER_IP.to_string(),
             tls_state: TlsState::VerifyCa,
-            method: AuthMethod::PoolerToken,
+            methods: vec![AuthMethod::PoolerToken],
             scope_bound: vec!["all".into()],
         });
     }
@@ -1015,7 +1015,7 @@ fn front_pooler(name: &str, admitted: bool) -> (Fixture, ServeHandle, Front) {
         subject_pattern: "*".into(),
         source: "any".into(),
         tls_state: TlsState::Require,
-        method: AuthMethod::ScramSha256,
+        methods: vec![AuthMethod::ScramSha256],
         scope_bound: vec!["all".into()],
     });
     let mut engine = AuthEngine::new(PolicyTable { rules });
@@ -1342,7 +1342,7 @@ fn a_credential_past_its_ttl_is_refused() {
                 subject_pattern: "*".into(),
                 source: POOLER_IP.to_string(),
                 tls_state: TlsState::VerifyCa,
-                method: AuthMethod::PoolerToken,
+                methods: vec![AuthMethod::PoolerToken],
                 scope_bound: vec!["all".into()],
             },
             PolicyRule {
@@ -1351,7 +1351,7 @@ fn a_credential_past_its_ttl_is_refused() {
                 subject_pattern: "*".into(),
                 source: "any".into(),
                 tls_state: TlsState::Require,
-                method: AuthMethod::ScramSha256,
+                methods: vec![AuthMethod::ScramSha256],
                 scope_bound: vec!["all".into()],
             },
         ],

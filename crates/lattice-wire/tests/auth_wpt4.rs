@@ -19,7 +19,7 @@ fn policy() -> PolicyTable {
             subject_pattern: "*".into(),
             source: "any".into(),
             tls_state: TlsState::Any,
-            method: AuthMethod::ScramSha256,
+            methods: vec![AuthMethod::ScramSha256],
             scope_bound: vec![
                 "read_subtree".into(),
                 "write_structure".into(),
@@ -264,7 +264,7 @@ fn wpt_4_3_cert_identity_map() {
             subject_pattern: "*".into(),
             source: "any".into(),
             tls_state: TlsState::VerifyFull,
-            method: AuthMethod::ClientCert,
+            methods: vec![AuthMethod::ClientCert],
             scope_bound: vec!["read_subtree".into()],
         }],
     });
@@ -293,7 +293,7 @@ fn uds_peer_map() {
             subject_pattern: "*".into(),
             source: "any".into(),
             tls_state: TlsState::None,
-            method: AuthMethod::UdsPeer,
+            methods: vec![AuthMethod::UdsPeer],
             scope_bound: vec!["read_subtree".into(), "write_attribute".into()],
         }],
     });
@@ -385,7 +385,7 @@ fn policy_first_match_and_scope_ceiling() {
                 subject_pattern: "svc_*".into(),
                 source: "any".into(),
                 tls_state: TlsState::VerifyFull,
-                method: AuthMethod::ClientCert,
+                methods: vec![AuthMethod::ClientCert],
                 scope_bound: vec!["read_subtree".into()],
             },
             PolicyRule {
@@ -394,7 +394,7 @@ fn policy_first_match_and_scope_ceiling() {
                 subject_pattern: "*".into(),
                 source: "any".into(),
                 tls_state: TlsState::Any,
-                method: AuthMethod::ScramSha256,
+                methods: vec![AuthMethod::ScramSha256],
                 scope_bound: vec!["read_subtree".into(), "invoke_action".into()],
             },
         ],
@@ -403,7 +403,7 @@ fn policy_first_match_and_scope_ceiling() {
     let r = table
         .match_rule("tcp", "prod", "svc_alice", "1.2.3.4", TlsState::VerifyFull)
         .expect("rule 1");
-    assert_eq!(r.method, AuthMethod::ClientCert);
+    assert_eq!(r.methods, vec![AuthMethod::ClientCert]);
     assert_eq!(r.scope_bound, vec!["read_subtree"]);
     // plain alice matches rule 2 (scram, read+invoke) — first match still
     // rule 1 if TLS state matches... rule 1 requires verify_full: with
@@ -411,7 +411,7 @@ fn policy_first_match_and_scope_ceiling() {
     let r2 = table
         .match_rule("tcp", "prod", "plain", "1.2.3.4", TlsState::None)
         .expect("rule 2");
-    assert_eq!(r2.method, AuthMethod::ScramSha256);
+    assert_eq!(r2.methods, vec![AuthMethod::ScramSha256]);
     assert_eq!(
         r2.scope_bound,
         vec!["read_subtree", "invoke_action"],
@@ -443,8 +443,8 @@ scope = ["read_subtree", "write_attribute"]
 "#;
     let table = PolicyTable::from_toml(good).expect("valid policy");
     assert_eq!(table.rules.len(), 2);
-    assert_eq!(table.rules[0].method, AuthMethod::ScramSha256);
-    assert_eq!(table.rules[1].method, AuthMethod::UdsPeer);
+    assert_eq!(table.rules[0].methods, vec![AuthMethod::ScramSha256]);
+    assert_eq!(table.rules[1].methods, vec![AuthMethod::UdsPeer]);
 
     let bad = good.replace("scope =", "scopr =");
     let err = PolicyTable::from_toml(&bad).expect_err("typo named");
@@ -468,7 +468,7 @@ fn scram_policy_matches_the_connections_tls_state() {
                 subject_pattern: "*".into(),
                 source: "any".into(),
                 tls_state: tls_rule,
-                method: AuthMethod::ScramSha256,
+                methods: vec![AuthMethod::ScramSha256],
                 scope_bound: vec!["read_subtree".into()],
             }],
         });
@@ -602,7 +602,7 @@ fn uds_entries_by_uid_name_every_process_of_that_user() {
             subject_pattern: "*".into(),
             source: "any".into(),
             tls_state: TlsState::Any,
-            method: AuthMethod::UdsPeer,
+            methods: vec![AuthMethod::UdsPeer],
             scope_bound: vec!["read_subtree".into()],
         }],
     });
@@ -641,7 +641,7 @@ fn a_rules_tls_state_is_the_connections_minimum() {
             subject_pattern: "*".into(),
             source: "any".into(),
             tls_state,
-            method: AuthMethod::ScramSha256,
+            methods: vec![AuthMethod::ScramSha256],
             scope_bound: vec![],
         }],
     };
@@ -695,7 +695,7 @@ fn scram_plus_binds_the_exchange_to_the_tls_channel() {
                 subject_pattern: "*".into(),
                 source: "any".into(),
                 tls_state: tls_rule,
-                method,
+                methods: vec![method],
                 scope_bound: vec!["read_subtree".into()],
             }],
         });
@@ -759,4 +759,214 @@ fn scram_plus_binds_the_exchange_to_the_tls_channel() {
     plain_tls
         .authenticate_scram("tcp", "db", "10.0.0.1", tls, &bound_first, None)
         .expect("a plain rule admits a binding client on TLS");
+}
+
+/// §4, §12.40 (T-405b): a rule may admit several methods. First match
+/// stands, taken among the rules that match the connection's five keys: the
+/// first of them that admits the method the client attempts wins, the others
+/// are passed over — not a refusal; the rule's scope bound is the same for
+/// each of its methods. One-method rules behave exactly as before.
+#[test]
+fn a_rule_may_admit_several_methods() {
+    use AuthMethod::{PoolerToken, ScramSha256};
+    let rule = |source: &str, tls: TlsState, methods: Vec<AuthMethod>, scope: &[&str]| PolicyRule {
+        listener: "tcp".into(),
+        database: "db".into(),
+        subject_pattern: "*".into(),
+        source: source.into(),
+        tls_state: tls,
+        methods,
+        scope_bound: scope.iter().map(|s| s.to_string()).collect(),
+    };
+    // The pooler's address: SCRAM (the clients it forwards) or its own
+    // credential, with every scope; everyone else: SCRAM, reading only.
+    let table = PolicyTable {
+        rules: vec![
+            rule(
+                "10.0.0.9",
+                TlsState::VerifyCa,
+                vec![ScramSha256, PoolerToken],
+                &["all"],
+            ),
+            rule(
+                "any",
+                TlsState::Require,
+                vec![ScramSha256],
+                &["read_subtree"],
+            ),
+        ],
+    };
+    let admitted = |source: &str, tls: TlsState, method: AuthMethod| {
+        table
+            .resolve_scopes("tcp", "db", "alice", source, tls, &[method])
+            .map(|(rule, scopes)| (rule.source.clone(), scopes))
+    };
+    // From the pooler's address, over mTLS: either method, the first rule.
+    assert_eq!(
+        admitted("10.0.0.9", TlsState::VerifyCa, ScramSha256).expect("scram"),
+        ("10.0.0.9".to_string(), vec!["all".to_string()])
+    );
+    assert_eq!(
+        admitted("10.0.0.9", TlsState::VerifyCa, PoolerToken).expect("the credential"),
+        ("10.0.0.9".to_string(), vec!["all".to_string()]),
+        "the same rule, the same bound"
+    );
+    // From anywhere else: SCRAM by the second rule; the credential by none —
+    // a rule matches the connection but does not admit it.
+    assert_eq!(
+        admitted("10.0.0.10", TlsState::Require, ScramSha256).expect("scram"),
+        ("any".to_string(), vec!["read_subtree".to_string()])
+    );
+    assert!(matches!(
+        admitted("10.0.0.10", TlsState::Require, PoolerToken),
+        Err(AuthError::MethodMismatch {
+            required: ScramSha256,
+            attempted: PoolerToken
+        })
+    ));
+    // Nothing matching the connection at all.
+    assert!(matches!(
+        admitted("10.0.0.10", TlsState::None, ScramSha256),
+        Err(AuthError::NoMatchingRule)
+    ));
+
+    // Order decides, within a method: with a SCRAM-only rule first, SCRAM is
+    // taken by it, and the credential is passed over to the list behind it.
+    let table = PolicyTable {
+        rules: vec![
+            rule(
+                "10.0.0.9",
+                TlsState::VerifyCa,
+                vec![ScramSha256],
+                &["read_subtree"],
+            ),
+            rule(
+                "any",
+                TlsState::VerifyCa,
+                vec![ScramSha256, PoolerToken],
+                &["all"],
+            ),
+        ],
+    };
+    let (by_scram, _) = table
+        .resolve_scopes(
+            "tcp",
+            "db",
+            "alice",
+            "10.0.0.9",
+            TlsState::VerifyCa,
+            &[ScramSha256],
+        )
+        .expect("scram");
+    assert_eq!(by_scram.scope_bound, vec!["read_subtree"]);
+    let (by_credential, _) = table
+        .resolve_scopes(
+            "tcp",
+            "db",
+            "alice",
+            "10.0.0.9",
+            TlsState::VerifyCa,
+            &[PoolerToken],
+        )
+        .expect("passed over to the rule that admits it");
+    assert_eq!(by_credential.scope_bound, vec!["all"]);
+    // The five keys alone still resolve to the first rule, as before.
+    assert_eq!(
+        table
+            .match_rule("tcp", "db", "alice", "10.0.0.9", TlsState::VerifyCa)
+            .map(|r| r.scope_bound.clone()),
+        Some(vec!["read_subtree".to_string()])
+    );
+}
+
+/// §12.40: the list is written as the other lists are, every name known,
+/// and never empty — a mistake is refused by name when the policy loads.
+#[test]
+fn a_rule_methods_are_parsed_and_checked() {
+    // A certificate's TLS state throughout: the credential demands it.
+    let table = |method: &str| {
+        PolicyTable::from_toml(&format!(
+            "[[rules]]\nlistener = \"tcp\"\nmethod = {method}\ntls = \"verify_ca\"\n"
+        ))
+    };
+    let both = table("[\"scram_sha_256\", \"pooler_token\"]").expect("a list");
+    assert_eq!(both.rules[0].methods.len(), 2);
+    assert!(both.rules[0].admits(AuthMethod::PoolerToken));
+    assert_eq!(both.rules[0].method_names(), "scram_sha_256 | pooler_token");
+    let one = table("\"scram_sha_256\"").expect("one name, as before");
+    assert_eq!(one.rules[0].methods, vec![AuthMethod::ScramSha256]);
+    let refused = |method: &str, needle: &str| {
+        let err = table(method).expect_err("refused");
+        assert!(err.contains(needle), "{needle}: {err}");
+    };
+    refused("[]", "names no method");
+    refused("[\"scram_sha_256\", \"bogus\"]", "bogus");
+    refused("[\"scram_sha_256\"", "never closes");
+    refused("\"\"", "names no method");
+    // A list naming the credential is held to the same TLS requirement.
+    let weak = PolicyTable::from_toml(
+        "[[rules]]\nlistener = \"tcp\"\nmethod = [\"scram_sha_256\", \"pooler_token\"]\ntls = \"require\"\n",
+    )
+    .expect_err("a list naming the credential is held to its TLS requirement");
+    assert!(weak.contains("verify_ca or verify_full"), "{weak}");
+}
+
+/// §4, §12.25, §12.40: a rule naming both SCRAM variants leaves the choice
+/// to the client's flag — a bound exchange and an unbound one both run on a
+/// TLS connection — while a rule naming only the bound variant still takes
+/// nothing else.
+#[test]
+fn a_rule_naming_both_scram_variants_takes_either_flag() {
+    let engine = |methods: Vec<AuthMethod>| {
+        let mut engine = AuthEngine::new(PolicyTable {
+            rules: vec![PolicyRule {
+                listener: "tcp".into(),
+                database: "any".into(),
+                subject_pattern: "*".into(),
+                source: "any".into(),
+                tls_state: TlsState::Any,
+                methods,
+                scope_bound: vec!["read_subtree".into()],
+            }],
+        });
+        engine.set_verifier("alice", "pw");
+        engine.nonce_fn = test_nonce;
+        engine
+    };
+    let first = |bound: bool| {
+        let mut client = TestClient::new("alice", "pw");
+        if bound {
+            client.gs2 = "p=tls-server-end-point,,".into();
+        }
+        client.client_first()
+    };
+    let tls = TlsState::Require;
+    for methods in [
+        vec![AuthMethod::ScramSha256, AuthMethod::ScramSha256Plus],
+        vec![AuthMethod::ScramSha256Plus],
+    ] {
+        let mut bound_rule = engine(methods);
+        bound_rule
+            .authenticate_scram("tcp", "db", "10.0.0.1", tls, &first(true), None)
+            .expect("a bound exchange under a rule naming the bound variant");
+    }
+    // The rule naming both: an unbound exchange runs whole — the client that
+    // opened it is the one that finishes it.
+    let mut both = engine(vec![AuthMethod::ScramSha256, AuthMethod::ScramSha256Plus]);
+    let mut client = TestClient::new("alice", "pw");
+    let unbound_first = client.client_first();
+    let (server_first, server) = both
+        .authenticate_scram("tcp", "db", "10.0.0.1", tls, &unbound_first, None)
+        .expect("an unbound exchange under a rule naming both");
+    let final_msg = client.client_final(&server_first);
+    let (_, decision) = both
+        .complete_scram("tcp", "db", "10.0.0.1", tls, &server, &final_msg)
+        .expect("it completes");
+    assert_eq!(decision.scope_ceiling, vec!["read_subtree"]);
+    // Only the bound variant: the unbound flag is refused, as before.
+    let mut plus_only = engine(vec![AuthMethod::ScramSha256Plus]);
+    assert!(matches!(
+        plus_only.authenticate_scram("tcp", "db", "10.0.0.1", tls, &first(false), None),
+        Err(AuthError::ChannelBinding)
+    ));
 }

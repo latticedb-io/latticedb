@@ -84,7 +84,7 @@ impl AuthEngine {
     /// is issued on a connection only when it does — off unless configured.
     pub fn admits_pooler_token(&self, listener: &str) -> bool {
         self.policy.rules.iter().any(|rule| {
-            rule.method == AuthMethod::PoolerToken
+            rule.admits(AuthMethod::PoolerToken)
                 && (rule.listener == "any" || rule.listener == listener)
         })
     }
@@ -211,18 +211,14 @@ impl AuthEngine {
                 return Err(e);
             }
         };
-        let Some((rule, scopes)) =
-            self.policy
-                .resolve_scopes(listener, database, &statement.subject, source, tls)
-        else {
-            return Err(AuthError::NoMatchingRule);
-        };
-        if rule.method != AuthMethod::PoolerToken {
-            return Err(AuthError::MethodMismatch {
-                required: rule.method,
-                attempted: AuthMethod::PoolerToken,
-            });
-        }
+        let (_rule, scopes) = self.policy.resolve_scopes(
+            listener,
+            database,
+            &statement.subject,
+            source,
+            tls,
+            &[AuthMethod::PoolerToken],
+        )?;
         self.record_success(source, &statement.subject, AuthMethod::PoolerToken);
         Ok(AuthDecision {
             subject: statement.subject,
@@ -248,7 +244,7 @@ mod tests {
                 subject_pattern: "svc_*".into(),
                 source: "any".into(),
                 tls_state: TlsState::VerifyCa,
-                method: AuthMethod::PoolerToken,
+                methods: vec![AuthMethod::PoolerToken],
                 scope_bound: vec!["read_subtree".into()],
             }],
         }
@@ -403,8 +399,9 @@ mod tests {
                 .err(),
             Some(AuthError::NoMatchingRule)
         );
-        // A listener whose rule for the subject wants another method.
-        // First match wins: the rule goes in front of the `svc_*` one.
+        // A SCRAM-only rule in front of the `svc_*` one: for the credential
+        // it is passed over to the rule that admits it (§12.40) — the first
+        // match stands within a method, not across methods.
         engine.policy.rules.insert(
             0,
             PolicyRule {
@@ -413,12 +410,41 @@ mod tests {
                 subject_pattern: "svc_other".into(),
                 source: "any".into(),
                 tls_state: TlsState::Any,
-                method: AuthMethod::ScramSha256,
+                methods: vec![AuthMethod::ScramSha256],
                 scope_bound: Vec::new(),
             },
         );
         let other_subject = engine
             .issue_credential("svc_other", &pooler, 60_000)
+            .expect("issued");
+        let passed_over = engine
+            .authenticate_pooler_token(
+                "tcp",
+                "db",
+                "10.0.0.9",
+                TlsState::VerifyCa,
+                &other_subject,
+                &pooler,
+            )
+            .expect("passed over to the `svc_*` rule");
+        assert_eq!(passed_over.scope_ceiling, vec!["read_subtree"]);
+
+        // A connection whose covering rules admit another method only:
+        // the refusal names it.
+        engine.policy.rules.insert(
+            0,
+            PolicyRule {
+                listener: "tcp".into(),
+                database: "db".into(),
+                subject_pattern: "plain".into(),
+                source: "any".into(),
+                tls_state: TlsState::Any,
+                methods: vec![AuthMethod::ScramSha256],
+                scope_bound: Vec::new(),
+            },
+        );
+        let plain = engine
+            .issue_credential("plain", &pooler, 60_000)
             .expect("issued");
         assert!(matches!(
             engine
@@ -427,7 +453,7 @@ mod tests {
                     "db",
                     "10.0.0.9",
                     TlsState::VerifyCa,
-                    &other_subject,
+                    &plain,
                     &pooler
                 )
                 .err(),
@@ -477,7 +503,7 @@ mod tests {
             "[[rules]]\nlistener = \"tcp\"\nmethod = \"pooler_token\"\ntls = \"verify_ca\"\n",
         )
         .expect("a certificate is required");
-        assert_eq!(ok.rules[0].method, AuthMethod::PoolerToken);
+        assert_eq!(ok.rules[0].methods, vec![AuthMethod::PoolerToken]);
         let refused = PolicyTable::from_toml(
             "[[rules]]\nlistener = \"tcp\"\nmethod = \"pooler_token\"\ntls = \"require\"\n",
         )

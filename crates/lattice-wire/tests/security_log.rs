@@ -50,7 +50,7 @@ fn auth_failures_and_cooldown_are_audited_without_secrets() {
             subject_pattern: "*".into(),
             source: "any".into(),
             tls_state: TlsState::Any,
-            method: AuthMethod::ScramSha256,
+            methods: vec![AuthMethod::ScramSha256],
             scope_bound: vec![],
         }],
     };

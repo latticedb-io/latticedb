@@ -383,11 +383,21 @@ no unplanned features. Every test is functional (data/state assertions), never "
 - T-401 started (2026-12-02): rule-10 re-read done. Facts: `crates/lattice-admin` is a 3-line
   skeleton; no op counters exist in the kernel (a metrics registry is part of the task);
   `protoc` absent on this machine, network reachable (tonic/prost fetchable; tokio 1.54.1 and
-  hyper 1.12.0 already in the cargo cache). Plan: DEC-40 with the implementation; SQ-76
+  hyper 1.12.0 already in the cargo cache). Plan: DEC-41 with the implementation; SQ-76
   (vendored protoc) decided. Order inside T-401: metrics registry in the kernel (with WPT-11.1's
   truth test) -> the proto and the tonic server over mTLS -> SchemaAdmin (dry run by
   `schema_plan_as`, policy reload, subjects) and Storage (checkpoint trigger/status) -> WPT-11.2.
 - 2026-12-02: SQ-68, SQ-69, SQ-75 presented to the owner (description, options,
-  recommendation each). T-405b proposed in TASKS on SQ-75's answer. To-do: T-401 (in
-  progress) -> T-407 -> T-405b if approved -> M4 close; then the Kotlin track.
+  recommendation each) and all confirmed the same day: SQ-68 with the sketch corrected
+  (SPEC-02 §3, §12.31 (c)); SQ-69 as written; SQ-75 -> T-405b (DEC-40). To-do: T-401 (in
+  progress) -> T-407 -> M4 close; then the Kotlin track.
+- T-405b done (2026-12-02, review): `PolicyRule.methods: Vec<AuthMethod>`, `covers()`,
+  `resolve_scopes(…, attempted)`; the pooler's default resume address applied in
+  `connect_upstream` (it lived only in the TOML loader - found by the one-address test).
+  Tests: auth_wpt4 +3, pooler +1; 682 x3; 199 mutations (M16/M17/M188-M192 re-pointed). Lesson:
+  a brace repair cut three unit tests off the credential's module; caught only by a mutant that
+  ran no test - then a HEAD-vs-tree count of every `#[test]` proved nothing else was lost.
+  Lesson: a bulk regex removal of debug
+  lines over-matched and ate code in two uncommitted files; restored from HEAD and
+  re-applied. Remove debug lines by exact text, never by a regex that can span lines.
 

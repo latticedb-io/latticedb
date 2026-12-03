@@ -40,25 +40,18 @@ struct Front {
 /// SCRAM is admitted from anywhere, the pooler's method from `RESUME_IP`
 /// alone.
 fn host(name: &str, keepalive_ms: u64, keepalive_misses: u32) -> (Fixture, ServeHandle, Front) {
-    let fx = database(name);
-    let pki = Pki::new();
-    let tune = Tune {
-        tls: Some(pki.server_config()),
+    host_with(
+        name,
         keepalive_ms,
-        // An hour between keepalives, unless a test measures them: the harness
-        // reads a server PING where it expects a reply.
         keepalive_misses,
-        ..Tune::default()
-    };
-    let mut engine = AuthEngine::new(PolicyTable {
-        rules: vec![
+        vec![
             PolicyRule {
                 listener: "tcp".into(),
                 database: "any".into(),
                 subject_pattern: "*".into(),
                 source: RESUME_IP.to_string(),
                 tls_state: TlsState::VerifyCa,
-                method: AuthMethod::PoolerToken,
+                methods: vec![AuthMethod::PoolerToken],
                 scope_bound: vec!["all".into()],
             },
             PolicyRule {
@@ -67,11 +60,64 @@ fn host(name: &str, keepalive_ms: u64, keepalive_misses: u32) -> (Fixture, Serve
                 subject_pattern: "*".into(),
                 source: "any".into(),
                 tls_state: TlsState::Require,
-                method: AuthMethod::ScramSha256,
+                methods: vec![AuthMethod::ScramSha256],
                 scope_bound: vec!["all".into()],
             },
         ],
-    });
+    )
+}
+
+/// A Host behind a pooler of one address (§12.40): the pooler's address
+/// admits both methods — the clients' SCRAM and the pooler's own credential —
+/// by one rule; everyone else authenticates by SCRAM.
+fn host_one_address(
+    name: &str,
+    keepalive_ms: u64,
+    keepalive_misses: u32,
+) -> (Fixture, ServeHandle, Front) {
+    host_with(
+        name,
+        keepalive_ms,
+        keepalive_misses,
+        vec![
+            PolicyRule {
+                listener: "tcp".into(),
+                database: "any".into(),
+                subject_pattern: "*".into(),
+                source: POOLER_IP.to_string(),
+                tls_state: TlsState::VerifyCa,
+                methods: vec![AuthMethod::ScramSha256, AuthMethod::PoolerToken],
+                scope_bound: vec!["all".into()],
+            },
+            PolicyRule {
+                listener: "tcp".into(),
+                database: "any".into(),
+                subject_pattern: "*".into(),
+                source: "any".into(),
+                tls_state: TlsState::Require,
+                methods: vec![AuthMethod::ScramSha256],
+                scope_bound: vec!["all".into()],
+            },
+        ],
+    )
+}
+
+/// A Host with the rules the test chooses, over TLS that verifies clients.
+fn host_with(
+    name: &str,
+    keepalive_ms: u64,
+    keepalive_misses: u32,
+    rules: Vec<PolicyRule>,
+) -> (Fixture, ServeHandle, Front) {
+    let fx = database(name);
+    let pki = Pki::new();
+    let tune = Tune {
+        tls: Some(pki.server_config()),
+        keepalive_ms,
+        keepalive_misses,
+        ..Tune::default()
+    };
+    let mut engine = AuthEngine::new(PolicyTable { rules });
     engine.set_verifier("alice", "a");
     let handle = start(&fx, tune, engine, true);
     let addr = handle.tcp.expect("a tcp listener");
@@ -82,6 +128,17 @@ fn host(name: &str, keepalive_ms: u64, keepalive_misses: u32) -> (Fixture, Serve
 /// with its own certificate — from `POOLER_IP` for a client's handshake,
 /// from `RESUME_IP` to resume.
 fn pooler_for(name: &str, front: &Front, resume_wait: Option<Duration>) -> PoolerHandle {
+    pooler_from(name, front, resume_wait, Some(RESUME_IP))
+}
+
+/// The same, saying from which address the pooler's own connections are
+/// made: `None`, the same address as the clients' — one address for both.
+fn pooler_from(
+    name: &str,
+    front: &Front,
+    resume_wait: Option<Duration>,
+    resume_from: Option<std::net::IpAddr>,
+) -> PoolerHandle {
     let fx_dir = test_dir(&format!("{name}-pooler"));
     std::fs::create_dir_all(&fx_dir).expect("the pooler's directory");
     let (cert, key) = front.pki.client("pooler", &[]);
@@ -91,7 +148,7 @@ fn pooler_for(name: &str, front: &Front, resume_wait: Option<Duration>) -> Poole
         listen_tls: None,
         upstream_address: front.addr,
         upstream_local_address: Some(POOLER_IP),
-        upstream_resume_local_address: Some(RESUME_IP),
+        upstream_resume_local_address: resume_from,
         upstream_server_name: "localhost".into(),
         upstream_tls: ClientMaterial {
             roots: vec![front.pki.ca.der().clone()],
@@ -616,5 +673,75 @@ fn a_bulk_fetch_through_the_pooler_completes() {
     client.bye();
     let kernel = handle.shutdown().expect("kernel back");
     assert_eq!(nodes(&kernel), 2);
+    pooler.shutdown().expect("the pooler stops");
+}
+
+/// §12.40, the reason a rule may admit several methods (WPT-5.7 again, on
+/// one address): the pooler needs no second address. The Host's policy gives
+/// its one address both methods — the clients' SCRAM it forwards, and its
+/// own credential — and the churn is absorbed exactly as with two: the
+/// security log shows both methods cross that address.
+#[test]
+fn the_pooler_on_one_address_absorbs_the_churn() {
+    common::install_capture_subscriber();
+    let (_fx, handle, front) = host_one_address("pooler-one-address", 3_600_000, 500);
+    let pooler = pooler_from("pooler-one-address", &front, None, None);
+    let (mut client, ready, _) = through(&pooler, 1);
+    assert!(
+        ready.get(POOLER_TOKEN).is_none(),
+        "no credential downstream"
+    );
+    let sub = decode(&client.request(FrameType::WatchSub, TlvMap::new()));
+    let watch = sub.get_u64(WATCH_ID).expect("watch id");
+    let project = node_of(&client.create("project", None));
+    let before = epochs(&client.drain(), watch);
+    assert_eq!(
+        before.len(),
+        1,
+        "the first unit, before the loss: {before:?}"
+    );
+
+    assert_eq!(pooler.drop_upstreams(), 1, "one connection, one upstream");
+    assert_eq!(
+        client.ping().frame_type,
+        FrameType::Pong,
+        "on the same connection"
+    );
+    let task = node_of(&client.create("task", Some(project)));
+    assert_eq!(client.session_id, 1, "the same session");
+    let after = epochs(&client.drain(), watch);
+    assert_eq!(after.len(), 1, "the second unit, after: {after:?}");
+    assert_eq!(pooler.upstream_replacements(), 1);
+
+    // Both methods crossed the pooler's one address: the client's SCRAM on
+    // the first connection, the pooler's credential on the replacement.
+    let saw = |markers: &[&str]| {
+        common::captured_lines(markers[0])
+            .iter()
+            .any(|line| markers.iter().all(|marker| line.contains(marker)))
+    };
+    let by = Instant::now() + Duration::from_secs(3);
+    for markers in [
+        [
+            "security.auth_succeeded",
+            "\"method\":\"scram_sha_256\"",
+            "\"source\":\"127.0.0.2\"",
+        ],
+        [
+            "security.auth_succeeded",
+            "\"method\":\"pooler_token\"",
+            "\"source\":\"127.0.0.2\"",
+        ],
+        ["pooler.upstream_resumed", "connection", "resumes"],
+    ] {
+        while !saw(&markers) {
+            assert!(Instant::now() < by, "the log has a line with {:?}", markers);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    client.bye();
+    let kernel = handle.shutdown().expect("kernel back");
+    assert_eq!(nodes(&kernel), 2);
+    assert_eq!(state_of(&kernel, task), key("open").as_str());
     pooler.shutdown().expect("the pooler stops");
 }

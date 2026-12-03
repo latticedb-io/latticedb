@@ -173,7 +173,7 @@ impl TlsMaterial {
                          {}, which needs a client CA file",
                         rule.listener,
                         rule.subject_pattern,
-                        rule.method.name(),
+                        rule.method_names(),
                         rule.tls_state.name(),
                     ),
                 })
@@ -896,7 +896,7 @@ mod tests {
             subject_pattern: "svc_*".into(),
             source: "any".into(),
             tls_state,
-            method: AuthMethod::ClientCert,
+            methods: vec![AuthMethod::ClientCert],
             scope_bound: vec![],
         };
         let table = |rules: Vec<PolicyRule>| PolicyTable { rules };
@@ -1500,18 +1500,7 @@ mod tests {
             }
             let mut body =
                 vec![0u8; u32::from_le_bytes(header[1..].try_into().expect("4 bytes")) as usize];
-            eprintln!("DBG header {:?} buffered={}", header, stream.buffered());
-            match read_exact_by(stream, &mut body, by) {
-                Ok(()) => {}
-                Err(e) => {
-                    eprintln!(
-                        "DBG body failed {e} buffered={} len {}",
-                        stream.buffered(),
-                        body.len()
-                    );
-                    return out;
-                }
-            }
+            read_exact_by(stream, &mut body, by).expect("a body");
             out.push(vec![header[0], body[0]]);
         }
     }

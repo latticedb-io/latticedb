@@ -63,21 +63,20 @@ A key the file does not know, a limit out of range, a certificate that does not
 read: each is refused when the pooler starts, by key (and by file), never at the
 first connection.
 
-## The two addresses
+## The Host's policy: one address, two methods
 
-The Host's policy table admits **one method per connection class** (SPEC-02
-§4): first match on listener, database, subject, source and TLS state, and that
-rule's method is the method. A pooler's upstream connection class needs two —
-the client's SCRAM it forwards on a first connect, and its own `pooler_token`
-on a resume — and `source` is the one key that can tell them apart. So the
-Host's policy names two addresses:
+The Host's policy table takes the first rule matching a connection — listener,
+database, subject, source, TLS state — and, within a method, that rule's scope bound
+applies (SPEC-02 §4, §12.40). A pooler's upstream connection authenticates two ways:
+with the **client's SCRAM** on a first connect, and with the **pooler's own
+credential** on a resume. So the rule for the pooler's address admits both:
 
 ```toml
 [[rules]]
 listener = "tcp"
-source = "10.0.0.6"      # the pooler's resume address
-tls = "verify_ca"
-method = "pooler_token"
+source = "10.0.0.5"        # the pooler's address
+tls = "verify_ca"           # the pooler presents its certificate on every connection
+method = ["scram_sha_256", "pooler_token"]
 scope = ["all"]
 
 [[rules]]
@@ -87,9 +86,16 @@ method = "scram_sha_256"
 scope = ["all"]
 ```
 
-`upstream.resume_local_address` is the pooler's half of that. (A rule that
-admits `pooler_token` must ask for `verify_ca` or `verify_full`: the credential
-is bound to a verified certificate.)
+The list is taken within a method: a client's SCRAM and the pooler's credential are
+both admitted by the one rule, each by its own proof. (A rule that names
+`pooler_token` must ask for `verify_ca` or `verify_full`: the credential is bound to a
+verified certificate.)
+
+`upstream.resume_local_address` is optional and usually left out. It exists for a Host
+whose policy must give a rule a single method: the pooler then makes its own resume
+connections from that second address, and the Host's policy names it for
+`pooler_token` alone. Behind a load balancer that works only when the balancer passes
+the client's address on (PROXY v2, which the Host carries).
 
 ## What a client can count on
 

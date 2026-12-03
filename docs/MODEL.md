@@ -556,15 +556,22 @@ checkpoint makes a stream seek again.
   the subject *did* authenticate: by the host's own statement. The policy never keys on
   the method attempted, so a listener serving clients and poolers tells them apart by
   source (the pooler's address). A resume the server refuses ends the client's connection.
+- **[S] A policy rule admits methods, a list** (§4, §12.40 — DEC-40; T-405b): `method` is one
+  name or several; the rule's scope bound applies to each. First match stands **within a
+  method**: among the rules matching a connection's five keys, the first that admits the
+  method the client attempts wins; the rest are passed over, not a refusal. Each method's
+  own proof still runs, so a subject gets only what it can prove. One-method rules are as
+  before. This is why a pooler needs one address (the two of §12.39 remain valid).
 - **[S] The pooler's connection** (§12.28, §12.38, §12.39; T-405): one thread polls both
   sockets and forwards every frame verbatim with four edits — PARAMS loses `STARTTLS`,
   AUTH lets `scram_sha_256` cross and refuses the rest by name, READY's credential is
   kept, RESUME and CANCEL are rewritten once the Host's token and secret have moved
   past the client's. The upstream leg speaks the wire as a client does: HELLO in
   plaintext, PARAMS, STARTTLS — there is no implicit TLS on the Host's listener. Two
-  addresses: the Host's policy admits one method a connection class, so the pooler's
-  own resume connections come from `upstream.resume_local_address` and every other
-  from the clients' address. A lost upstream is replaced at once; a client with two
+  addresses (before §12.40): the Host's policy admitted one method a connection class,
+  so the pooler's own resume connections came from `upstream.resume_local_address` and
+  every other from the clients' address; since §12.40 one address with a rule admitting
+  both methods is the way, and `resume_local_address` is optional. A lost upstream is replaced at once; a client with two
   keepalives unanswered is not resumed (one in flight is not silence); a refused
   resume ends the client's connection. **A frame already in hand is taken before the
   socket is read for more, and a frame only begun is not pending** — the loop's one
@@ -690,7 +697,7 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-319 listener | a read that timed out mid-frame dropped the partial bytes and the next read took the rest as a new frame — a desync for a client that paused inside a frame past the keepalive interval | a begun frame is not an idle connection; the keepalive measures time between frames | fixed: a begun frame gets the keepalive budget, a tick never cuts it (ED-50); found by the wakeup's own test |
 | T-319 fan-out | a unit the 64-event page cut in two was advanced past on its first half; the rest of its events were skipped forever | a committed unit is read whole or not at all | fixed in T-320's WPT-6.2: the page grows until the unit is whole |
 | T-320 tests | three socket tests failed under load and looked like server faults | all three were the tests': subscribers racing the writers' first commits, a foreground client that never renewed its credit (64 frames = READY's grant, the law), a fixed session number under concurrency | fixed in the harness: subscribe before writing, renew as consumed, no fixed ids; the fan-out bug above was the one real fault |
-| T-302 wire doc | STARTTLS drawn between HELLO and PARAMS, from §3's sketch | DEC-25 (approved 2026-12-01) places it after PARAMS, granted by a capability; §3's drawing and MANIFEST §6 were stale | DEC-31 (a); the drawing carries a pointer; `STARTTLS(7)` |
+| T-302 wire doc | STARTTLS drawn between HELLO and PARAMS, from §3's sketch | DEC-25 (approved 2026-12-01) places it after PARAMS, granted by a capability; §3's drawing and MANIFEST §6 were stale | DEC-31 (a), confirmed by the owner 2026-12-02; the drawing now shows the order (§12.31 (c)); `STARTTLS(7)` |
 | T-303 engine | a rule's `tls_state` matched the connection's exactly | a stricter connection failed a weaker rule: `require` refused a client with a certificate | DEC-31 (b): `any` asks nothing, `none` is plaintext only, the rest are minimums |
 | T-402 listener | fed rustls one socket read per `read_tls` and dropped the rest; polled the socket before reading plaintext the connection already held; relied on `write_all` to flush | rustls takes 4 096 bytes at a time; decrypted plaintext lives in the connection, not on the socket; `write_all` never flushes | found by the live tests (8 KiB stalled to the keepalive, 20 KiB ended `BadRecordMac`, 48 KiB answered by a PING); fixed; MODEL §8a |
 | T-402 tests | a PROXY v2 header read as its 12-byte signature | the v2 header is 16 bytes: the signature, the version/command, the family, the length | WPT-3.4 live refused every header; fixed |

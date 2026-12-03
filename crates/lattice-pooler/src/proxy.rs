@@ -951,8 +951,11 @@ fn poll(first: RawFd, second: RawFd, stopping: bool) -> std::io::Result<(bool, b
 /// upstream has said it grants it.
 fn connect_upstream(inner: &Arc<Inner>, resume: bool) -> Result<Link, String> {
     let config = &inner.config;
+    // Absent, the pooler's own connections come from where everyone's do.
     let from = if resume {
-        config.upstream_resume_local_address
+        config
+            .upstream_resume_local_address
+            .or(config.upstream_local_address)
     } else {
         config.upstream_local_address
     };

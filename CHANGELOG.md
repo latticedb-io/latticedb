@@ -344,6 +344,13 @@ and, where a contract decision is involved, its DEC.
   killed. Repaired; one of them then survived until a test covered a watch
   that sent nothing resuming from where it was subscribed (§5). The mutation
   script now reports a mutant no test ran against as broken, not killed.
+- **A policy rule may admit several methods** (SQ-75, DEC-40): `method` is one
+  name or a list — `method = ["scram_sha_256", "pooler_token"]` — with the rule's
+  scope bound for each. First match stands within a method: among the rules
+  matching a connection, the first that admits the method the client attempts
+  wins, and the rest are passed over. Each method's own proof is unchanged. A
+  pooler now needs one address (`upstream.resume_local_address` is optional).
+  A rule with one method behaves exactly as before.
 - **The pooler — `lattice-pooler`, the sidecar** (SPEC-02 §12.28, §12.38,
   §12.39 — DEC-38, DEC-39; BL-04, moved from v1.x; `docs/POOLER.md`): v1's
   churn absorber. Each client gets one upstream connection of its own

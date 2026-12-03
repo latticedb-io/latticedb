@@ -2487,10 +2487,27 @@ fn authenticate(
         let engine = locked(&shared.auth);
         engine
             .policy
-            .resolve_scopes(listener, &database, &decision.subject, source, state)
+            .resolve_scopes(
+                listener,
+                &database,
+                &decision.subject,
+                source,
+                state,
+                // What the rule admitted (§12.40): a SCRAM decision says
+                // `scram_sha_256` for a bound exchange too, so either variant
+                // is asked for, as the exchange's own steps were.
+                if decision.method == lattice_wire::auth::AuthMethod::ScramSha256 {
+                    &[
+                        lattice_wire::auth::AuthMethod::ScramSha256,
+                        lattice_wire::auth::AuthMethod::ScramSha256Plus,
+                    ] as &[lattice_wire::auth::AuthMethod]
+                } else {
+                    std::slice::from_ref(&decision.method)
+                },
+            )
             .map(|(_, ceiling)| Subject::scoped(decision.subject.clone(), ceiling_of(&ceiling)))
     };
-    let Some(subject) = subject else {
+    let Ok(subject) = subject else {
         return Err(refused(stream, auth_id, ""));
     };
     if let Some(server_final) = server_final {
