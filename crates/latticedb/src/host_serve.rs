@@ -344,6 +344,11 @@ pub fn start(command: &ServeCommand) -> Result<RunningHost, HostServeError> {
             tls,
             proxy_protocol: network.proxy_protocol,
             admin,
+            policy_table_path: Some(under(
+                host_dir,
+                &config.auth.policy_table_path,
+                "auth.policy_table_path",
+            )?),
         },
     )?);
 

@@ -45,7 +45,7 @@ use lattice_tx::read::{Budget, ReadReply};
 use lattice_tx::{Command, Kernel, KernelError, Reply, Subject, WatchEvent, codes};
 use lattice_validate::RequiredScope;
 use lattice_wire::arrow::{self, ArrowFrame, PayloadError};
-use lattice_wire::auth::{AuthEngine, TlsState};
+use lattice_wire::auth::{AuthEngine, PolicyTable, TlsState};
 use lattice_wire::commands::tags as wire;
 use lattice_wire::control::tags::{
     AUTH_DATA, AUTH_METHOD, AUTH_STEP, CAPABILITIES, CREDIT, CREDIT_BYTES, DATABASE, EDGE_ID,
@@ -66,7 +66,7 @@ use lattice_wire::watches::watch_tags::{
     CURRENT_EPOCH, EVENT_ENABLED, EVENT_EPOCH, EVENT_KIND, EVENT_NODE, EVENT_TRANSITION, KINDS,
     MIN_EPOCH, SUBTREE, WATCH_ID,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::io::AsRawFd;
@@ -148,6 +148,10 @@ pub struct ServeOptions {
     /// the data plane's material with a client certificate mandatory, built
     /// by [`tls::TlsMaterial::admin_server_config`].
     pub admin: Option<AdminListen>,
+    /// `auth.policy_table_path`, resolved against the Host directory: what
+    /// the admin plane's `ReloadPolicyTable` re-reads. `None` = the Host was
+    /// not started from a config, and nothing is re-read.
+    pub policy_table_path: Option<PathBuf>,
     /// `network.proxy_protocol`: the TCP listener sits behind a sender of
     /// PROXY v2 headers (§12.20), read before HELLO — the address the
     /// header names is the connection's `source`.
@@ -460,6 +464,17 @@ enum Request {
         call: AdminCall,
         reply: SyncSender<Result<AdminAnswer, AdminError>>,
     },
+    /// A dry run from the admin plane (§11, §12.33), as `subject`: the
+    /// kernel thread checks `administer` as a schema txn would.
+    AdminPlan {
+        subject: Subject,
+        ops: Vec<lattice_schema::txn::SchemaOp>,
+        reply: SyncSender<Result<AdminAnswer, AdminError>>,
+    },
+    /// The explicit checkpoint from the admin plane (SPEC-03 §7).
+    AdminCheckpoint {
+        reply: SyncSender<Result<AdminAnswer, AdminError>>,
+    },
     Shutdown,
 }
 
@@ -688,37 +703,187 @@ impl AdminSource for AdminLine {
 
     fn call(
         &self,
-        _subject: &str,
+        caller: &Caller,
         key: &str,
         call: AdminCall,
         deadline: Instant,
     ) -> Result<AdminAnswer, AdminError> {
-        let db = self
-            .shared
-            .databases
-            .get(key)
-            .ok_or_else(|| AdminError::NotFound(format!("no database `{key}` is served")))?;
-        let (tx, rx) = sync_channel(1);
-        let queued = db.requests.try_send(Request::Admin { call, reply: tx });
-        match queued {
-            Ok(()) => {}
-            Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                return Err(AdminError::Unavailable(format!(
-                    "the kernel thread of `{key}` has a full queue"
-                )));
+        match call {
+            AdminCall::Status | AdminCall::Metrics => self.ask(key, call, deadline),
+            AdminCall::PlanSchemaTxn { ops } => {
+                let db = self.database(key)?;
+                // The wire's own decoder (§12.33): one encoding of the ops.
+                let ops = lattice_wire::schema::decode_ops(&ops).map_err(|e| {
+                    AdminError::InvalidArgument(format!("{}: {}", e.hint, e.detail))
+                })?;
+                // Grant-checked like a wire session, under the rule's bound:
+                // the kernel checks `administer` as a schema txn would, and
+                // journals a refusal.
+                let subject = Subject::scoped(caller.subject.clone(), ceiling_of(&caller.scopes));
+                let (tx, rx) = sync_channel(1);
+                queue(
+                    &db.requests,
+                    Request::AdminPlan {
+                        subject,
+                        ops,
+                        reply: tx,
+                    },
+                    key,
+                )?;
+                answer(rx.recv_timeout(left(deadline)), key)
             }
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                return Err(AdminError::Unavailable(format!(
-                    "the kernel thread of `{key}` is gone"
-                )));
+            AdminCall::ReloadPolicyTable => {
+                self.require_administer(caller)?;
+                let path = self.shared.policy_table_path.clone().ok_or_else(|| {
+                    AdminError::Internal(
+                        "the Host was started without `auth.policy_table_path`: nothing to re-read"
+                            .into(),
+                    )
+                })?;
+                // A table that does not load leaves the one in force.
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| AdminError::InvalidArgument(format!("{}: {e}", path.display())))?;
+                let table = PolicyTable::from_toml(&text).map_err(AdminError::InvalidArgument)?;
+                let rules = table.rules.len();
+                locked(&self.shared.auth).policy = table;
+                tracing::info!(
+                    target: "latticedb::admin",
+                    event = "admin.reload_config",
+                    subject = %caller.subject,
+                    rules,
+                    "the policy table re-read; new connections match against it"
+                );
+                Ok(AdminAnswer::PolicyRules(rules))
+            }
+            AdminCall::ListSubjects => {
+                // Who the Host can authenticate: by password, by certificate,
+                // by peer credentials — the maps' values, each once.
+                let engine = locked(&self.shared.auth);
+                let mut subjects: BTreeSet<String> =
+                    engine.scram_verifiers.keys().cloned().collect();
+                subjects.extend(engine.cert_map.values().cloned());
+                subjects.extend(engine.uds_map.values().cloned());
+                Ok(AdminAnswer::Subjects(subjects.into_iter().collect()))
+            }
+            AdminCall::TriggerCompaction => {
+                self.require_administer(caller)?;
+                let db = self.database(key)?;
+                let (tx, rx) = sync_channel(1);
+                queue(&db.requests, Request::AdminCheckpoint { reply: tx }, key)?;
+                let answer = answer(rx.recv_timeout(left(deadline)), key)?;
+                if let AdminAnswer::Checkpoint(Some(checkpoint)) = &answer {
+                    tracing::info!(
+                        target: "latticedb::admin",
+                        event = "admin.compact",
+                        subject = %caller.subject,
+                        database = %key,
+                        generation = checkpoint.generation,
+                        snapshot_id = checkpoint.snapshot_id,
+                        created_lsn = checkpoint.created_lsn,
+                        "the explicit checkpoint ran"
+                    );
+                }
+                Ok(answer)
             }
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        rx.recv_timeout(left).map_err(|_| {
-            AdminError::Unavailable(format!(
-                "the kernel thread of `{key}` did not answer in time"
-            ))
-        })?
+    }
+}
+
+impl AdminLine {
+    /// A read answered by the kernel thread itself: the standing, or the
+    /// counters.
+    fn ask(
+        &self,
+        key: &str,
+        call: AdminCall,
+        deadline: Instant,
+    ) -> Result<AdminAnswer, AdminError> {
+        let db = self.database(key)?;
+        let (tx, rx) = sync_channel(1);
+        queue(&db.requests, Request::Admin { call, reply: tx }, key)?;
+        answer(rx.recv_timeout(left(deadline)), key)
+    }
+
+    /// The served database `key` names.
+    fn database(&self, key: &str) -> Result<Arc<Db>, AdminError> {
+        self.shared
+            .databases
+            .get(key)
+            .cloned()
+            .ok_or_else(|| AdminError::NotFound(format!("no database `{key}` is served")))
+    }
+
+    /// The two control actions need `administer` — the rule's bound, which
+    /// traveled with the connection. (The dry run is the kernel's own check,
+    /// journaled.)
+    fn require_administer(&self, caller: &Caller) -> Result<(), AdminError> {
+        if caller.scopes.iter().any(|scope| scope == "administer") {
+            return Ok(());
+        }
+        Err(AdminError::Denied {
+            subject: caller.subject.clone(),
+            reason: "the `administer` scope is required".into(),
+        })
+    }
+}
+
+/// A request onto a database's bounded queue: full or gone, by name.
+fn queue(requests: &SyncSender<Request>, request: Request, key: &str) -> Result<(), AdminError> {
+    match requests.try_send(request) {
+        Ok(()) => Ok(()),
+        Err(std::sync::mpsc::TrySendError::Full(_)) => Err(AdminError::Unavailable(format!(
+            "the kernel thread of `{key}` has a full queue"
+        ))),
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Err(AdminError::Unavailable(
+            format!("the kernel thread of `{key}` is gone"),
+        )),
+    }
+}
+
+/// What is left of a call's budget.
+fn left(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
+/// A kernel thread's answer, or its silence, by name.
+fn answer(
+    received: Result<Result<AdminAnswer, AdminError>, std::sync::mpsc::RecvTimeoutError>,
+    key: &str,
+) -> Result<AdminAnswer, AdminError> {
+    match received {
+        Ok(answer) => answer,
+        Err(_) => Err(AdminError::Unavailable(format!(
+            "the kernel thread of `{key}` did not answer in time"
+        ))),
+    }
+}
+
+/// A dry run's op in the admin plane's terms.
+fn op_plan_of(result: lattice_schema::txn::OpResult) -> lattice_admin::OpPlan {
+    let (rule, path) = result
+        .r13
+        .map(|violation| (violation.rule.to_owned(), violation.path))
+        .unwrap_or_default();
+    lattice_admin::OpPlan {
+        op_index: result.op_index as u32,
+        accepted: result.accepted,
+        error: result.error.map(|e| e.to_string()).unwrap_or_default(),
+        rule,
+        path,
+    }
+}
+
+/// A kernel refusal in the admin plane's terms: the code's class, the
+/// registry's own text.
+fn admin_error_of(subject: &str, e: &KernelError) -> AdminError {
+    match e.code {
+        codes::FORBIDDEN => AdminError::Denied {
+            subject: subject.to_owned(),
+            reason: e.hint.clone(),
+        },
+        codes::NOT_FOUND => AdminError::NotFound(e.hint.clone()),
+        codes::INTERNAL => AdminError::Internal(e.to_string()),
+        _ => AdminError::InvalidArgument(format!("{} ({})", e.hint, codes::name(e.code))),
     }
 }
 
@@ -3319,10 +3484,37 @@ fn kernel_thread(
             Request::Shutdown => break,
             Request::Admin { call, reply } => {
                 let answer = match call {
-                    AdminCall::Status => AdminAnswer::Status(standing_of(kernel.standing())),
-                    AdminCall::Metrics => AdminAnswer::Metrics(kernel.metrics().exposition()),
+                    AdminCall::Status => Ok(AdminAnswer::Status(standing_of(kernel.standing()))),
+                    AdminCall::Metrics => Ok(AdminAnswer::Metrics(kernel.metrics().exposition())),
+                    // The other calls take another request, with what they need.
+                    _ => Err(AdminError::Internal(
+                        "an admin call without its request".into(),
+                    )),
                 };
-                let _ = reply.send(Ok(answer));
+                let _ = reply.send(answer);
+            }
+            Request::AdminPlan {
+                subject,
+                ops,
+                reply,
+            } => {
+                let answer = kernel
+                    .schema_plan_as(&subject, &ops)
+                    .map(|(results, schema_epoch)| {
+                        AdminAnswer::Plan(lattice_admin::Plan {
+                            ops: results.into_iter().map(op_plan_of).collect(),
+                            schema_epoch,
+                        })
+                    })
+                    .map_err(|e| admin_error_of(&subject.id, &e));
+                let _ = reply.send(answer);
+            }
+            Request::AdminCheckpoint { reply } => {
+                let answer = kernel
+                    .checkpoint()
+                    .map(|_| AdminAnswer::Checkpoint(standing_of(kernel.standing()).checkpoint))
+                    .map_err(|e| AdminError::Internal(format!("the checkpoint failed: {e}")));
+                let _ = reply.send(answer);
             }
             Request::AdvanceTime { to_us, reply } => {
                 let answer = kernel.advance_time(0, &Subject::trusted(TIME_SUBJECT), to_us);

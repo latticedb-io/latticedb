@@ -222,6 +222,15 @@ and, where a contract decision is involved, its DEC.
   Tests: `latticedb` admin, 6 (WPT-11.1's Host half, WPT-1.2); host_serve, 1;
   `lattice-wire` auth_wpt4, 1, and the mandatory TLS config; config_wpt10
   (two keys); the dependency fence, 3; 18 mutations killed in all.
+- **T-401 (3/3): `SchemaAdmin` and `Storage`.** `PlanSchemaTxn` is the
+  wire's dry run over gRPC — the same engine, the same checks (the catalog's
+  grant of `administer`, journaled refusal; WPT-11.2), answered per op;
+  `ReloadPolicyTable` re-reads the policy table (new connections only; a bad
+  table is refused and the last good one stays); `ListSubjects`;
+  `Storage.TriggerCompaction` is the explicit checkpoint. The two control
+  actions need `administer` in the admin rule's bound. Every call is logged
+  on the `admin` channel, allowed and denied alike. Tests: `latticedb` admin,
+  12 in all; 10 more mutations killed.
 
 
 ### Changed

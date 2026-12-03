@@ -168,6 +168,9 @@ struct Tune {
     /// configuration; `None` = none.
     admin: Option<SocketAddr>,
     admin_tls: Option<Arc<rustls::ServerConfig>>,
+    /// `auth.policy_table_path`: the file the admin plane's
+    /// `ReloadPolicyTable` re-reads; `None` = nothing to re-read.
+    policy_table: Option<PathBuf>,
 }
 
 impl Default for Tune {
@@ -187,6 +190,7 @@ impl Default for Tune {
             cursor_window_bytes: 1 << 20,
             admin: None,
             admin_tls: None,
+            policy_table: None,
         }
     }
 }
@@ -363,6 +367,7 @@ fn try_start(
             secret_fn: test_secret,
             tls: tune.tls.clone(),
             proxy_protocol: tune.proxy,
+            policy_table_path: tune.policy_table.clone(),
             admin: tune.admin.map(|address| AdminListen {
                 address,
                 threads: 1,

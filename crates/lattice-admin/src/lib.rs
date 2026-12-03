@@ -18,5 +18,5 @@ pub mod server;
 
 pub use server::{
     AdminAnswer, AdminCall, AdminError, AdminOptions, AdminServer, AdminServerError, AdminSource,
-    Caller, DatabaseStatus, StandingCheckpoint,
+    Caller, DatabaseStatus, OpPlan, Plan, StandingCheckpoint,
 };

@@ -315,9 +315,12 @@ socket removed. The CLI refuses a database a served Host holds (above).
   `auth.tls_*` files (all three are required: a missing one names its key),
   and admits a subject only by a policy rule on listener `admin`
   (`database = "any"`, `method = "client_cert"`, its `scope` bound), on
-  `resources.admin_threads` runtime threads. It serves gRPC (`Health`,
-  `Metrics`; `SchemaAdmin` and `Storage` with T-401) and `GET /metrics` for a
-  scraper, under the same mTLS. A wire client on it, or HTTP/2 on a data-plane
+  `resources.admin_threads` runtime threads. It serves gRPC — `Health`,
+  `Metrics`, `SchemaAdmin` (`PlanSchemaTxn`, `ReloadPolicyTable`,
+  `ListSubjects`), `Storage` (`TriggerCompaction`) — and `GET /metrics` for
+  a scraper, under the same mTLS. A dry run needs the catalog's grant of
+  `administer` too (make it with the CLI, as for any subject); the two
+  control actions need it in the admin rule's bound. A wire client on it, or HTTP/2 on a data-plane
   listener, is refused `WRONG_PLANE`.
 - TLS at origin (SPEC-02 §12.25): `auth.tls_cert_file` and `auth.tls_key_file`
   name the listener's certificate and key, PEM, together; `auth.tls_ca_file`

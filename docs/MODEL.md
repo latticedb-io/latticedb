@@ -661,6 +661,23 @@ checkpoint makes a stream seek again.
   are exposed nowhere until the allocator is wired (ED-70) — no number is
   invented; lock contention reads zero on the wire path, whose only executor
   is the kernel thread (the lock table is the library handle's).
+- **[S] `SchemaAdmin.PlanSchemaTxn` is the wire's dry run, checks included**
+  (§4, §8, §12.18, §12.33, §12.41): `ops` as `SCHEMA_TXN` carries them, the
+  wire's own decoder, the kernel's `schema_plan_as`. The admin rule's `scope`
+  bound is a **ceiling** like any session's; the catalog's grant of
+  `administer` at the database is the **right** — an operator grants it out
+  of band, as for any subject. A subject the rule admits without the grant is
+  refused by the kernel (`PERMISSION_DENIED`), and the refusal is journaled:
+  an `Authz` record with `administer` missing. The allowed dry run writes
+  nothing; its answer equals the wire's `SCHEMA_PLAN`, per op and epoch.
+- **[D] The two control actions are the Host's** (§12.41):
+  `ReloadPolicyTable` and `Storage.TriggerCompaction` need `administer` in
+  the admin rule's bound — checked by the Host, never by the kernel — and a
+  refused caller runs nothing. A policy table that does not load is refused
+  by its text and the one in force stays; a loaded one reaches new
+  connections only. `ListSubjects` names the maps' values (password,
+  certificate, peer credentials). Every call is logged on the `admin`
+  channel, allowed and denied alike.
 
 ## 9. Words with exactly one meaning
 
@@ -771,3 +788,4 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-401 listener | the first byte was read to classify a connection and re-prepended for HTTP/2 — and the wire refusal read that copy back as part of the header: a 15 KiB wait that never ended; the WPT-1.2 test hung for the run's whole cap | one byte, two readers | the wire refusal reads the raw stream (`refuse_wire`); WPT-1.2's reads are bounded |
 | T-401 tests | "no refused connection authenticated" asserted on a count over the process-wide log | tests in one binary share one process and one log; the count moved under other tests, and the admin's own certificate is an authentication too | dropped for the structural fact: each refused connection ended before AUTH (closed after the ERROR frame) |
 | T-401 spec | §7's closed code list lacked `NO_OPEN_TXN 0x031A` | §12.19 and §12.23 added it to the registry; the list never followed | the list names it, and `WRONG_PLANE 0x031B` (DEC-41) |
+| T-401 admin | the admin rule's `administer` taken for the right to plan a schema txn — the kernel answered `may not administer` | §4/§12.18: the rule's bound is a ceiling; an in-Database check is R11 against the catalog's grants, on every path | stated in DEC-41 and §8a: the grant is made out of band; the test makes it as an operator would |

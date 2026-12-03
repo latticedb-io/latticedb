@@ -31,6 +31,7 @@ use tracing::{debug, warn};
 use crate::pb::latticedb::admin::v1::{
     CompactionState, DatabaseRequest, LivenessRequest, LivenessResponse, ReadinessResponse,
     ScrapeResponse, StatusResponse, health_server::HealthServer, metrics_server::MetricsServer,
+    schema_admin_server::SchemaAdminServer, storage_server::StorageServer,
 };
 
 /// The listener's parameters — every one a host configuration value
@@ -83,13 +84,56 @@ pub struct StandingCheckpoint {
     pub created_lsn: u64,
 }
 
-/// What an RPC asks of a database — every one a read.
+/// What an RPC asks of the Host — a read, a dry run, or one of the two
+/// control actions (the policy table, a checkpoint); never a data write.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdminCall {
     /// The database's standing.
     Status,
     /// The Prometheus exposition.
     Metrics,
+    /// The dry run (§12.33): `ops` as `SCHEMA_TXN` carries them.
+    PlanSchemaTxn { ops: Vec<u8> },
+    /// Re-read the policy table.
+    ReloadPolicyTable,
+    /// The subjects the Host can authenticate.
+    ListSubjects,
+    /// The explicit checkpoint.
+    TriggerCompaction,
+}
+
+impl AdminCall {
+    /// Its name in the log.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Metrics => "metrics",
+            Self::PlanSchemaTxn { .. } => "plan_schema_txn",
+            Self::ReloadPolicyTable => "reload_policy_table",
+            Self::ListSubjects => "list_subjects",
+            Self::TriggerCompaction => "trigger_compaction",
+        }
+    }
+}
+
+/// One op of a dry run: what the commit would do with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpPlan {
+    pub op_index: u32,
+    pub accepted: bool,
+    /// Why not, when refused.
+    pub error: String,
+    /// R13: the rule and the live reference's path; empty otherwise.
+    pub rule: String,
+    pub path: String,
+}
+
+/// A dry run's answer: each op's outcome, and the schema epoch the catalog
+/// stands at — unchanged, for a dry run writes nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub ops: Vec<OpPlan>,
+    pub schema_epoch: u64,
 }
 
 /// A call's answer.
@@ -97,6 +141,12 @@ pub enum AdminCall {
 pub enum AdminAnswer {
     Status(DatabaseStatus),
     Metrics(String),
+    Plan(Plan),
+    /// The rules of the policy table now in force.
+    PolicyRules(usize),
+    Subjects(Vec<String>),
+    /// What the checkpoint left — `None` when the MANIFEST holds none.
+    Checkpoint(Option<StandingCheckpoint>),
 }
 
 /// Why a call did not answer.
@@ -111,6 +161,10 @@ pub enum AdminError {
     },
     /// The database's kernel thread is gone, or did not answer in time.
     Unavailable(String),
+    /// What the call carried does not parse or does not hold: an `ops`
+    /// payload the wire's decoder refuses, a policy table that does not
+    /// load. Nothing changed.
+    InvalidArgument(String),
     Internal(String),
 }
 
@@ -124,6 +178,7 @@ impl AdminError {
                 Status::permission_denied(format!("{subject}: {reason}"))
             }
             Self::Unavailable(reason) => Status::unavailable(reason.clone()),
+            Self::InvalidArgument(reason) => Status::invalid_argument(reason.clone()),
             Self::Internal(reason) => Status::internal(reason.clone()),
         }
     }
@@ -135,6 +190,7 @@ impl fmt::Display for AdminError {
             Self::NotFound(reason) => write!(f, "not found: {reason}"),
             Self::Denied { subject, reason } => write!(f, "denied {subject}: {reason}"),
             Self::Unavailable(reason) => write!(f, "unavailable: {reason}"),
+            Self::InvalidArgument(reason) => write!(f, "invalid argument: {reason}"),
             Self::Internal(reason) => write!(f, "internal: {reason}"),
         }
     }
@@ -158,11 +214,13 @@ pub trait AdminSource: Send + Sync + 'static {
     /// The databases served, by key.
     fn databases(&self) -> Vec<String>;
 
-    /// Make the call as `subject` on the database `key` names, answered
-    /// before `deadline`.
+    /// Make the call as `caller` on the database `key` names, answered
+    /// before `deadline`. `key` is empty for the calls that are the Host's
+    /// rather than a database's. The implementor decides who may: the two
+    /// control actions and the dry run need `administer`.
     fn call(
         &self,
-        subject: &str,
+        caller: &Caller,
         key: &str,
         call: AdminCall,
         deadline: Instant,
@@ -375,7 +433,9 @@ async fn handle(
     let mut routes = tonic::service::Routes::builder();
     routes
         .add_service(HealthServer::new(services.clone()))
-        .add_service(MetricsServer::new(services));
+        .add_service(MetricsServer::new(services.clone()))
+        .add_service(SchemaAdminServer::new(services.clone()))
+        .add_service(StorageServer::new(services));
     let routes = routes
         .routes()
         .into_axum_router()
@@ -471,6 +531,7 @@ fn http_status(error: &AdminError) -> axum::http::StatusCode {
         AdminError::NotFound(_) => StatusCode::NOT_FOUND,
         AdminError::Denied { .. } => StatusCode::FORBIDDEN,
         AdminError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        AdminError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
         AdminError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -490,19 +551,19 @@ async fn metrics(
     for key in keys {
         let answer = tokio::task::spawn_blocking({
             let source = Arc::clone(&source);
-            let subject = caller.subject.clone();
+            let caller = caller.clone();
             let key = key.clone();
-            move || source.call(&subject, &key, AdminCall::Metrics, deadline)
+            move || source.call(&caller, &key, AdminCall::Metrics, deadline)
         })
         .await
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (http_status(&e), e.to_string()))?;
         match answer {
             AdminAnswer::Metrics(text) => out.push_str(&with_label(&text, "database", &key)),
-            AdminAnswer::Status(_) => {
+            other => {
                 return Err((
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("`{key}` answered a status to a metrics call"),
+                    format!("`{key}` answered {other:?} to a metrics call"),
                 ));
             }
         }
@@ -596,15 +657,12 @@ impl Services {
             })?;
         let deadline = Instant::now() + self.budget;
         let started = Instant::now();
-        let method = match call {
-            AdminCall::Status => "status",
-            AdminCall::Metrics => "metrics",
-        };
+        let method = call.name();
         let answer = tokio::task::spawn_blocking({
             let source = Arc::clone(&self.source);
-            let subject = caller.subject.clone();
+            let caller = caller.clone();
             let database = key.clone();
-            move || source.call(&subject, &database, call, deadline)
+            move || source.call(&caller, &database, call, deadline)
         })
         .await
         .map_err(|e| Status::internal(format!("the call's thread ended: {e}")))?
@@ -689,9 +747,9 @@ impl crate::pb::latticedb::admin::v1::health_server::Health for Services {
         let key = request.get_ref().key.clone();
         match self.call(&request, key, AdminCall::Status).await? {
             AdminAnswer::Status(status) => Ok(Response::new(status_of(status))),
-            AdminAnswer::Metrics(_) => Err(Status::internal(
-                "the database answered a status call with metrics",
-            )),
+            other => Err(Status::internal(format!(
+                "the database answered {other:?} to a status call"
+            ))),
         }
     }
 }
@@ -707,9 +765,114 @@ impl crate::pb::latticedb::admin::v1::metrics_server::Metrics for Services {
             AdminAnswer::Metrics(text) => Ok(Response::new(ScrapeResponse {
                 exposition: with_label(&text, "database", &key),
             })),
-            AdminAnswer::Status(_) => Err(Status::internal(
-                "the database answered a metrics call with a status",
+            other => Err(Status::internal(format!(
+                "the database answered {other:?} to a metrics call"
+            ))),
+        }
+    }
+}
+
+/// The admin plane's checkpoint, in the proto's terms.
+fn checkpoint_of(checkpoint: StandingCheckpoint) -> crate::pb::latticedb::admin::v1::Checkpoint {
+    crate::pb::latticedb::admin::v1::Checkpoint {
+        generation: checkpoint.generation,
+        snapshot_id: checkpoint.snapshot_id,
+        parts: checkpoint.parts,
+        created_lsn: checkpoint.created_lsn,
+    }
+}
+
+#[tonic::async_trait]
+impl crate::pb::latticedb::admin::v1::schema_admin_server::SchemaAdmin for Services {
+    async fn plan_schema_txn(
+        &self,
+        request: Request<crate::pb::latticedb::admin::v1::PlanSchemaTxnRequest>,
+    ) -> Result<Response<crate::pb::latticedb::admin::v1::PlanSchemaTxnResponse>, Status> {
+        let database = request.get_ref().database.clone();
+        let ops = request.get_ref().ops.clone();
+        let answer = self
+            .call(&request, database, AdminCall::PlanSchemaTxn { ops })
+            .await?;
+        match answer {
+            AdminAnswer::Plan(plan) => Ok(Response::new(
+                crate::pb::latticedb::admin::v1::PlanSchemaTxnResponse {
+                    schema_epoch: plan.schema_epoch,
+                    ops: plan
+                        .ops
+                        .into_iter()
+                        .map(|op| crate::pb::latticedb::admin::v1::OpPlan {
+                            op_index: op.op_index,
+                            accepted: op.accepted,
+                            error: op.error,
+                            rule: op.rule,
+                            path: op.path,
+                        })
+                        .collect(),
+                },
             )),
+            other => Err(Status::internal(format!(
+                "the database answered {other:?} to a dry run"
+            ))),
+        }
+    }
+
+    async fn reload_policy_table(
+        &self,
+        request: Request<crate::pb::latticedb::admin::v1::ReloadPolicyTableRequest>,
+    ) -> Result<Response<crate::pb::latticedb::admin::v1::ReloadPolicyTableResponse>, Status> {
+        match self
+            .call(&request, String::new(), AdminCall::ReloadPolicyTable)
+            .await?
+        {
+            AdminAnswer::PolicyRules(rules) => Ok(Response::new(
+                crate::pb::latticedb::admin::v1::ReloadPolicyTableResponse {
+                    rules: rules as u32,
+                },
+            )),
+            other => Err(Status::internal(format!(
+                "the Host answered {other:?} to a policy reload"
+            ))),
+        }
+    }
+
+    async fn list_subjects(
+        &self,
+        request: Request<crate::pb::latticedb::admin::v1::ListSubjectsRequest>,
+    ) -> Result<Response<crate::pb::latticedb::admin::v1::ListSubjectsResponse>, Status> {
+        match self
+            .call(&request, String::new(), AdminCall::ListSubjects)
+            .await?
+        {
+            AdminAnswer::Subjects(subjects) => Ok(Response::new(
+                crate::pb::latticedb::admin::v1::ListSubjectsResponse { subjects },
+            )),
+            other => Err(Status::internal(format!(
+                "the Host answered {other:?} to a subject listing"
+            ))),
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl crate::pb::latticedb::admin::v1::storage_server::Storage for Services {
+    async fn trigger_compaction(
+        &self,
+        request: Request<DatabaseRequest>,
+    ) -> Result<Response<crate::pb::latticedb::admin::v1::Checkpoint>, Status> {
+        let key = request.get_ref().key.clone();
+        match self
+            .call(&request, key, AdminCall::TriggerCompaction)
+            .await?
+        {
+            AdminAnswer::Checkpoint(Some(checkpoint)) => {
+                Ok(Response::new(checkpoint_of(checkpoint)))
+            }
+            AdminAnswer::Checkpoint(None) => Err(Status::internal(
+                "the checkpoint left no standing in the MANIFEST",
+            )),
+            other => Err(Status::internal(format!(
+                "the database answered {other:?} to a checkpoint"
+            ))),
         }
     }
 }

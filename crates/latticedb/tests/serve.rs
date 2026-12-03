@@ -1683,6 +1683,7 @@ fn a_host_serves_several_databases_and_hello_picks_one() {
             tls: None,
             proxy_protocol: false,
             admin: None,
+            policy_table_path: None,
         },
     )
     .expect("listener");

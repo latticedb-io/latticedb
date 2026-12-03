@@ -68,3 +68,64 @@ message ScrapeResponse {
   // Prometheus text exposition format 0.0.4.
   string exposition = 1;
 }
+
+// SchemaAdmin (§11): dry runs and the Host's own tables. Never a write: the
+// schema changes on the data plane (`SCHEMA_TXN`) or not at all.
+service SchemaAdmin {
+  // The same engine as the data plane's dry run (§8, §12.33), run as the
+  // caller — who needs `administer`, and whose denial is journaled.
+  rpc PlanSchemaTxn(PlanSchemaTxnRequest) returns (PlanSchemaTxnResponse) {}
+  // Re-reads `auth.policy_table_path`. A table that does not load leaves
+  // the one in force; a loaded one applies to new connections only.
+  rpc ReloadPolicyTable(ReloadPolicyTableRequest)
+      returns (ReloadPolicyTableResponse) {}
+  // The subjects the Host can authenticate — listed, never changed here
+  // (§12.15: they are created out of band, by the CLI).
+  rpc ListSubjects(ListSubjectsRequest) returns (ListSubjectsResponse) {}
+}
+
+message PlanSchemaTxnRequest {
+  string database = 1;
+  // `SCHEMA_TXN`'s `ops` as the wire carries them (§12.33): one encoding of
+  // the schema ops, decoded by the wire's own decoder.
+  bytes ops = 2;
+}
+
+message PlanSchemaTxnResponse {
+  // One per op, in order: what the commit would do with it.
+  repeated OpPlan ops = 1;
+  // The schema epoch the catalog stands at — unchanged: a dry run writes
+  // nothing.
+  uint64 schema_epoch = 2;
+}
+
+message OpPlan {
+  uint32 op_index = 1;
+  bool accepted = 2;
+  // Why not, when refused: the rule's own text.
+  string error = 3;
+  // R13: the rule and the live reference's path (§12.33).
+  string rule = 4;
+  string path = 5;
+}
+
+message ReloadPolicyTableRequest {}
+
+message ReloadPolicyTableResponse {
+  // The rules of the table now in force.
+  uint32 rules = 1;
+}
+
+message ListSubjectsRequest {}
+
+message ListSubjectsResponse {
+  // Sorted, without duplicates.
+  repeated string subjects = 1;
+}
+
+// Storage (§11): the compaction's trigger; its state is `Health`'s to report.
+service Storage {
+  // The explicit checkpoint (SPEC-03 §7, §9.13): merge-all, a snapshot, the
+  // journal's rotation, the MANIFEST swap. Answered with what it left.
+  rpc TriggerCompaction(DatabaseRequest) returns (Checkpoint) {}
+}
