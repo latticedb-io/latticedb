@@ -676,8 +676,39 @@ checkpoint makes a stream seek again.
   refused caller runs nothing. A policy table that does not load is refused
   by its text and the one in force stays; a loaded one reaches new
   connections only. `ListSubjects` names the maps' values (password,
-  certificate, peer credentials). Every call is logged on the `admin`
-  channel, allowed and denied alike.
+    certificate, peer credentials). Every call is logged on the `admin`
+    channel, allowed and denied alike.
+- **[S] A backup is an export directory** (§12.28, §12.42 — DEC-42; T-407):
+  one checkpoint, then the database's live file set — the MANIFEST, the
+  snapshot with its sidecar, every part the MANIFEST lists, every journal
+  segment — beside `EXPORT`, their lengths and CRC32Cs. `Kernel::export` is
+  the database's one writer's; a destination that holds anything is refused
+  **before** the checkpoint. Nothing else leaves: not `LOCK`,
+  `MANIFEST.prev`, a superseded file, `journal/quarantine/`.
+- **[S] A restore proves the export before the Host knows it** (§12.42):
+  `Host::import_database` verifies it whole — the list's CRC, every file,
+  nothing unlisted — copies it, opens the copy once under SPEC-03 §8 and
+  finds it to be what `EXPORT` says, and registers it **only then**. The
+  database keeps the export's own id. A key registered with another id, an
+  id another key holds, a key whose directory is there: each refused — a
+  restore never replaces a database. The CLI then replays the restored
+  database twice, as `verify` does.
+- **[D] SFT-6.3 has two halves** (§12.42 (5)): the export's — the segments
+  the checkpoints sealed, present and importable; the restore verified —
+  is T-407's; the retention's — the kernel retiring sealed segments at a
+  checkpoint by `audit_retain` — needs ED-16's horizon and is T-503's.
+- **[S] An audit export is the `security` channel as JSON Lines** (§12.28,
+  §12.42; ARCHITECTURE §12.1): a versioned header carrying the record count
+  and a SHA-256 over the canonical record lines, then one canonical line per
+  event — `timestamp`, `level`, `event` and the event's fields; never
+  `target`, never `message`. The source is the Host's JSON log as files,
+  oldest first; a line that is not a JSON object refuses the export by file
+  and line. `audit export` writes one, to a destination that does not
+  exist; `audit verify` reads one back — count, digest, form, bounds.
+- **[D] The no-secrets law is structural at an audit export** (§12.42 (4)):
+  a record with a field named as ARCHITECTURE §12.1's secrets are is
+  refused — at the export and at the import alike — by event and field. The
+  names are `audit::SECRET_FIELDS`; a name added is a decision.
 
 ## 9. Words with exactly one meaning
 
@@ -789,3 +820,7 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-401 tests | "no refused connection authenticated" asserted on a count over the process-wide log | tests in one binary share one process and one log; the count moved under other tests, and the admin's own certificate is an authentication too | dropped for the structural fact: each refused connection ended before AUTH (closed after the ERROR frame) |
 | T-401 spec | §7's closed code list lacked `NO_OPEN_TXN 0x031A` | §12.19 and §12.23 added it to the registry; the list never followed | the list names it, and `WRONG_PLANE 0x031B` (DEC-41) |
 | T-401 admin | the admin rule's `administer` taken for the right to plan a schema txn — the kernel answered `may not administer` | §4/§12.18: the rule's bound is a ceiling; an in-Database check is R11 against the catalog's grants, on every path | stated in DEC-41 and §8a: the grant is made out of band; the test makes it as an operator would |
+| T-407 row | "audit export seed" read from its title as one thing | DEC-28 makes it two: the backup ("segment export → reimport verify", SFT-6.3 in its reading) and the audit export (the `security` channel as JSON Lines); `docs/MODEL.md` carried neither | DEC-42; both readings in §8a — found on the rule-10 re-read, before any code |
+| T-407 row | SFT-6.3 taken as closed since T-109 | the binding row's level is integration and its target is "checkpoint with audit_retain": a storage function's unit test is not that, and the kernel never calls the function | T-407 closes the export's half at integration level; the retention half is ED-16's, T-503's (DEC-42 (5)) |
+| T-407 kernel | the export's destination was checked inside the copy — after the checkpoint | a refused export had spent a checkpoint: the generation moved for nothing | `backup::check_destination` before `run_checkpoint`; `the_export_is_the_one_writer_s_…` — found by the test |
+| T-407 tests | serde_json's own wording for "not JSON" pinned as an exact string | it is the library's, and it moves with the input ("expected value" for `hello`, "trailing characters" for a timestamped text line) | the file, the line and the law are pinned; the library's wording by its ends |

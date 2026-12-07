@@ -231,6 +231,33 @@ and, where a contract decision is involved, its DEC.
   actions need `administer` in the admin rule's bound. Every call is logged
   on the `admin` channel, allowed and denied alike. Tests: `latticedb` admin,
   12 in all; 10 more mutations killed.
+- **T-407: the backup and its restore** (SPEC-02 §12.28, §12.42 — DEC-42).
+  `latticedb-cli database export <key> --to <dir>` takes one checkpoint and
+  then the database's live file set — the MANIFEST, the snapshot and its
+  sidecar, every listed part, every journal segment — beside `EXPORT`, their
+  lengths and CRC32Cs. `database import <key> --from <dir>` verifies the
+  export whole, copies it, opens it once under SPEC-03 §8, registers it only
+  then — under the export's own database id — and replays it twice as
+  `verify` does. An export never overwrites its destination, and refuses it
+  before the checkpoint; a restore never replaces a database; a failed import
+  leaves nothing behind. Library: `Kernel::export`, `Host::import_database`,
+  `lattice_storage::backup`. Tests: `lattice-storage` backup_export, 9;
+  `latticedb` host_import, 5; `latticedb-cli` export_import_cli, 3.
+- **T-407: the audit export** (SPEC-02 §12.28, §12.42 — DEC-42;
+  ARCHITECTURE §12.1). `latticedb-cli audit export --log <file>… --to <file>`
+  writes the `security` channel's events of a JSON log as one JSON Lines
+  file — a versioned header with the record count and a SHA-256 over the
+  canonical record lines; `audit verify <file>` reads one back checking
+  count, digest, form and bounds. An event with a field named as a secret is
+  refused by event and field, at the export and at the verify alike; a log
+  line that is not a JSON object refuses the export by file and line.
+  Library: `latticedb::audit`. Tests: `latticedb` audit_export, 7;
+  `latticedb-cli` audit_cli, 3. 86 mutations in all: 85 killed in a clean
+  run, 1 retired as equivalent.
+- **SFT-6.3, its export's half, at the integration level** (T-407,
+  DEC-42 (5)): the segments the checkpoints sealed are in the export —
+  present, and importable; the restore is opened under SPEC-03 §8 and
+  verified. The retention half stays with T-503 (BACKLOG ED-16).
 
 
 ### Changed

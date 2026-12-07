@@ -22,14 +22,44 @@
   nothing was in flight. **Recovery checklist after any power loss:** `git status`,
   `git fsck`, `git ls-remote origin` (branch and tags), hash every tracked file against
   `ls-tree` (stat data survives a crash; content may not), the whole workspace suite.
-- **2026-12-07 — T-407 (the audit export seed): in progress.** Rule-10 re-read done; the
-  plan is in the TASKS.md row (delegated, DEC-42): (a) the backup — `database export`
-  (checkpoint, file set + every segment, an `EXPORT` manifest with CRC32Cs) and
-  `database import` (manifest verified, copied, opened under SPEC-03 §8, replay identity,
-  registered under the export's own id); (b) `latticedb::audit` — the `security`
-  channel's events as JSON Lines with a versioned header (count + SHA-256), reimport
-  verifies both, a secret-named field refuses; `audit export` / `audit verify`. SFT-6.3's
-  retention half stays with ED-16 (T-503, M5).
+- **2026-12-07 — T-407 (the backup, its restore, the audit export): `review`, awaiting
+  Supervisor sign-off.** DEC-42 (SPEC-02 §12.42) is the record; MODEL §8a the reading.
+  (a) `Kernel::export` — one checkpoint, then the live file set beside `EXPORT` (their
+  lengths and CRC32Cs; `lattice-storage::backup`, a literal golden); a destination is
+  refused BEFORE the checkpoint. `Host::import_database` — the export verified whole,
+  copied, opened under SPEC-03 §8, registered only then, under the export's own id; the
+  CLI's `database export|import` (the restore replayed twice, `verify`'s check).
+  (b) `latticedb::audit` — the `security` channel of a JSON log as canonical JSON Lines,
+  a versioned header with the record count and a SHA-256 over the records; `audit
+  export|verify`; a secret-named field refuses the export and the import alike. SFT-6.3's
+  export's half is green at the integration level (on the real binary); its retention
+  half is T-503's with ED-16 (M5, as the owner placed it). Tests: backup_export 9,
+  audit_export 7, host_import 5, export_import_cli 3, audit_cli 3 — 27 new, 733 in the
+  workspace. Mutations: 86 — 85 killed in a clean run, 1 retired as equivalent (the
+  explicit key sort, beside a serde_json that iterates sorted). Delegated under AGENTS
+  rule 14 — the owner is told in the report.
+  **Lessons of the day.** (1) A patch script that dies on an escaped quote writes
+  nothing, and the module edits in the same script die with it: module edits and test
+  edits go in separate scripts, and text with quotes goes through the edit tool, not a
+  heredoc. (2) A fixture lies quietly: a helper that built each export in a FRESH Host
+  made "database 2" id 1 — read the ids the fixture really issued before asserting on
+  them. (3) A mutant that does not compile is BROKEN, never a kill (ED-65 again, B11).
+  (4) B17 survived — a CRC in upper case in a file line was accepted: a form check no
+  test had made; written. (5) **The mutation copy must not preserve mtimes (ED-71):**
+  `rsync -a` after a run put the tree's old mtimes back over artifacts cargo had built
+  from mutants, and the copy kept the last two mutants' binaries — two UNMUTATED
+  baselines failed until the sources were touched. Run every target unmutated in the
+  copy before a run's verdicts count; the runner's first tally was wrong too (an append
+  under the wrong branch) — read the per-mutant lines, then the summary.
+  **The mutation runner is rebuilt** — `/tmp/opencode/mutsync.sh` (checksum mode, no
+  mtimes), `mutate2.py` (`--check` for the patterns; KILLED / SURVIVED / BROKEN /
+  TIMEOUT / SKIP), `wait_on.sh`; a task's mutants live beside it (`mutants_t407.py`).
+  AGENTS rule 15's paths hold again. ED-71 asks for a home in the repository.
+  **Next:** the M4 close is the owner's call — the Rust track is done to its review
+  (ARCH §13's exit criteria for M4 name the gateway matrix, the MCP demo and the
+  pooler's identity translation, which belong to the Kotlin track: T-311 → T-312 →
+  T-408 → T-403 → T-404, after the Rust track by the owner's sequence). Then the Kotlin
+  track and the Supervisor's review of `t405b-policy-methods..t407-audit-export-seed`.
 - **2026-12-03 — T-401 (the admin plane): `review`, awaiting Supervisor sign-off.** All
   three steps done: (1/3) the kernel's metrics registry (`15fb2ff`, `c362b78`); (2/3) the
   admin listener over mTLS, gRPC `Health` + `Metrics`, `GET /metrics`, WPT-1.2 with

@@ -61,11 +61,77 @@ JSON lines per the config), data to stdout.
 | `database list` | the registry: `key`, `database_id`, `path`, `present` |
 | `database status <key>` | the registry entry and the database's MANIFEST, without opening it |
 | `database drop <key>` | unregisters, then removes the directory |
+| `database export <key> --to <dir>` | the backup: one checkpoint, then the database's live file set — into a directory that must be empty or absent (below) |
+| `database import <key> --from <dir>` | a restore from an export: verified, copied, opened, replayed twice, registered (below) |
 
 Refused by name: an unknown key (the message lists what is registered), a
 key outside the grammar (exit 2), an unregistered directory in the way,
 `drop` of a database open in another writer, a directory with content and no
 `databases.toml`.
+
+### Backup and restore (SPEC-02 §12.28, §12.42)
+
+`database export <key> --to <dir>` is the backup. It takes one checkpoint —
+so everything committed is in the snapshot and the parts — and then copies
+the database's live file set into `<dir>`: the `MANIFEST`, the snapshot it
+names and its machine-facts sidecar, every part the `MANIFEST` lists, and
+every journal segment (those the checkpoints sealed among them — the whole
+history is kept, nothing is retired in v1). Beside them it writes `EXPORT`,
+the list of those files with their lengths and CRC32Cs. The record answers
+`generation`, `snapshot_id`, `created_lsn` (what the checkpoint folded in),
+`files`, `bytes`, `list_crc` and the path. The database is the export's one
+writer: it is refused if a Host or another CLI holds it, and a destination
+that holds anything is refused before the checkpoint — an export never
+overwrites.
+
+`database import <key> --from <dir>` is the restore. The export is verified
+whole — `EXPORT`, every file's length and CRC32C, nothing it does not list —
+then copied under `<key>`, opened once under SPEC-03 §8's rules and found to
+be what `EXPORT` says, and **only then registered**: a registered database
+always opens. The CLI then opens two fresh copies of the restored database
+and requires the same digest (what `verify` does), answering with that
+`state` tag, `last_lsn` and `verified: true`. For a faithful export the tag
+is the source database's own — compare it with the source's `verify`.
+
+The restored database keeps the export's **own** `database_id` — it is the
+database that id was issued to; a following `database create` takes the next
+id. Refused by name, with nothing copied or registered: an export that does
+not verify (the file and what differs is named), a key registered with
+another database's id, an id another key holds, and a key whose directory is
+there — **a restore never replaces a database**, not even by its own backup:
+remove or rename the directory first (and keep it — it may be the only copy
+of what was lost). A database lost after its registration restores under its
+own key with its own id.
+
+Nothing else leaves with an export: not `LOCK`, `MANIFEST.prev`, a
+superseded snapshot or part, `journal/quarantine/`. A directory without a
+whole `EXPORT` is not an export, whatever else it holds.
+
+### The audit export (SPEC-02 §12.28, §12.42; ARCHITECTURE §12.1)
+
+| Command | Does |
+|---|---|
+| `audit export --log <file>… --to <file>` | the `security` channel's events of the Host's JSON log as one export; `--log` is repeatable — a rotated log's files oldest first |
+| `audit verify <file>` | an export read back: the count, the digest, the form of every line, the bounds — `verified: true`, or exit 1 naming what failed |
+
+Neither needs a Host, a database or a config: an export is a file made from
+files, and nothing it does is itself an audit event. The log is the Host's
+file destination in the JSON format (`observability.log_dest`,
+`log_format = "json"`); a line that is not a JSON object refuses the whole
+export by file and line — nothing is skipped as unreadable — and the lines
+of other channels are passed over and counted (`lines`, `skipped`).
+
+An export is JSON Lines. The first line is its header — `channel`,
+`digest`, `first`, `format`, `last`, `records`, `version` — and then one
+line per event: the log line's `timestamp`, `level`, `event` and the event's
+named fields, with their keys sorted and no whitespace (never `target`: the
+header names the channel; never `message`: a consumer filters on `event`).
+`digest` is `sha256:<hex>` over the record lines in order. `--to` must not
+exist: an export never overwrites.
+
+The no-secrets law holds structurally: an event with a field named as a
+secret is refused — at the export and at the verify alike — by event and
+field; it is never carried and never silently dropped.
 
 ### Ops
 

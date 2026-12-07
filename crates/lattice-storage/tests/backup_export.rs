@@ -816,6 +816,22 @@ fn the_file_list_is_checked_as_a_list() {
         );
     }
 
+    // A CRC written in upper case is not the form, though it names the same
+    // value: the list would still verify — and is refused all the same.
+    let export = fresh("upper-case");
+    let upper = format!("{:08X}", file.crc);
+    rewrite(&export, |lines| {
+        lines[last - 1] = format!("file = {} {upper} {}", file.len, file.path);
+    });
+    assert_eq!(
+        verify_dir(&export),
+        Err(BackupError::Invalid {
+            path: export.join(EXPORT_NAME),
+            line: last,
+            reason: format!("`{upper}` is not 8 lowercase hex digits")
+        })
+    );
+
     // A directory where a listed file should be.
     let export = fresh("directory");
     let segment = export.join("journal").join("000000000001.log");

@@ -351,6 +351,12 @@ journal facts; re-derivable at replay; wall-clock never enters predicates.
   TLS at origin with a client certificate mandatory, HTTP/2 only, on `resources.admin_threads`
   tokio workers confined to `lattice-admin` (§3); a rule on listener `admin` admits a subject,
   and every call crosses the kernel thread's bounded queue like a wire request.
+- The backup and the audit export as files are DEC-42's (SPEC-02 §12.42; T-407),
+  and the CLI's — the operator's v1 surface: `database export` / `database import`
+  (the export is one checkpoint and then the live file set; a restore registers
+  only what opened under SPEC-03 §8), and `audit export` / `audit verify` (the
+  `security` channel's events of a JSON log as JSON Lines, count and digest
+  verified on the way back). The streaming above stays v1.x.
 - Watch bus doubles as the audit feed: every state motion, action, and authorization
   decision is an epoch-ordered event.
 
