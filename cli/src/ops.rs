@@ -137,7 +137,7 @@ pub fn verify(global: &Global, out: &mut Out) -> Result<(), CliError> {
 
 static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn verify_copies(
+pub(crate) fn verify_copies(
     path: &std::path::Path,
     base: &std::path::Path,
     config: &latticedb::config::HostConfig,

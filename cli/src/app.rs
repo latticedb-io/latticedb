@@ -28,6 +28,12 @@ DATABASES (ARCHITECTURE §4)          SUBJECTS (SPEC-02 §12.15)
     database list                         user passwd <name> [--password-stdin]
     database status <key>                 user drop <name> --db <key>
     database drop <key>                   user list
+    database export <key> --to <dir>
+    database import <key> --from <dir>
+
+BACKUP AND AUDIT (SPEC-02 §12.28, §12.42)
+    audit export --log <file>… --to <file>   the security channel's events of a JSON log
+    audit verify <file>                       an audit export: count and digest
 
 WRITES (SPEC-02 §7)                 READS (SPEC-02 §8)
     create-node --graph g --type t         snapshot [--graph g] [--subtree id]
@@ -315,6 +321,7 @@ fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
     let mut stream = Out::new(format);
     let result = match verb.as_str() {
         "database" => database(&global, rest, &mut stream),
+        "audit" => crate::audit::run(rest, &mut stream),
         "user" => crate::user::run(&global, rest, &mut stream),
         "script" => crate::script::run(&global, rest, &mut stream),
         "verify" => {
@@ -394,7 +401,7 @@ fn n(value: u64) -> Value {
 }
 
 fn database(global: &Global, words: &[String], o: &mut Out) -> Result<(), CliError> {
-    const SUBS: &str = "database takes: create <key> | list | drop <key> | status <key> | rebuild-from-snapshot <key> --yes";
+    const SUBS: &str = "database takes: create <key> | list | drop <key> | status <key> | export <key> --to <dir> | import <key> --from <dir> | rebuild-from-snapshot <key> --yes";
     let Some((sub, rest)) = words.split_first() else {
         return Err(CliError::Usage(SUBS.into()));
     };
@@ -478,6 +485,84 @@ fn database(global: &Global, words: &[String], o: &mut Out) -> Result<(), CliErr
                 ),
                 ("quarantined_segments", n(report.quarantined.len() as u64)),
                 ("rebuilt", Value::Bool(true)),
+            ]);
+        }
+        // SPEC-02 §12.28, §12.42 (DEC-42): the backup — one checkpoint, then
+        // a copy of the live file set with its EXPORT; and the restore — the
+        // export verified, copied, opened under SPEC-03 §8, registered, and
+        // replayed twice like `verify`.
+        "export" => {
+            let args =
+                Args::parse(rest, &["to"], &[]).map_err(|e| CliError::Usage(e.to_string()))?;
+            let key = args
+                .one_positional("database key")
+                .map_err(|e| CliError::Usage(e.to_string()))?;
+            let Some(to) = args.flag("to") else {
+                return Err(CliError::Usage(
+                    "`database export` needs --to <dir>: where the export goes".into(),
+                ));
+            };
+            let config = global.config()?;
+            let host = Host::open(global.host()?)?;
+            let (mut kernel, _) =
+                host.open_database(key, kernel_options(&config, monotonic_clock()))?;
+            let report = kernel.export(Path::new(to))?;
+            o.record(&[
+                ("key", s(key)),
+                ("database_id", n(u64::from(report.manifest.database_id))),
+                ("generation", n(report.manifest.generation)),
+                ("snapshot_id", n(report.manifest.snapshot_id)),
+                ("created_lsn", n(report.manifest.created_lsn)),
+                ("files", n(report.manifest.files.len() as u64)),
+                ("bytes", n(report.manifest.bytes())),
+                ("list_crc", s(format!("{:08x}", report.manifest.list_crc()))),
+                ("path", s(report.dir.display().to_string())),
+            ]);
+        }
+        "import" => {
+            let args =
+                Args::parse(rest, &["from"], &[]).map_err(|e| CliError::Usage(e.to_string()))?;
+            let key = args
+                .one_positional("database key")
+                .map_err(|e| CliError::Usage(e.to_string()))?;
+            let Some(from) = args.flag("from") else {
+                return Err(CliError::Usage(
+                    "`database import` needs --from <dir>: the export to restore".into(),
+                ));
+            };
+            let config = global.config()?;
+            let mut host = Host::open(global.host()?)?;
+            let imported = host.import_database(
+                key,
+                Path::new(from),
+                &kernel_options(&config, monotonic_clock()),
+            )?;
+            // Replay identity (SPEC-03 D2) on the restored database — `verify`'s check.
+            let base = std::env::temp_dir().join(format!(
+                "latticedb-import-{}-{}",
+                std::process::id(),
+                imported.database_id
+            ));
+            let checked = crate::ops::verify_copies(&imported.path, &base, &config);
+            let _ = std::fs::remove_dir_all(&base);
+            let (last_lsn, tag) = checked.map_err(|e| match e {
+                    CliError::Failed(reason) => CliError::Failed(format!(
+                        "the database was restored and registered, but two replays of it disagree: {reason}"
+                    )),
+                    other => other,
+                })?;
+            o.record(&[
+                ("key", s(key)),
+                ("database_id", n(u64::from(imported.database_id))),
+                ("generation", n(imported.generation)),
+                ("snapshot_id", n(imported.snapshot_id)),
+                ("created_lsn", n(imported.created_lsn)),
+                ("files", n(imported.files as u64)),
+                ("bytes", n(imported.bytes)),
+                ("last_lsn", n(last_lsn)),
+                ("state", s(tag)),
+                ("path", s(imported.path.display().to_string())),
+                ("verified", Value::Bool(true)),
             ]);
         }
         "status" => {

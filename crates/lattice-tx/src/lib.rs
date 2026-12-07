@@ -38,6 +38,7 @@ pub use kernel::{
     CheckpointReport, Clock, Kernel, KernelLimits, KernelOptions, OpenReport, Standing,
     StandingCheckpoint, WatchEvent,
 };
+pub use lattice_storage::backup::{ExportFile, ExportManifest, ExportReport};
 pub use lattice_storage::journal::TxnLsns;
 pub use lock::SubtreeLockTable;
 pub use metrics::{Metrics, MetricsSnapshot, OpCounters, OpKind, Outcome, ReadKind};

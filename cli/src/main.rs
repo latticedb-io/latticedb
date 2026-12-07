@@ -3,6 +3,7 @@
 //! The textual grammar lives in the library target, golden-tested.
 
 mod app;
+mod audit;
 mod command;
 mod digest;
 mod ops;

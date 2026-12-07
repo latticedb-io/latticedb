@@ -194,6 +194,14 @@ fn segment_path(dir: &Path, no: u32) -> PathBuf {
     dir.join(segment_name(no))
 }
 
+/// The segments a journal directory holds, ascending — what an export
+/// copies and what recovery reads (SPEC-03 §6, §12.42).
+pub fn segments(dir: &Path) -> Result<Vec<u32>, JournalError> {
+    let mut segs = list_segments(dir)?;
+    segs.sort_unstable();
+    Ok(segs)
+}
+
 /// Segment numbers present in `dir` (parsed from the 12-digit convention).
 fn list_segments(dir: &Path) -> Result<Vec<u32>, JournalError> {
     let mut segs = Vec::new();

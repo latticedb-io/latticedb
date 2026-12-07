@@ -30,8 +30,14 @@
 //! - Nothing is adopted silently: a directory with content and no registry
 //!   is not a Host; an existing unregistered directory is reported, never
 //!   registered or replaced.
+//! - A restore from an export (`IMPORT`, SPEC-02 §12.28, §12.42) verifies
+//!   the export whole, copies it, opens the copy once under SPEC-03 §8 and
+//!   registers it only then — a registered database always opens. It takes
+//!   the export's own database id: the database is the one that id was
+//!   issued to.
 
 use lattice_schema::key::Key;
+use lattice_storage::backup;
 use lattice_tx::{Kernel, KernelOptions, OpenReport, TxError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -170,6 +176,28 @@ pub enum HostError {
     Occupied {
         path: PathBuf,
     },
+    /// The export does not verify: not an export, a file of it damaged, or
+    /// files that are not what its `EXPORT` says.
+    Export {
+        source: PathBuf,
+        reason: String,
+    },
+    /// The key is registered, but with another database's id.
+    ImportIdMismatch {
+        key: String,
+        registered: u32,
+        export: u32,
+    },
+    /// Another key holds the export's database id.
+    ImportIdTaken {
+        database_id: u32,
+        key: String,
+    },
+    /// The key's directory is there: a restore never replaces a database.
+    ImportOccupied {
+        key: String,
+        path: PathBuf,
+    },
     /// The database is open in another writer (the kernel's `LOCK`).
     InUse {
         key: String,
@@ -233,6 +261,30 @@ impl fmt::Display for HostError {
             Self::Registry { reason } => {
                 write!(f, "host registry {REGISTRY_FILE} is invalid: {reason}")
             }
+            Self::Export { source, reason } => {
+                write!(f, "export {}: {reason}", source.display())
+            }
+            Self::ImportIdMismatch {
+                key,
+                registered,
+                export,
+            } => write!(
+                f,
+                "database `{key}` is registered with id {registered}; the export is of \
+                 database {export} — restore it under that database's key, or drop `{key}` first"
+            ),
+            Self::ImportIdTaken { database_id, key } => write!(
+                f,
+                "database `{key}` holds id {database_id}; the export is of that database — \
+                 restore it under `{key}`"
+            ),
+            Self::ImportOccupied { key, path } => write!(
+                f,
+                "database `{key}`: {} exists — a restore never replaces a database; remove or \
+                 rename the directory first, and keep it: it may be the only copy of what was \
+                 lost",
+                path.display()
+            ),
             Self::Io { reason } => write!(f, "host i/o: {reason}"),
             Self::Kernel { key, reason } => write!(f, "database `{key}`: {reason}"),
         }
@@ -274,6 +326,22 @@ pub struct DroppedDatabase {
     pub database_id: u32,
 }
 
+/// What one restore from an export did (SPEC-02 §12.28, §12.42).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedDatabase {
+    pub key: String,
+    /// The export's own id — the database is the one it was issued to.
+    pub database_id: u32,
+    /// The database directory, absolute.
+    pub path: PathBuf,
+    /// The export's standing, as its `EXPORT` names it.
+    pub generation: u64,
+    pub snapshot_id: u64,
+    pub created_lsn: u64,
+    pub files: usize,
+    pub bytes: u64,
+}
+
 /// An open Host: its directory and the registry as last read.
 pub struct Host {
     dir: PathBuf,
@@ -294,6 +362,51 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), HostError> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
         File::open(parent).and_then(|d| d.sync_all()).map_err(io)?;
+    }
+    Ok(())
+}
+
+/// Copy a verified export into `path` (which does not exist) and prove the
+/// copy is what its `EXPORT` says: opened once under SPEC-03 §8's rules, it
+/// is the database, generation and snapshot the export names.
+fn restore(
+    export: &Path,
+    verified: &backup::ExportManifest,
+    path: &Path,
+    key: &str,
+    options: &KernelOptions,
+) -> Result<(), HostError> {
+    backup::copy_verified(export, verified, path).map_err(|e| HostError::Export {
+        source: export.to_path_buf(),
+        reason: e.to_string(),
+    })?;
+    let (opened, _) = Kernel::open(path, options.clone()).map_err(|e| HostError::Kernel {
+        key: key.into(),
+        reason: format!("the restored database does not open under SPEC-03 §8: {e}"),
+    })?;
+    let standing = (
+        opened.database_id(),
+        opened.manifest().generation,
+        opened.manifest().snapshot_id,
+    );
+    opened.close().map_err(|e| HostError::Kernel {
+        key: key.into(),
+        reason: format!("the restored database does not close: {e}"),
+    })?;
+    let said = (
+        verified.database_id,
+        verified.generation,
+        verified.snapshot_id,
+    );
+    if standing != said {
+        return Err(HostError::Export {
+            source: export.to_path_buf(),
+            reason: format!(
+                "its files are database {} at generation {}, snapshot {}; its EXPORT says \
+                 database {} at generation {}, snapshot {}",
+                standing.0, standing.1, standing.2, said.0, said.1, said.2
+            ),
+        });
     }
     Ok(())
 }
@@ -518,6 +631,107 @@ impl Host {
             Ok(DroppedDatabase {
                 key: key.into(),
                 database_id,
+            })
+        })
+    }
+
+    /// `IMPORT <key> FROM <export>` — a restore (SPEC-02 §12.28, §12.42):
+    /// the export is verified whole (its `EXPORT`, every file's length and
+    /// CRC32C, nothing unlisted), copied into the Host under `key`, opened
+    /// once under SPEC-03 §8's rules — and registered only then, so a
+    /// registered database always opens. The database keeps the export's
+    /// own id. Refused by name: an export that does not verify; a key
+    /// registered with another id; an id another key holds; a key whose
+    /// directory is there (remove or rename it first — nothing is
+    /// replaced). What this call made, it removes on failure.
+    pub fn import_database(
+        &mut self,
+        key: &str,
+        export: &Path,
+        options: &KernelOptions,
+    ) -> Result<ImportedDatabase, HostError> {
+        Self::check_key(key)?;
+        let export_error = |e: backup::BackupError| HostError::Export {
+            source: export.to_path_buf(),
+            reason: e.to_string(),
+        };
+        let verified = backup::verify_dir(export).map_err(export_error)?;
+        let next = verified
+            .database_id
+            .checked_add(1)
+            .ok_or_else(|| HostError::Export {
+                source: export.to_path_buf(),
+                reason: format!(
+                    "database_id {} leaves no next id for the registry",
+                    verified.database_id
+                ),
+            })?;
+        self.with_lock(|registry, dir| {
+            // The key's registration, if any: the id it must share with the export.
+            let registered = registry.databases.get(key).map(|e| e.database_id);
+            if let Some(registered) = registered
+                && registered != verified.database_id
+            {
+                return Err(HostError::ImportIdMismatch {
+                    key: key.into(),
+                    registered,
+                    export: verified.database_id,
+                });
+            }
+            if let Some((other, _)) = registry.databases.iter().find(|(other, entry)| {
+                other.as_str() != key && entry.database_id == verified.database_id
+            }) {
+                return Err(HostError::ImportIdTaken {
+                    database_id: verified.database_id,
+                    key: other.clone(),
+                });
+            }
+            // A registered key keeps its registered path; a new one takes the key's.
+            let path = match registry.databases.get(key) {
+                Some(entry) => dir.join(&entry.path),
+                None => dir.join(key),
+            };
+            if path.exists() {
+                return Err(HostError::ImportOccupied {
+                    key: key.into(),
+                    path,
+                });
+            }
+            // Copy, then open under SPEC-03 §8 — and be what the EXPORT says.
+            if let Err(e) = restore(export, &verified, &path, key, options) {
+                // Nothing of a failed import stays: the directory was made here.
+                return Err(match fs::remove_dir_all(&path) {
+                    Ok(()) => e,
+                    Err(cleanup) => HostError::Io {
+                        reason: format!(
+                            "{e}; the half-restored directory was left in place: {cleanup}"
+                        ),
+                    },
+                });
+            }
+            // Registered only now: a crash before this line leaves an
+            // UNREGISTERED directory — reported by the next import, never
+            // adopted — but never a registered database that does not open.
+            if registered.is_none() {
+                registry.databases.insert(
+                    key.into(),
+                    DatabaseEntry {
+                        database_id: verified.database_id,
+                        path: PathBuf::from(key),
+                    },
+                );
+            }
+            registry.next_database_id = registry.next_database_id.max(next);
+            write_atomic(&registry_path(dir), registry.to_text()?.as_bytes())?;
+            Ok(ImportedDatabase {
+                key: key.into(),
+                database_id: verified.database_id,
+                path,
+                generation: verified.generation,
+                snapshot_id: verified.snapshot_id,
+                created_lsn: verified.created_lsn,
+                files: verified.files.len(),
+                bytes: verified.bytes(),
             })
         })
     }

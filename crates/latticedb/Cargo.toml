@@ -18,6 +18,7 @@ lattice-tx = { path = "../lattice-tx" }
 lattice-wire = { path = "../lattice-wire" }
 lattice-admin = { path = "../lattice-admin" }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "0.9"
 semver = "1"
 getrandom = "0.4"

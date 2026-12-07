@@ -54,6 +54,7 @@ use lattice_schema::entities::{AttrType, ElemType, NodeType, ScalarType};
 use lattice_schema::key::Key;
 use lattice_schema::opslog;
 use lattice_schema::txn::{OpResult, SchemaOp, SchemaState};
+use lattice_storage::backup::{self, ExportReport};
 use lattice_storage::codecs::{
     CodecChain, ColumnKind, FramePolicy, codec_by_name, default_chain, default_has_frame,
 };
@@ -1034,6 +1035,24 @@ impl Kernel {
     /// Checkpoints the trigger ran, and failed to run, since open.
     pub fn auto_checkpoints(&self) -> (u64, u64) {
         (self.auto_checkpoints, self.checkpoint_failures)
+    }
+
+    /// Export the database into `to` (SPEC-02 §12.28, §12.42 — DEC-42):
+    /// one checkpoint, then a copy of the live file set — the MANIFEST, the
+    /// snapshot with its sidecar, every part, every journal segment — and
+    /// `EXPORT`, their lengths and CRC32Cs. This kernel is the database's
+    /// one writer, so nothing is appended while the copy runs; the journal
+    /// is synced before it starts. A destination that holds anything is
+    /// refused before the checkpoint — a refused export changes nothing —
+    /// and never overwritten.
+    pub fn export(&mut self, to: &Path) -> Result<ExportReport, TxError> {
+        backup::check_destination(to)
+            .map_err(|e| storage(format!("export to {}: {e}", to.display())))?;
+        self.run_checkpoint("export")?;
+        self.journal_since_checkpoint = 0;
+        self.journal.sync()?;
+        backup::export_dir(&self.dir, to)
+            .map_err(|e| storage(format!("export to {}: {e}", to.display())))
     }
 
     /// The automatic checkpoint (SPEC-03 §9.13): after a committed unit, when

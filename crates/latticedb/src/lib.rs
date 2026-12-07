@@ -3,6 +3,8 @@
 //! The lib target exposes the config subsystem for tests and for future
 //! embedders; `main.rs` is the Host binary itself.
 
+/// The audit export (SPEC-02 §12.28, §12.42): the `security` channel as JSON Lines.
+pub mod audit;
 pub mod bundles;
 /// The Host clock over journal time (SPEC-03 §9.12).
 pub mod clock;
