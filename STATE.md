@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-03 · Read this first after any restart, then continue from "Next".
+> Updated: 2026-12-07 · Read this first after any restart, then continue from "Next".
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,6 +10,26 @@
 
 ## Where we are
 
+- **2026-12-07 — resumed after the power-off.** The machine lost power on 2026-12-04 at
+  22:06 (`journalctl --list-boots`: boot -2 ends there) and twice more on the 5th. Nothing
+  of the repository was lost: the last session had ended on the 3rd at 20:59:51 (its last
+  message is the T-401 report), no tracked file is newer than that, HEAD `f230ea3` is
+  `origin/main`, `t401-admin-plane` is on the remote, `git fsck` is clean, all 240 tracked
+  files hash to HEAD, 706 tests green (1m13s). **Lost with `/tmp`:** the mutation runner
+  (`/tmp/opencode/mutate2.py`, `mutsync.sh`, `wait_on.sh` — AGENTS rule 15 names them);
+  it is rebuilt before T-407's mutation run. The session's history was read back from
+  opencode's own store (`~/.local/share/opencode/opencode.db`, read-only) to prove
+  nothing was in flight. **Recovery checklist after any power loss:** `git status`,
+  `git fsck`, `git ls-remote origin` (branch and tags), hash every tracked file against
+  `ls-tree` (stat data survives a crash; content may not), the whole workspace suite.
+- **2026-12-07 — T-407 (the audit export seed): in progress.** Rule-10 re-read done; the
+  plan is in the TASKS.md row (delegated, DEC-42): (a) the backup — `database export`
+  (checkpoint, file set + every segment, an `EXPORT` manifest with CRC32Cs) and
+  `database import` (manifest verified, copied, opened under SPEC-03 §8, replay identity,
+  registered under the export's own id); (b) `latticedb::audit` — the `security`
+  channel's events as JSON Lines with a versioned header (count + SHA-256), reimport
+  verifies both, a secret-named field refuses; `audit export` / `audit verify`. SFT-6.3's
+  retention half stays with ED-16 (T-503, M5).
 - **2026-12-03 — T-401 (the admin plane): `review`, awaiting Supervisor sign-off.** All
   three steps done: (1/3) the kernel's metrics registry (`15fb2ff`, `c362b78`); (2/3) the
   admin listener over mTLS, gRPC `Health` + `Metrics`, `GET /metrics`, WPT-1.2 with
