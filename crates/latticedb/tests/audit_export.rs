@@ -206,6 +206,13 @@ fn a_record_is_the_event_and_never_the_line_s_clutter() {
         sorted.sort();
         assert_eq!(names, sorted, "keys sorted");
     }
+    // The canonical form sorts its own keys whatever the JSON library does;
+    // this build's serde_json iterates a map sorted (no `preserve_order`), so
+    // that is said here once — a build that changes it changes this line.
+    assert_eq!(
+        serde_json::to_string(&serde_json::json!({"b": 1, "a": 2})).expect("serializes"),
+        r#"{"a":2,"b":1}"#
+    );
     // The order of the log's keys is not the export's business.
     let forward = LOG.lines().nth(1).expect("a log line");
     let Value::Object(fields) = serde_json::from_str::<Value>(forward).expect("JSON") else {
@@ -593,6 +600,35 @@ fn a_secret_named_field_refuses_the_export_and_the_import() {
             );
         }
     }
+    // The law's vocabulary, pinned by name (ARCHITECTURE §12.1: passwords,
+    // proofs, verifiers, nonces, session secrets, resume tokens — and the
+    // credentials and keys they are made of).
+    for name in [
+        "password",
+        "passwd",
+        "proof",
+        "verifier",
+        "nonce",
+        "salt",
+        "secret",
+        "session_secret",
+        "resume_token",
+        "token",
+        "pooler_token",
+        "auth_data",
+        "credential",
+        "private_key",
+        "client_key",
+        "stored_key",
+        "server_key",
+    ] {
+        assert!(SECRET_FIELDS.contains(&name), "{name} is the law's");
+    }
+    assert_eq!(
+        SECRET_FIELDS.len(),
+        17,
+        "a name added is a decision (DEC-42)"
+    );
     // A name that is not a secret's: the record is taken, the field kept.
     for (field, kept) in [
         ("\"subject\":\"alice\"", "alice"),

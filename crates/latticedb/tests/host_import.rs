@@ -380,6 +380,8 @@ fn import_refuses_by_name_and_leaves_nothing_behind() {
     assert_eq!(again.database_id, imported.database_id);
     assert_eq!(host.list().len(), 1);
     assert!(host.list()[0].present);
+    // It is the registry's entry, not only this object's.
+    assert_eq!(Host::open(&other).expect("opens again").list(), host.list());
     assert_eq!(host.next_database_id(), 2, "no id was spent");
 
     // The key is registered with another database's id; another key holds
@@ -512,5 +514,27 @@ fn the_export_is_the_one_writer_s_and_a_refused_one_changes_nothing() {
         backup::verify_dir(&again).expect("verifies"),
         report.manifest
     );
+    kernel.close().expect("close");
+}
+
+/// The export's checkpoint is the automatic trigger's new zero, and the
+/// export's standing is what the MANIFEST says the moment it was taken.
+#[test]
+fn the_export_checkpoint_resets_the_trigger() {
+    let origin = populated_host("trigger");
+    let (mut kernel, _) = origin.open_database("pm", options()).expect("open");
+    named(&mut kernel, 2);
+    assert!(
+        kernel.journal_bytes_since_checkpoint() > 0,
+        "the writes are the journal's since the last checkpoint"
+    );
+    let export = test_dir("trigger-export");
+    let report = kernel.export(&export).expect("export");
+    assert_eq!(kernel.journal_bytes_since_checkpoint(), 0);
+    let standing = kernel.manifest();
+    assert_eq!(standing.created_lsn, report.manifest.created_lsn);
+    assert_eq!(standing.generation, report.manifest.generation);
+    // Nothing was appended by the export: the last LSN stands.
+    assert_eq!(kernel.last_lsn(), report.manifest.created_lsn);
     kernel.close().expect("close");
 }

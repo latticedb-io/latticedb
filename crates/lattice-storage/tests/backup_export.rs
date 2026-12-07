@@ -760,3 +760,72 @@ fn sft_6_3_the_sealed_segments_are_present_and_importable() {
     assert_eq!(txns, txns_of(&db), "the exported journal replays the same");
     assert_eq!(txns.last().map(|t| t.0), Some(TXNS));
 }
+
+/// The file list is checked as a list: its order, the paths it may name —
+/// never `EXPORT` itself, never a path that leaves the export — and a
+/// listed file is a file.
+#[test]
+fn the_file_list_is_checked_as_a_list() {
+    let (_, good) = good_export("list");
+    let manifest = verify_dir(&good).expect("the good one verifies");
+    let fresh = |name: &str| {
+        let copy = tmpdir(name);
+        copy_tree(&good, &copy);
+        copy
+    };
+    let count = manifest.files.len();
+
+    // Two lines swapped: every file is still there and whole — the list is not.
+    let export = fresh("swapped");
+    // (Line numbers are one-based: the last file's is the file's last.)
+    let last = rewrite(&export, |lines| {
+        let last = lines.len();
+        lines.swap(last - 1, last - 2);
+        last
+    });
+    assert_eq!(
+        verify_dir(&export),
+        Err(BackupError::Invalid {
+            path: export.join(EXPORT_NAME),
+            line: 0,
+            reason: "the `file` lines are not in strict path order".into()
+        })
+    );
+
+    // The last line is the last file's; its path may not be these.
+    let file = &manifest.files[count - 1];
+    for bad in [
+        "EXPORT",
+        "../etc/passwd",
+        "journal/../MANIFEST",
+        "journal//x.log",
+        "",
+    ] {
+        let export = fresh("bad-path");
+        rewrite(&export, |lines| {
+            lines[last - 1] = format!("file = {} {:08x} {bad}", file.len, file.crc);
+        });
+        assert_eq!(
+            verify_dir(&export),
+            Err(BackupError::Invalid {
+                path: export.join(EXPORT_NAME),
+                line: last,
+                reason: format!("`{bad}` is not a relative file of the export")
+            }),
+            "{bad:?}"
+        );
+    }
+
+    // A directory where a listed file should be.
+    let export = fresh("directory");
+    let segment = export.join("journal").join("000000000001.log");
+    fs::remove_file(&segment).unwrap();
+    fs::create_dir(&segment).unwrap();
+    assert_eq!(
+        verify_dir(&export),
+        Err(BackupError::File {
+            file: "journal/000000000001.log".into(),
+            reason: "not a regular file".into()
+        })
+    );
+}
