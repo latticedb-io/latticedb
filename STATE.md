@@ -22,6 +22,26 @@
   nothing was in flight. **Recovery checklist after any power loss:** `git status`,
   `git fsck`, `git ls-remote origin` (branch and tags), hash every tracked file against
   `ls-tree` (stat data survives a crash; content may not), the whole workspace suite.
+- **2026-12-08 — the external audit kit: `review`** (owner request, the second reading: the DATABASE
+  CLI tool and a working database for an external, black-box audit — no source, no internal tools,
+  no word about the inside). `~/dev/isolated/latticedb-reports/003-2026-12-08-external-audit-kit/`:
+  `latticedb-cli` 0.1.0-alpha.2 (release build), `docker/` (Dockerfile, entrypoint, compose — the
+  database on a volume), `examples/` (schema, tour, the guide's whole sequence with its real
+  output), `tests/` (the 23 tests that drove the tool as a client does: 23 logs, 252 launches
+  with the command line beside the tool's own output), `README.md` — the guide (401 lines, every
+  example run against this build), `SHA256SUMS`. Built by `tools/test-evidence/audit-kit.py` from
+  `tools/test-evidence/kit/`. Checked from the kit alone: 564 files match, the image builds, the
+  guide's commands run, data persists across containers. Only the client's vocabulary appears in
+  its documents (scanned).
+  **The owner's plan, checked with the two binaries and nothing else — T-512, proposed:** the
+  tool cannot connect to a running server (it works on the database directory directly); the
+  server does not start out of the box (`policies.toml`); `--help` cites internal document
+  numbers; a record-typed attribute cannot be declared from the CLI. The kit therefore audits the
+  database embedded in the tool (Docker gives it a persistent directory), not the network surface.
+  **Lessons:** a `pkill -f` pattern killed the tool's shell again (write `[r]elease/latticedb`);
+  a guide's examples must be RUN before they are written down — four of mine were wrong (node ids
+  start at 0; an export restores under its own key only; a list attribute takes `append-*`; a
+  script re-running earlier writes). The kit builder runs the whole sequence and keeps the output.
 - **2026-12-08 — T-509 (test evidence reports): `review`.** Owner request; `docs/TEST-EVIDENCE.md`
   is the reference. `latticedb_tests::evidence` (a passthrough unless `LATTICEDB_EVIDENCE_DIR` is
   set) records one launch as one pair — the test's record and the application's own log; the nine

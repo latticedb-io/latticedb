@@ -104,6 +104,29 @@ process the test drains itself: `evidence::start(&argv, |command| command
 .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn())`, then
 `child.settle(Some(status), &drained)`.
 
+## The external audit kit
+
+A report is internal: its gap notes name tasks and decisions. An external,
+black-box audit gets a kit instead — the tool, and nothing of the inside:
+
+```
+cargo build --release -p latticedb-cli
+python3 tools/test-evidence/audit-kit.py
+```
+
+It writes `~/dev/isolated/latticedb-reports/<NNN>-<date>-external-audit-kit/`:
+the tool as a release binary, `docker/` (the database on a volume), the guide
+(`kit/README.md`, rendered), the guide's examples with the output they gave on
+the build (the builder runs the whole sequence and keeps it), `SHA256SUMS`,
+and `tests/` — only the sets that drove `latticedb-cli` with the commands the
+guide describes (`SETS` in the builder), without their internal READMEs.
+
+Rules of the kit, checked before it is handed over: every example in the guide
+was run on the build; its documents are scanned for the internal vocabulary;
+the Docker path is run from the kit alone. What the kit cannot cover at this
+stage is recorded as TASKS.md T-512 (the tool cannot connect to a running
+server; the server does not start out of the box).
+
 ## What a report does not claim
 
 It is one run. It does not replace three runs under load, the Supervisor's

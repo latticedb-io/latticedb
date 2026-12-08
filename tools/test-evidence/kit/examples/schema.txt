@@ -1,0 +1,11 @@
+# The schema of the guide, section "2. A schema".
+graph create pm "Project management"
+key-type create ordinal dense ordinal
+attr create title string
+attr create amount i64 --monotonicity increasing
+set create task_meta scalar title amount
+model create task_flow finalizing --initial open open running done@success failed@failure
+transition add start --model task_flow --from open --to running --actor human
+transition add complete --model task_flow --from running --to done --actor human
+transition add fail --model task_flow --from running --to failed --actor human
+node-type create project "Project" --model task_flow --key-type ordinal --set task_meta

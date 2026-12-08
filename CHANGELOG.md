@@ -271,6 +271,11 @@ and, where a contract decision is involved, its DEC.
   `latticedb-tests` lib, 4; 14 mutations killed. The command
   `latticedb-evidence` (`run`, `list`, `show`, `pair`, `gaps`, `check`) reads a
   report from a shell — for an audit session.
+- **T-509: the external audit kit** (`tools/test-evidence/audit-kit.py`): the
+  command-line tool as a release binary, the same tool as a Docker image, a
+  guide whose every example is run on the build, and the logs of the tests that
+  drove the tool as a client does. Built for a black-box audit: its documents
+  name nothing of the inside.
 
 
 ### Changed

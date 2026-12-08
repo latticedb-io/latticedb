@@ -1,0 +1,23 @@
+# LatticeDB command-line tool, {{VERSION}}.
+#
+#   docker compose build                                        once
+#   docker compose run --rm latticedb database create demo
+#   docker compose run --rm latticedb --db demo schema apply /work/schema.txt
+#   docker compose run --rm latticedb --db demo script /work/tour.txt
+#
+# The database persists in the volume `latticedb-data`.
+# `docker compose down -v` deletes it.
+services:
+  latticedb:
+    image: latticedb-cli:{{VERSION}}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    volumes:
+      - latticedb-data:/data
+      - ../examples:/work:ro
+    stdin_open: true
+    tty: true
+
+volumes:
+  latticedb-data:

@@ -1,0 +1,8 @@
+# A first database in one session. After `schema apply /work/schema.txt`:
+#   latticedb-cli --host <data> --profile dev --db demo script tour.txt
+create-node --graph pm --type project title="First project"
+create-node --graph pm --type project title="Second project"
+set-attr 1 amount 10
+action 1 start
+read-node 1
+history 1

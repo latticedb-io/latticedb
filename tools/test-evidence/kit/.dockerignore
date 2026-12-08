@@ -1,0 +1,5 @@
+# The build needs the tool and the docker/ folder only.
+tests
+examples
+SHA256SUMS
+README.md
