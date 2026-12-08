@@ -36,6 +36,14 @@
   kept its log, or recorded one correlation attribute; fixed for every real-binary test. Open, as
   **T-510 (proposed)**: the in-process kernel and listener tests emit their log events to no
   subscriber, so they have no application log to pair.
+  **The command (owner request, for the audit session):** `latticedb-evidence` — `~/.local/bin`, installed
+  by `tools/test-evidence/install.sh`, running `tools/test-evidence/cli.py`: `summary`, `run`, `list`,
+  `show`, `pair`, `gaps`, `check`. Report `002-2026-12-08-audit-session-d9c2a54` was produced and
+  checked with it (737 passed, 321 pairs, 0 unpaired, whole). **T-510 and T-511 are described in
+  TASKS.md with their steps** (the owner asked for descriptions, not one-liners): T-510, in-process
+  test logs — one subscriber in place of three private captures, six steps; T-511, a fuzz campaign
+  over the decoders — seven steps. Both wait for the owner's word. `gaps.toml` now quotes what
+  `fuzz/README.md` records (a determinism target adds little; malformed input is the untested law).
   **Lessons of the day — the hard ones.** (1) A test that launches its OWN test binary as a
   product must make a lost-argument launch harmless: under mutant E16 the binary re-ran its tests
   recursively (65 000 processes). A depth counter did not suffice; a `…SELF_TEST_PRODUCT`

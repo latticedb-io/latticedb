@@ -293,6 +293,10 @@ def main():
     gaps.add_argument("--names", action="store_true", help="the sets every note applies to")
     check = commands.add_parser("check", help="is the report whole?")
     check.add_argument("report", nargs="?")
+    # `run` takes run.py's own options: handed over before argparse reads any.
+    if len(sys.argv) > 1 and sys.argv[1] == "run":
+        cmd_run(argparse.Namespace(rest=sys.argv[2:]))
+        return
     args = parser.parse_args()
     if args.command is None:
         cmd_summary(argparse.Namespace(report=None))
