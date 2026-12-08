@@ -192,7 +192,7 @@ database-wide identity; SQ-07 is decided with shard groups in mind.
 | T-514 | **The client library — a new crate, `lattice-client`** (D2): the client half of the wire as a product. Connect over a Unix socket or TCP; the handshake; STARTTLS; authentication by password, certificate or peer credentials; credit and windows; keepalive; NOTICE; CANCEL; RESUME. Typed requests and typed replies; every error a value | ARCHITECTURE §3; SPEC-02 §2–§9, §12.19–§12.24 | WPT-1.1 in its full form — ONE client at three reach distances (library calls, Unix socket, TCP with TLS): the same command semantics and the same journal LSN sequence. The client drives the running server binary over live sockets with no test code between them | T-513 | pending |
 | T-515 | **The wire's completion for what a client needs** (D7, D8): additive frames for `status`, `checkpoint`, `advance-time`, `reindex` and the database lifecycle; the reply fields the embedded tool prints and the wire did not carry | SPEC-02 §7–§8, §12.19–§12.23, §12.44–§12.45 (DEC-44, DEC-45) | the registry golden grows with every number; each new verb is refused without `administer` and answered with it; the tool over the wire prints what it prints in embedded mode, field for field | T-319, T-320, T-402, T-406 | pending |
 | T-516 | **The tool as a network client** (D3): `latticedb-cli` reaches a database by a connection string; every verb over the wire | SPEC-02 §12.16, §12.43; `docs/CLI.md` | the tool's own acceptance — SGT-17.x, SGT-16.3, WPT-7.1, 7.3, 7.4, WPT-8.2 — passes in BOTH modes with identical text and identical JSON | T-514, T-515 | pending |
-| T-517 | **The default manifest generator** (D5): one command writes everything a Host needs to start, and `serve` starts from that and nothing else | SPEC-02 §4, §10, §12.15, §12.26, §12.29 | from an EMPTY directory with the shipped binaries only: generate → start → the listener answers and the tool connects | T-319, T-401, T-402 | pending |
+| T-517 | **The default manifest generator** (D5): one command writes everything a Host needs to start, and `serve` starts from that and nothing else | SPEC-02 §4, §10, §12.15, §12.26, §12.29, §12.46 (DEC-46) | from an EMPTY directory with the shipped binaries only: generate → start → the listener answers and the tool connects | T-319, T-401, T-402 | review (2026-12-08) — rule-10 re-read done (its findings are under *The tasks, step by step*); **DEC-46** (SPEC-02 §12.46), delegated under AGENTS rule 14 — the owner is told in the report. `latticedb init --host <dir> [--profile] [--database] [--subject] [--tcp <ip:port>] [--password-stdin]` writes into an absent or empty directory: `config.toml` (the profile as a file, `dev` by default), the registry and the first database (`demo`), the role `owner` (every scope) granted to the first subject (`admin`) on it, the policy table (SCRAM on UDS; SCRAM under `tls = "require"` on a TCP listener asked for), an empty identity map, the secrets file, and for TCP a self-signed development certificate under `tls/` (`rcgen`; `0.0.0.0`, `::`, multicast and broadcast are refused). Nothing is written before everything is checked; a failure removes what was written and nothing else. `serve --host <dir>` reads `<dir>/config.toml`; a flag overrides it explicitly (`host.config` is logged). **Acceptance:** the real `init`, then the real `serve` with no flag, then the repository's wire client over the real socket — SCRAM as the first subject, a schema txn, a write and a read, on UDS and over STARTTLS; no file written by hand; the tool's own connection is T-516's (the re-read's finding (a)). Tests: `latticedb` init_serve (6), lib init (5), host_registry extended; 769 in the workspace. **27 mutations: 27 killed.** Found: ED-84 (the tool resolves relative paths against the working directory, `serve` against the Host directory — T-516), SQ-78 (a subject name's grammar) |
 | T-518 | **The server as a Docker image — launch, then connect** | ARCHITECTURE §2 | from the kit alone: `docker compose up` starts the server with its data on a volume; the tool connects from ANOTHER container and runs the guide's sequence | T-516, T-517 | pending |
 | T-519 | **The interactive session** (D6): a shell over a connection or a data directory — a session held open, a live `watch`, cursors paged, transactions across lines | SPEC-02 §5, §6, §9 | in the shell: an event pushed by the server prints as it happens; a transaction spans several lines; a cursor is fetched page by page; `.help` lists the commands | T-516 | pending |
 | T-520 | **Scripts run as they are read** (the audit's F5) | SPEC-02 §12.16 | a script piped in prints its output before its input ends; a transaction spans lines; a failure keeps what ran before it | T-316 | pending |
@@ -362,6 +362,26 @@ reads `<dir>/config.toml`; `--profile` and `--config` still override it, explici
 (4) The DEC in SPEC-02 (§12.46): the generated set and its names. (5) Acceptance on the
 binaries: an empty directory → `init` → `serve` → the tool connects — no file written by
 hand. (6) Mutations; ledgers.
+
+*Rule-10 re-read, 2026-12-08 — found before any code; decided by the lead agent under
+AGENTS rule 14 and recorded in DEC-46:* (a) The acceptance's "the tool connects" cannot
+be met by the tool at T-517: its client mode is T-516, which the owner's order places
+after T-513, T-514 and T-515. T-517 proves "the listener answers" with the wire client
+the repository has — the test harness over the real socket, SCRAM as the first subject,
+a schema txn, a write and a read against the real `latticedb serve` binary — and T-516's
+own acceptance ("in BOTH modes") closes the tool's half. (b) R3's set needs a first
+DATABASE: `serve` refuses a registry with nothing present, and a session with no grant
+reads nothing (ACCESS-CONTROL §5.2) — so `init` creates one and, as the trusted host,
+makes the first grant (D8: "the first grants are made through it"): a role holding every
+scope, granted to the first subject on the database. (c) The generated UDS rule
+authenticates by `scram_sha_256`, not `uds_peer`: R3's identity map is empty, so
+`uds_peer` would resolve nobody; a TCP rule, when one is asked for, is `scram_sha_256`
+under `tls = "require"`. (d) A self-signed certificate needs a generator: `rcgen` —
+already in the tree as a dev-dependency for the tests' PKI — becomes a dependency of
+the `latticedb` crate (the alternatives: an external `openssl`, or X.509 built by hand
+over `ring`). (e) `init`'s names, said in its output and in DEC-46: profile `dev`,
+database `demo`, subject `admin`, role `owner`; `--tcp <ip:port>` is how a TCP listener
+is asked for (no port is invented).
 
 **T-513 — the connection string** (R6). (1) DEC-43 in SPEC-02: the two forms, the
 settings, percent-encoding, the refusals. (2) The parser where T-514's crate will hold

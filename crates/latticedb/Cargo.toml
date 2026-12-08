@@ -30,11 +30,13 @@ rustls = { version = "0.23", default-features = false, features = [
     "logging",
     "tls12",
 ] }
+# `rcgen`: the self-signed development certificate `latticedb init` writes
+# (SPEC-02 §12.46) — pure Rust, the generator the tests' PKI already uses.
+rcgen = "0.13"
 
 [dev-dependencies]
 latticedb-tests = { path = "../../tests" }
 lattice-storage = { path = "../lattice-storage" }
-rcgen = "0.13"
 toml = "0.9"
 yaml-rust2 = "0.13.2"
 arrow = { version = "60.2.0", default-features = false, features = ["ipc"] }

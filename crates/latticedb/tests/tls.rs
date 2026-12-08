@@ -888,6 +888,8 @@ fn the_host_serves_tls_from_its_files_and_refuses_what_the_policy_needs() {
         latticedb::host_serve::start(&latticedb::host_serve::ServeCommand {
             host_dir: host_dir.clone(),
             config: config.clone(),
+            config_source: latticedb::host_serve::ConfigSource::Profile("dev".into()),
+            overridden: None,
             databases: vec!["db".into()],
         })
     };

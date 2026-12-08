@@ -296,6 +296,23 @@ and, where a contract decision is involved, its DEC.
   (15), `lattice-tx` kernel_read_path +1 and kernel_authz +1,
   `latticedb` config_wpt10 +3 and logging extended, `lattice-validate`
   rules_r1_r13 +1, `lattice-engine` algebra_sgt10 +1.
+- **T-517: `latticedb init` — the generated Host** (SPEC-02 §12.46 — DEC-46).
+  One command writes everything a Host needs to start into an absent or an
+  empty directory, so `latticedb serve --host <dir>` needs no flag:
+  `config.toml` (the profile as a file — `dev` unless `--profile` names one),
+  the registry and the first database (`demo`, or `--database`), the role
+  `owner` holding every scope and granted to the first subject (`admin`, or
+  `--subject`) on that database, the policy table (SCRAM on the Unix socket;
+  with `--tcp <ip:port>`, SCRAM under `tls = "require"`), an empty identity
+  map, the secrets file with the first subject's verifier, and — asked for
+  with `--tcp` — a self-signed certificate under `tls/` for development, said
+  so in the output. The password is one line of stdin (`--password-stdin`) or
+  typed twice on the tty, never an argument. Nothing is written before
+  everything is checked (a directory that is not empty, a key outside the
+  grammar, `tls` as a database key, an address without a port or one that
+  names every interface, an empty password are refused by name); a failure
+  after that removes what was written and nothing else. `--tcp` invents no
+  port. The admin listener is never generated.
 
 ### Changed
 
@@ -327,6 +344,17 @@ and, where a contract decision is involved, its DEC.
   (`the parent node is of type `project``); what the type requires is the
   hint beside it, once (`CONTAINMENT: type `task` requires parent type
   `project` — `task` is nested under a node of type `task``).
+- **T-517: `latticedb serve --host <dir>` reads `<dir>/config.toml** when
+  neither `--profile` nor `--config` is given (the two flags are now
+  optional); a flag overrides the generated file explicitly, and the log's
+  `host.config` line names the source and what it overrode. A directory
+  without the file names `latticedb init`.
+- **T-517: a Host directory may hold `config.toml` before its registry**: the
+  generated configuration is the Host's own file, not foreign content, so an
+  `init` stopped before the registry leaves a Host that the first
+  `database create` completes.
+- **T-517: `rcgen` is a dependency of the `latticedb` crate** (it was a
+  dev-dependency of the tests' PKI): the development certificate's generator.
 
 ### Fixed
 

@@ -90,6 +90,13 @@ notes = [
   "The file log is proved whole for the TOOL's one-shot commands (eight processes in `f2_the_shipped_example_…`). The Host's own file log after SIGTERM is `host_serve`'s text profile only; a binary-level test of `serve` logging to a file belongs with **T-522**'s release run.",
 ]
 
+[set."latticedb.init_serve"]
+notes = [
+  "The client is the repository's own wire client (the socket tests' harness), not `latticedb-cli`: the tool has no client mode until **T-516**. What the set shows is that the real `latticedb serve`, started from what the real `latticedb init` wrote, answers a SCRAM session of the first subject — a schema txn, a write and a read — over UDS and, with `--tcp`, over STARTTLS.",
+  "The tty password prompt (`password:`, `again:`, echo off) is exercised by no test — the harness has no pty, as for `user_cli`. Every launch uses `--password-stdin`.",
+  "The admin listener is never generated, so nothing here starts it; `admin` does, from files written by hand.",
+]
+
 [set."latticedb-cli.export_import_cli"]
 notes = [
   "**SFT-6.3's retention half is not tested end-to-end.** The export carries the sealed segments and the restore verifies — but the kernel retiring segments at a checkpoint by `audit_retain` needs ED-16's horizon: **T-503** (M5).",

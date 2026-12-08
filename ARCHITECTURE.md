@@ -180,7 +180,18 @@ processes. A database key follows the SPEC-01 §2 key grammar — clients type i
 policy table and HELLO match a database by key). `CREATE DATABASE` creates the
 directory first and registers it second, so a crash can leave an unregistered directory
 (garbage, visible to the operator) but never a registered database that does not exist;
-`DROP DATABASE` unregisters first and removes the directory second. **One writer per
+`DROP DATABASE` unregisters first and removes the directory second.
+
+**The Host's own files (SPEC-02 §12.46, DEC-46).** Beside the registry a Host directory
+holds what the Host needs to serve: `config.toml` (a profile as a file — the config
+`serve` reads when no flag names another), `policies.toml` (the policy table),
+`identity.toml`, `secrets.toml` (the SCRAM verifiers, mode 0600) and, for TCP, `tls/`.
+`latticedb init --host <dir>` writes all of them, the first database and the first
+subject's grant into an empty directory — the registry discipline above is kept by the
+same `CREATE DATABASE` code. `config.toml` alone in a directory is no foreign content: it
+is the Host's own file, and the first `CREATE DATABASE` completes the registry.
+
+**One writer per
 database:** the kernel holds an exclusive advisory lock on `<db_dir>/LOCK` from open to
 close — two writers on one journal would interleave frames with duplicate LSNs, which
 recovery must refuse rather than heal (SPEC-03 §8) — so a second open of the same

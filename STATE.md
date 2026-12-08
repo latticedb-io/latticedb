@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-08 (after T-521) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-08 (after T-517) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,10 +10,46 @@
 
 ## Where we are
 
-- **START HERE: T-521 is done — the next task is T-517**, after the rule-10 re-read its
-  row asks for. The plan is TASKS.md §"The client/server plan (2026-12-08)": **T-521 →
-  T-517 → T-513 → T-514 → T-515 → T-516 → T-520 → T-519 → T-518 → T-522 → T-523**; of it
-  only T-521 is implemented.
+- **START HERE: T-521 and T-517 are done — the next task is T-513** (the connection
+  string, R6 → DEC-43), after the rule-10 re-read its row asks for. The plan is TASKS.md
+  §"The client/server plan (2026-12-08)": **T-521 → T-517 → T-513 → T-514 → T-515 →
+  T-516 → T-520 → T-519 → T-518 → T-522 → T-523**; of it T-521 and T-517 are implemented.
+- **2026-12-08 — T-517 (the default manifest generator): `review`.** DEC-46 (SPEC-02
+  §12.46) is the record, delegated under AGENTS rule 14 — **the owner is told in the
+  report.** `latticedb init --host <dir> [--profile <name>] [--database <key>]
+  [--subject <name>] [--tcp <ip:port>] [--password-stdin]` writes into an absent or an
+  empty directory: `config.toml` (the profile as a file, `dev` by default), the registry
+  and the first database (`demo`), the role `owner` (every scope) granted to the first
+  subject (`admin`) on it, the policy table (SCRAM on UDS; SCRAM under `tls = "require"`
+  with `--tcp`), an empty identity map, the secrets file, and with `--tcp` a self-signed
+  development certificate under `tls/` (`rcgen` moved from a dev-dependency to one).
+  Nothing is written before everything is checked; a failure removes what was written
+  and nothing else. `serve --host <dir>` reads `<dir>/config.toml`; a flag overrides it
+  explicitly (`host.config` is logged). **Acceptance:** the real `init`, the real `serve`
+  with no flag, and the repository's wire client (the socket tests' harness, `include!`d
+  in `init_serve.rs`) over the real socket — SCRAM as the first subject, a schema txn, a
+  write and a read, on UDS and over STARTTLS. **The re-read's finding (a), decided and
+  recorded in TASKS.md:** the row's "the tool connects" is T-516's — the tool has no
+  client mode before it, by the owner's order. **Found, open:** ED-84 — the tool
+  resolves a config's relative paths against the WORKING directory, `serve` against the
+  Host directory (init's output names `--secrets <dir>/secrets.toml` for a second
+  subject; one rule is T-516's); SQ-78 — a subject name's grammar is written nowhere
+  (init takes the key grammar). **For T-516:** `init`'s `to connect` line becomes the
+  connection string; the tool should read `<dir>/config.toml` as `serve` does.
+  Tests: `latticedb` init_serve (6 — all failed before: there was no `init`), lib init
+  (5, among them an in-memory TLS handshake for the certificate's names), host_registry
+  extended; **769 in the workspace, green; fmt and clippy clean.** Mutations: **27 — 27
+  killed, 0 survived, 0 broken** (`tools/mutation/mutants_t517.py`).
+  **Lessons.** (1) A failure's cleanup is tested by holding the process on stdin
+  (`/proc/<pid>/task/<pid>/wchan` says `pipe_wait…`): between `init`'s checks and its
+  first write there is exactly one such window — the password. (2) `Host::open` had to
+  learn the Host's own `config.toml`: init writes the registry first, but a directory
+  may legitimately hold the config alone. (3) The serve binary's log is coloured on a
+  pipe unless `NO_COLOR=1` is set on the child (T-509's lesson again). (4) A hint the
+  product prints must be RUN from another directory before it is written: `init`'s
+  first `to connect` line would have written a second `secrets.toml` into the working
+  directory (ED-84).
+  **Next:** T-513.
 - **2026-12-08 — T-521 (the auditor's defects): `review`.** DEC-47 (SPEC-02 §12.47) is
   the record, delegated under AGENTS rule 14 — **the owner is told in the report.**
   BACKLOG ED-73…ED-79 are closed. F1: `GraphView.vectors` (`count`, `first_k`,
@@ -56,7 +92,7 @@
   (4) A row's `k` is written by the row builder, so a mutant on the k = 0 filter
   (`<= 1`) hid behind it: assert the row LIST, not a set. (5) `Lab`-style fixtures that
   prepend the binary must not be handed an argv that already has it.
-  **Next:** T-517 (`latticedb init`, R3).
+  (T-517 followed — the entry above.)
   **Before the first line of code of a task, read:** that plan section — the order, the
   six decisions R1–R6 made under AGENTS rule 14 (tell the owner in the next report), the
   surveyed facts (do not re-derive them), the steps per task; MANIFEST §10

@@ -2,11 +2,12 @@
 //! owns all listeners; kernel crates run on dedicated OS thread pools (ARCH §8
 //! execution model).
 //!
-//! Surface: `config validate <file>`, `config show <profile>` and `config
-//! autodetect` (SPEC-02 §10 names the verb form; §12.47 `show`), `--smoke
-//! <dir>` / `--verify <dir>` — T-111's M1 exit smoke; `release` — the release
-//! check of `docs/VERSIONING.md` §9, run from the repository root; `serve` —
-//! the Host over its registry (T-319).
+//! Surface: `init --host <dir>` — what a Host needs to start, from an empty
+//! directory (SPEC-02 §12.46); `config validate <file>`, `config show
+//! <profile>` and `config autodetect` (SPEC-02 §10 names the verb form;
+//! §12.47 `show`); `--smoke <dir>` / `--verify <dir>` — T-111's M1 exit
+//! smoke; `release` — the release check of `docs/VERSIONING.md` §9, run from
+//! the repository root; `serve` — the Host over its registry (T-319).
 
 use std::fs;
 use std::path::Path;
@@ -16,6 +17,7 @@ use latticedb::config::autodetect::{DiskClass, HostSpecs, autodetect};
 use latticedb::config::parse_config;
 use latticedb::config::profiles;
 use latticedb::host_serve;
+use latticedb::init;
 use latticedb::release::{self, Stage};
 use latticedb::smoke;
 
@@ -59,6 +61,7 @@ fn main() -> ExitCode {
                 }
             }
         }
+        ["init", rest @ ..] => init_command(rest),
         ["--smoke", dir] => match smoke::run(dir) {
             Ok(summary) => {
                 println!(
@@ -97,7 +100,10 @@ fn main() -> ExitCode {
         },
         _ => {
             println!(
-                "latticedb {} — usage:\n  latticedb config validate <path.toml>   validate a host config (strict)\n  latticedb config show <profile>         print a profile as a TOML file: dev | laptop | server | analytics\n  latticedb config autodetect              print a tuned config for this host\n  latticedb --smoke <dir>                   run the M1 exit-criteria workload twice and verify\n  latticedb --verify <dir>                  re-open a smoke database and verify consistency\n  latticedb serve --host <dir> --profile <name>   the Host: every registered database, the listeners, the journal clock\n  latticedb release [--cut [--push]]        the release check (docs/VERSIONING.md §9): derive the next version, refuse anything else\n      [--stage alpha|beta|rc|stable] [--gates-confirmed] [--verify-tag <v…>]",
+                "latticedb {} — usage:\n  latticedb config validate <path.toml>   validate a host config (strict)\n  latticedb config show <profile>         print a profile as a TOML file: dev | laptop | server | analytics\n  latticedb config autodetect              print a tuned config for this host\n  latticedb init --host <dir>               what a Host needs to start, from an empty directory: config.toml,
+                                            the first database and subject, the auth files (run with --help for its flags)
+  latticedb --smoke <dir>                   run the M1 exit-criteria workload twice and verify\n  latticedb --verify <dir>                  re-open a smoke database and verify consistency\n  latticedb serve --host <dir>               the Host: every registered database, the listeners, the journal clock;
+                                            reads <dir>/config.toml (or --profile <name> | --config <file.toml>)\n  latticedb release [--cut [--push]]        the release check (docs/VERSIONING.md §9): derive the next version, refuse anything else\n      [--stage alpha|beta|rc|stable] [--gates-confirmed] [--verify-tag <v…>]",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
@@ -136,6 +142,39 @@ fn probe_ram_gib() -> u32 {
         }
     }
     1
+}
+
+/// `latticedb init …` — the default manifest generator (SPEC-02 §12.46):
+/// what it wrote, then how to start and to connect.
+fn init_command(args: &[&str]) -> ExitCode {
+    if args == ["--help"] || args == ["-h"] {
+        println!("{}", init::INIT_USAGE);
+        return ExitCode::SUCCESS;
+    }
+    let words: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let command = match init::parse_args(&words) {
+        Ok(command) => command,
+        Err(e) => {
+            eprintln!("init: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let outcome = init::run(&command);
+    // The subject's audit event is still in flight when the log is a file.
+    if let Err(e) = latticedb::logging::flush() {
+        eprintln!("init: logging: {e}");
+        return ExitCode::FAILURE;
+    }
+    match outcome {
+        Ok(initialized) => {
+            print!("{}", initialized.report());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("init: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// `latticedb release …` — the release check, from the repository root

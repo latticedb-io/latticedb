@@ -52,6 +52,11 @@ pub const REGISTRY_FILE: &str = "databases.toml";
 pub const HOST_LOCK_FILE: &str = "HOST.lock";
 /// The registry's write-then-rename temporary; a stale one is garbage.
 pub const REGISTRY_TMP_FILE: &str = "databases.toml.tmp";
+/// The generated configuration (SPEC-02 §12.46, DEC-46): the Host
+/// directory's own file. A directory that holds it and no registry is an
+/// uninitialized Host — `latticedb init` may have been stopped before the
+/// registry, and the first `database create` completes it.
+pub const GENERATED_CONFIG_FILE: &str = "config.toml";
 const REGISTRY_HEADER: &str = "# LatticeDB host registry (ARCHITECTURE §4). Replaced atomically by \
 `latticedb-cli\n# database`; change it with the CLI, never by hand.\n";
 
@@ -413,8 +418,9 @@ fn restore(
 
 impl Host {
     /// Open a Host: load and validate the registry. A directory without a
-    /// registry is an uninitialized Host ONLY when it is absent or empty;
-    /// one with content is refused, never adopted. Opening changes nothing
+    /// registry is an uninitialized Host ONLY when it is absent, empty, or
+    /// holds just its generated `config.toml`; one with other content is
+    /// refused, never adopted. Opening changes nothing
     /// on disk: it takes no lock (it must not leave a lock file in a
     /// directory that is not a Host) and removes nothing — a
     /// `databases.toml.tmp` may belong to a writer mid-rename in another
@@ -435,7 +441,10 @@ impl Host {
                 for entry in fs::read_dir(dir).map_err(io)? {
                     let entry = entry.map_err(io)?;
                     let name = entry.file_name();
-                    if name != REGISTRY_TMP_FILE && name != HOST_LOCK_FILE {
+                    if name != REGISTRY_TMP_FILE
+                        && name != HOST_LOCK_FILE
+                        && name != GENERATED_CONFIG_FILE
+                    {
                         foreign.push(name.to_string_lossy().into_owned());
                     }
                 }

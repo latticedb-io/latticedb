@@ -482,6 +482,18 @@ checkpoint makes a stream seek again.
 
 ## 8a. The wire session — the listener (T-319) [S]
 
+- **[S] The generated Host** (SPEC-02 §12.46 — DEC-46; T-517): `latticedb init --host
+  <dir>` writes into an absent or an empty directory what a Host needs to start —
+  `config.toml` (a profile as a file), the registry and the first database with the
+  role `owner` (every scope) granted to the first subject, the policy table (SCRAM on
+  the UDS listener; SCRAM under `tls = "require"` on a TCP listener that was asked
+  for), an empty identity map, the first subject's verifier, and for TCP a self-signed
+  development certificate under `tls/`. Nothing is written before everything is
+  checked, and a failure removes what was written and nothing else.
+  **[D] `serve --host <dir>` reads `<dir>/config.toml** when no flag names another
+  config; a flag overrides it explicitly and is logged. **[D] The tool still resolves a
+  config's relative paths against its working directory** — `serve` resolves them
+  against the Host directory; one rule is T-516's (ED-84).
 - **[S] `trust` never crosses a wire** (SPEC-02 §4): the UDS method is `uds_peer`
   — the kernel's credentials for the peer (`SO_PEERCRED` on Linux: the
   `(pid, uid, gid)` the spec names as SCM_CREDENTIALS), mapped by the host's

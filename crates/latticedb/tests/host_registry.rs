@@ -486,6 +486,40 @@ fn nothing_is_adopted_silently() {
         "collected under the lock, by the first mutation"
     );
 
+    // T-517 (SPEC-02 §12.46): the generated configuration is the Host
+    // directory's own file — alone it is no foreign content: an `init`
+    // stopped before the registry leaves a Host that the first
+    // `database create` completes. Beside anything else, it still is.
+    let generated = test_dir("generated-config");
+    std::fs::create_dir_all(&generated).expect("dir");
+    std::fs::write(
+        generated.join("config.toml"),
+        "# the generated configuration\n",
+    )
+    .expect("the config");
+    let mut host =
+        Host::open(&generated).expect("a Host: its own configuration is not foreign content");
+    assert!(!host.initialized(), "and not one yet");
+    assert_eq!(
+        host.create_database("pm", &options())
+            .expect("pm")
+            .database_id,
+        1
+    );
+    assert!(
+        generated.join("config.toml").exists(),
+        "opening and creating touch nothing of it"
+    );
+    let both = test_dir("generated-and-foreign");
+    std::fs::create_dir_all(&both).expect("dir");
+    std::fs::write(both.join("config.toml"), "# generated\n").expect("the config");
+    std::fs::write(both.join("notes.txt"), "x").expect("a file");
+    assert_eq!(
+        Host::open(&both).err(),
+        Some(HostError::NotAHost { dir: both.clone() }),
+        "other content is still not adopted"
+    );
+
     let mut host = Host::open(&test_dir("empty")).expect("host");
     std::fs::create_dir_all(host.dir()).expect("dir");
     let unregistered = host.dir().join("loose");

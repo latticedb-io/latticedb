@@ -83,17 +83,12 @@ fn audit(event: &str, subject: &str, path: &Path) {
 }
 
 /// One password: from stdin with `--password-stdin`, else typed twice on
-/// the tty. Nothing is written when they differ.
+/// the tty — read as `latticedb init` reads it, in one place.
 fn new_password(stdin: bool) -> Result<String, CliError> {
-    if stdin {
-        return read_password_stdin();
-    }
-    let first = read_password_tty("password: ")?;
-    let again = read_password_tty("again: ")?;
-    if first != again {
-        return Err(CliError::Usage("the two passwords differ".into()));
-    }
-    Ok(first)
+    latticedb::password::read(stdin).map_err(|e| match e {
+        latticedb::password::PasswordError::Refused(message) => CliError::Usage(message),
+        latticedb::password::PasswordError::Failed(message) => CliError::Internal(message),
+    })
 }
 
 fn create(global: &Global, name: &str, stdin: bool, out: &mut Out) -> Result<(), CliError> {
@@ -208,74 +203,4 @@ fn list(global: &Global, out: &mut Out) -> Result<(), CliError> {
         .collect();
     out.table(&["subject"], &rows);
     Ok(())
-}
-
-fn read_password_stdin() -> Result<String, CliError> {
-    let mut line = String::new();
-    let read = std::io::stdin().read_line(&mut line)?;
-    if read == 0 {
-        return Err(CliError::Usage(
-            "--password-stdin needs a password on stdin".into(),
-        ));
-    }
-    Ok(line.trim_end_matches(['\n', '\r']).to_string())
-}
-
-/// Read a password from the tty with echo off, then restore the terminal —
-/// whatever happens to the read.
-#[cfg(unix)]
-fn read_password_tty(prompt: &str) -> Result<String, CliError> {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::fd::AsRawFd;
-    let mut tty = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .map_err(|e| {
-            CliError::Usage(format!(
-                "no tty for a password prompt ({e}); use --password-stdin"
-            ))
-        })?;
-    let fd = tty.as_raw_fd();
-    // SAFETY: `fd` is an open terminal's descriptor and `term` is a
-    // zero-initialized `termios` of the size `tcgetattr` expects.
-    let mut term: libc::termios = unsafe { std::mem::zeroed() };
-    // SAFETY: as above.
-    if unsafe { libc::tcgetattr(fd, &mut term) } != 0 {
-        return Err(CliError::Usage(
-            "cannot read the terminal mode; use --password-stdin".into(),
-        ));
-    }
-    let mut quiet = term;
-    quiet.c_lflag &= !libc::ECHO;
-    // SAFETY: as above; `quiet` is `term` with ECHO cleared.
-    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) } != 0 {
-        return Err(CliError::Usage(
-            "cannot turn echo off; use --password-stdin".into(),
-        ));
-    }
-    tty.write_all(prompt.as_bytes())?;
-    tty.flush()?;
-    let mut line = String::new();
-    let read = BufReader::new(&mut tty).read_line(&mut line);
-    // SAFETY: restoring the mode that was read from this same descriptor.
-    let restored = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &term) } == 0;
-    let _ = tty.write_all(b"\n");
-    let read = read?;
-    if !restored {
-        return Err(CliError::Internal(
-            "the terminal's echo could not be restored".into(),
-        ));
-    }
-    if read == 0 {
-        return Err(CliError::Usage("no password was given".into()));
-    }
-    Ok(line.trim_end_matches(['\n', '\r']).to_string())
-}
-
-#[cfg(not(unix))]
-fn read_password_tty(_prompt: &str) -> Result<String, CliError> {
-    Err(CliError::Usage(
-        "a password prompt needs a unix tty here; use --password-stdin".into(),
-    ))
 }

@@ -19,8 +19,8 @@ use lattice_wire::tlv::TlvMap;
 use latticedb::config::{HostConfig, profiles::load_profile};
 use latticedb::host::Host;
 use latticedb::host_serve::{
-    HostServeError, SERVE_USAGE, ServeCommand, THREADS_SESSION_CEILING, load_auth_engine,
-    parse_args, start,
+    ConfigSource, HostServeError, SERVE_USAGE, ServeCommand, THREADS_SESSION_CEILING,
+    load_auth_engine, parse_args, start,
 };
 use latticedb::kernel_options::{kernel_options, monotonic_clock};
 use std::io::{Read, Write};
@@ -234,6 +234,8 @@ fn command_for(config: &HostConfig, dir: &Path, databases: &[&str]) -> ServeComm
     ServeCommand {
         host_dir: dir.to_path_buf(),
         config: config.clone(),
+        config_source: ConfigSource::Profile("dev".into()),
+        overridden: None,
         databases: databases.iter().map(|d| d.to_string()).collect(),
     }
 }

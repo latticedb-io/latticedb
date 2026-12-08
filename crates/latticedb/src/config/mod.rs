@@ -456,6 +456,21 @@ fn non_empty(section: &str, key: &str, v: &str) -> Result<(), ConfigError> {
 }
 
 impl HostConfig {
+    /// This configuration as the TOML of a `--config` file: every key, no
+    /// comments, the key order of the type — checked to read back as the
+    /// same configuration before it is given out (SPEC-02 §12.46: nothing
+    /// is defaulted inside a file, so a file must hold all of it).
+    pub fn to_toml(&self) -> Result<String, ConfigError> {
+        let text = toml::to_string(self)
+            .map_err(|e| err(format!("the configuration does not serialize: {e}")))?;
+        if parse_config(&text)? != *self {
+            return Err(err(
+                "the configuration does not read back as itself once serialized",
+            ));
+        }
+        Ok(text)
+    }
+
     /// Strict semantic validation (clamps, powers of two, non-empty paths).
     pub fn validate(&self) -> Result<(), ConfigError> {
         let n = &self.network;

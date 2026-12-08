@@ -36,15 +36,7 @@ fn profile_toml(name: &str) -> Result<&'static str, ConfigError> {
 /// (BACKLOG ED-74). The text is checked to read back as the same
 /// configuration before it is given out.
 pub fn show_profile(name: &str) -> Result<String, ConfigError> {
-    let config = load_profile(name)?;
-    let body = toml::to_string(&config).map_err(|e| ConfigError {
-        message: format!("profile `{name}` does not serialize: {e}"),
-    })?;
-    if parse_config(&body)? != config {
-        return Err(ConfigError {
-            message: format!("profile `{name}` does not read back as itself once serialized"),
-        });
-    }
+    let body = load_profile(name)?.to_toml()?;
     Ok(format!(
         "# latticedb config show {name} — the `{name}` profile as a file (profile set \
          v{PROFILE_VERSION}).\n\
