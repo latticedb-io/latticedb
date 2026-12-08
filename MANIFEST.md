@@ -227,15 +227,23 @@ compliance time-travel (epoch reads + audit).
   behind the library-mode API (write path, recovery), full CLI in library mode, UDS + TCP
   listeners: framing, handshake, pipelining, cancel, keepalive, resume; concurrent
   subtree-locked writers + sequencer; socket-level protocol acceptance.
-- **M4 — External surfaces.** gRPC admin plane + Kotlin SDK + MCP server + REST/WS gateway
-  + SPA read views — protocol clients only, wired after the core is proven. TLS-at-origin,
-  PROXY v2, first-party pooler prototype, Arrow bulk reads.
+- **M4 — The client/server product** (re-cut 2026-12-08, §10). The database reached the
+  way a client reaches any database: a client library for the wire, the full CLI as a
+  client — by a connection string; the same tool embedded, by a data directory — an
+  interactive session, a Host that starts from generated files, the server as an image.
+  With it: the gRPC admin plane, TLS-at-origin, PROXY v2, first-party pooler prototype,
+  Arrow bulk reads. (Until 2026-12-08 this read "External surfaces … protocol clients
+  only", the SDKs included; they are M7's.)
 - **M5 — Hardening.** Kernel completion, audit export, compaction under load, fuzz suite,
   index-module seam validated (ANN/BM25 post-beta).
 - **M6 — Sharding and replication (planned, not scheduled).** Replica sets per shard
   group; sibling segments for long vectors; graph / domain shards; horizontal, vertical
   and subtree-cut sharding. Opens only when scale targets demand it. Design:
   `docs/SHARDING.md`.
+- **M7 — SDKs and gateways** (2026-12-08; after the second external audit of V1). The
+  first SDK for Java/Kotlin, then Rust, Python, Node.js, C++ and others; the MCP server,
+  the REST/WS gateway and the SPA read views follow the first SDK. None starts before V1
+  is complete and the second audit has passed.
 
 ## 9. Open questions
 
@@ -313,6 +321,18 @@ compliance time-travel (epoch reads + audit).
   audit's report. *Why:* found while preparing an external audit — no task ever had "a user
   starts the server and connects" as its acceptance (the server's tests wrote its policy and
   auth files by hand), and a connection string was never specified (TASKS.md T-512).
+- **Client/server re-cut (2026-12-08, owner, after the first external audit):** eight
+  decisions approved with the lead agent's recommendations. D1 — a connection string in a
+  URL form and a `key=value` form; the password never on the tool's command line. D2 — a
+  client crate, `lattice-client`. D3 — the embedded mode stays beside the client mode (one
+  tool, two reach ways). D4 — V1's query surface is the cursor's selection, filters and
+  kernels: "no SQL, no query planner" stands, and a SQL-like concept is the NEXT GRAND
+  STAGE after V1 — a big research first (BACKLOG BL-06). D5 — "default manifest generator"
+  is the command that writes what a Host needs to start. D6 — an interactive session in
+  V1. D7 — additive control frames carry `status`, `checkpoint`, `advance-time`,
+  `reindex`. D8 — the reply fields the wire lacked are added now. The audit's advice to
+  stop widening the schema and data model for a release or two is adopted. The plan is
+  TASKS.md's ("The client/server plan"): T-513…T-523.
 - **Logging (2026-11-28, owner):** structured events (`tracing`), JSON lines by default,
   channel per concern, a `security` audit channel with an `info` floor that the global
   level cannot silence, and a strict no-secrets law. The design — ARCHITECTURE §12.1 —

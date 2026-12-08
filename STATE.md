@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-08 (evening) · Read this first after any restart: the first entry is the owner's waiting instruction.
+> Updated: 2026-12-08 (before the restart) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,18 +10,37 @@
 
 ## Where we are
 
-- **WAITING (owner, 2026-12-08): the external audit's report. Do not touch `~/dev/isolated/`.**
-  Nothing is implemented until the owner opens the discussion of that report; then the next
-  steps are planned together, and only then does implementation start. **Decided by the owner
-  the same day (MANIFEST §10, "Sequence re-cut (2026-12-08)"):** "full CLI" is a full
-  command-line client tool — it connects over the socket or the network, with a connection
-  string — not the embedded tool built so far. Order: the V1 database and its CLI tools
-  complete (a server that starts from the shipped files; the tool that connects; the default
-  manifest generator — SQ-77, an open name) → the second external audit → the first SDK,
-  Java/Kotlin → Rust, Python, Node.js, C++ and others. No SDK before V1 is done.
-  **To re-cut at the planning session** (decision entries, never silently): TASKS.md's Kotlin
-  rows, the "protocol clients only" wording of M4 (MANIFEST §8, ARCHITECTURE §13), and the
-  task itself — T-512 carries the findings and the causes.
+- **START HERE after the restart (owner, 2026-12-08: "pin the state and the memory … start
+  implementation with a clean session").** The first external audit is read; the owner
+  approved decisions D1–D8 with the recommendations; **the plan is TASKS.md §"The
+  client/server plan (2026-12-08)"** — T-513…T-523, in this order: **T-521 → T-517 →
+  T-513 → T-514 → T-515 → T-516 → T-520 → T-519 → T-518 → T-522 → T-523.** None of it is
+  implemented. **Begin with T-521** (the auditor's defects), after the rule-10 re-read its
+  row asks for.
+  **Before the first line of code, read:** that plan section — the order, the six decisions
+  R1–R6 made under AGENTS rule 14 (tell the owner in the next report), the surveyed facts
+  (do not re-derive them), the steps per task; MANIFEST §10 "Client/server re-cut
+  (2026-12-08)"; and the task's own spec refs.
+  **The owner's standing instructions (2026-12-08):** minor decisions are the lead agent's;
+  a major, unobvious or ambiguous one is REPORTED — description, options, recommendation —
+  and waits. No SDK before V1 is complete and the second audit has passed. The SQL-like
+  query surface is a later grand stage, research first (BACKLOG BL-06). `~/dev/isolated/`
+  holds the first audit's kit and report: read, never written.
+  **Tooling, all in the repository:** the evidence `tools/test-evidence/run.py` and its
+  command `latticedb-evidence` (`~/.local/bin`; `tools/test-evidence/install.sh`); the
+  external kit `tools/test-evidence/audit-kit.py` with its templates in `kit/`; the
+  mutation and stress runners `tools/mutation/` (AGENTS rule 15; a `README.md` there;
+  scratch under `/tmp/opencode`). The whole suite: `tools/mutation/stress.sh 1`, detached,
+  then `tools/mutation/wait_on.sh stress 60`.
+  **Lessons that bite** (the 2026-12-07/08 entries below have the stories): `pkill -f` with
+  a plain pattern kills the shell that runs it; an `&&` chain skips its own commit message
+  when an earlier step fails — write the message first, read `git log` after; a test that
+  launches its own test binary needs a product-mode guard, or one mutant makes it a fork
+  bomb; a patch script aimed at rustfmt'd text keeps missing — read, then use the edit
+  tool; a guide's examples are run before they are written down.
+  **Open for the owner, not blocking:** whether M5's hardening precedes the second audit in
+  full; the audit's items 5–6 (point-in-time restore, a crash and performance baseline) are
+  proposals, not scheduled tasks.
 - **2026-12-07 — resumed after the power-off.** The machine lost power on 2026-12-04 at
   22:06 (`journalctl --list-boots`: boot -2 ends there) and twice more on the 5th. Nothing
   of the repository was lost: the last session had ended on the 3rd at 20:59:51 (its last

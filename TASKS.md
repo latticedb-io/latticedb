@@ -2,6 +2,8 @@
 
 > Contract: MANIFEST v0.3 · ARCHITECTURE.md · SPEC-01…04 (all frozen v1.0)
 > Scope: **V1 = single development stage spanning M1–M4** (M5 hardening = Supervisor gates).
+> **Re-cut (owner, 2026-12-08):** the SDKs and gateways are not part of V1 — they follow the
+> second external audit (M7, below). The client/server product is M4 (MANIFEST §8, §10).
 > Every task cites spec sections + test IDs. No task without spec refs; no spec section
 > without tasks. New ideas go to `BACKLOG.md`, never into V1 silently.
 
@@ -112,7 +114,7 @@ corrected 2026-11-28 from the crate manifests and test imports — Supervisor ve
 | T-319 | **Listeners**: UDS + TCP data plane, session manager, Host `serve`; the Host clock loop (`latticedb::clock::JournalClock`, SPEC-03 §9.12); the release command and the tag check of `docs/VERSIONING.md` §9 — the first release with binaries | ARCH §2, §8; SPEC-02 §1–§6; SPEC-03 §9.12; `docs/VERSIONING.md` §4, §6, §9 | WPT-1.1; WPT-2.1, 2.2; WPT-3.2–3.4; WPT-4.1–4.2; WPT-5.3–5.6; WPT-10.1, 10.2; a deadline fires under the served Host clock; the release command refuses a wrong number and a silent golden change | T-301–T-306, T-313, T-314, T-322, SPEC-02 §12.19–12.21 (SQ-04, SQ-05, SQ-30 — decided 2026-12-01) | in progress — **the listener's first slice landed 2026-12-01**: `latticedb::serve` over UDS (+TCP) — HELLO/PARAMS/AUTH/READY, `uds_peer` (`SO_PEERCRED`) and `scram_sha_256` over AUTH frames (`trust` refused on the wire), the session cap, keepalive reclaim, CANCEL's secret, TXN_BEGIN/COMMIT/ROLLBACK, the §7 writes the provisional codec covers, WATCH_SUB/UNSUB with per-subscriber credit-bounded queues (§12.21: `min_epoch` redelivery, kinds filter, `RESUME_EXPIRED` when fallen behind), replies held for credit until WINDOW_UPDATE, a clean shutdown. RESUME across connections (SPEC-02 §12.23: the token between PARAMS and AUTH, evaluated after AUTH; same session id, fresh secret and single-use token, watches rewound to what was sent, an open txn kept, the cap slot kept until the TTL; WPT-5.3, WPT-5.4). The registries reconciled and pinned (SPEC-02 §12.22–§12.23, SQ-32/SQ-64): one watch tag set, one error registry, one inline value codec, `NO_OPEN_TXN 0x031A`, pools reserved at `0x0100+`. §12.21 read exactly: a full window stalls, `Kernel::watch_cache_floor` decides when the subscriber is told. Tests: `latticedb` serve (real sockets, state asserted through the returned kernel), `lattice-wire` registry_golden 5. **The remainder (2026-12-01, in progress):** several databases per Host (`serve_many`, HELLO's key picks one), the kernel's wakeup of an idle connection, the Host clock's call through the kernel thread, `network.listen_uds` / `listen_tcp` / `session_target` in the config and profiles (SPEC-02 §12.26), ED-50 fixed; serve 32, 45 mutations killed. **`latticedb serve` landed (2026-12-01):** the Host process over its registry — every database present on its own kernel thread, the policy table, the secrets file and the identity map from the config's paths, one clock loop per database (SPEC-03 §9.12), SIGINT/SIGTERM; a deadline fires under the served clock and reaches a watch; WPT-5.6 (a silent TCP client reclaimed, its txn rolled back). Tests: `latticedb` host_serve 5, serve 33; 53 mutations killed in all. Status: **review (Supervisor)** for everything the data plane carries without TLS — the TLS- and Arrow-gated IDs of this row (WPT-1.1's TCP+mTLS leg, WPT-3.3–3.4, WPT-4.1 over mTLS, WPT-5.5 under load) close in T-402 and T-406, whose acceptance lists carry the same IDs. Tag `t319-listeners`. Fixed on the way: the SCRAM policy match ignored the TLS state; `state_key_of` of a never-applied node panicked; `read_codes`/`watch_codes` collided with the §7 registry. **Remaining**: the Host `serve` command and clock loop (with the event wakeup, §12.24); WPT-1.1's TCP+mTLS leg, WPT-3.3–3.4, WPT-5.5 (T-402); ED-44–ED-46. The release check landed early (2026-11-30, it waits on nothing): `latticedb release [--cut [--push]] [--verify-tag v…]`, CI job `release-tag`; tests `latticedb` release_check (11, over a temporary git repository; nine mutations killed). The listeners' contract is decided (§12.19–12.21); SQ-32 (where the write/read registries live) is still the owner's |
 | T-320 | **WPT socket-level integration pass** over live connections | SPEC-02 §2–§10 (integration-level tables) | WPT-2.3, 5.1–5.2, 6.1–6.2, 7.1–7.5, 8.1–8.4, 9.1, 9.3, 10.3, 10.6; closes ED-02, ED-12, ED-13 | T-319, T-307–T-309 | review (Supervisor) — 2026-12-01: every ID the data plane reaches without TLS and Arrow runs over live sockets (`latticedb` wpt_sockets 11, the harness shared through `tests/support/harness.rs`): 2.3, 5.1 (1000 pipelined writes = serial replay, bytes identical), 5.2 (pipelined; SPEC-02 §12.30), 5.3/5.4/5.6 (in T-319's serve), 6.2 (isolation and resume; the §6 notice is ED-51), 7.2–7.5, 9.1, 9.3, 10.3, 10.6 (`ServeHandle::reload`). Found and fixed: a watch could lose an event at a page boundary. ED-02, ED-13 closed; ED-12 closed for these IDs; ED-45 measured (0.26 s for 1000 units × 5 subscribers), open for T-508. The TLS- and Arrow-gated IDs — 1.1 (TCP+mTLS), 3.3–3.4, 4.1 over mTLS, 5.5, 6.1, 7.1, 8.1–8.4 — close in T-402 and T-406, whose acceptance lists carry them |
 
-## M4 — external surfaces (protocol clients only) + TLS + pooler
+## M4 — the client/server product (re-cut 2026-12-08) + TLS + pooler + admin plane
 
 > **Sequence (owner, 2026-12-01):** the Rust track first, without breaks — T-402 → T-406 →
 > T-405 → T-401 → T-407, after M3 closes (T-319 remainder, T-320). The Kotlin track
@@ -145,13 +147,8 @@ corrected 2026-11-28 from the crate manifests and test imports — Supervisor ve
 
 | ID | Task | Spec refs | Acceptance | Deps | Status |
 |---|---|---|---|---|---|
-| T-311 | Kotlin SDK core (`sdk-kotlin` repo) | SPEC-02 (client side) | mirrors WPT-2–5 acceptance from JVM | T-301–T-305, T-319 | pending (moved from M3, DEC 2026-11-28; toolchain decided — STATE.md). Client law: SPEC-02 §12.31 — STARTTLS after PARAMS by capability, close if not granted, bind SCRAM under TLS. **2026-12-08 (owner, MANIFEST §10):** starts only after V1 is complete and has passed the second audit; it is the first SDK — Java/Kotlin — followed by Rust, Python, Node.js, C++ and others |
-| T-312 | MCP gateway: 16 tools | SPEC-04 §3–§7 | MCT-3.1–3.3, 4.x, 5.x, 6.1–6.3, 7.1–7.2 | T-308–T-310, T-319 | pending (moved from M3, DEC 2026-11-28) — Kotlin, `gateway-mcp` repo (ARCH §3), after T-311; `schema_read` is the wire read `SCHEMA_READ` (SPEC-02 §12.27) |
 | T-401 | Admin gRPC: health, metrics, SchemaAdmin, storage ops | SPEC-02 §11 | WPT-11.1–11.2, WPT-1.2 | T-308, T-319, T-402 | review (2026-12-03; awaiting Supervisor sign-off) — rule-10 re-read done; the plan is the architect pair's (SQ-35, delegated), drafted in **DEC-41** with the implementation: tonic on the admin listener with mTLS (the owner's choice); `protoc` vendored in the build (SQ-76 — none on the dev machine); the proto's shapes and the metric list as §11 names them; every RPC behind `administer` resolved from the verified client certificate (WPT-11.2); a metrics registry in the kernel (op counters by command kind, committed and refused; LSN and its rate; worklist depth; lock contention; part counts; staging and arena sizes); reads and dry runs only — no data-plane write is exposed. **(1/3) done 2026-12-03:** the kernel's metrics registry (`Kernel::metrics()`, `lattice_tx::MetricsSnapshot`); 5 tests, WPT-11.1's kernel half green. **(2/3) done 2026-12-03:** the admin listener over mTLS (`network.listen_admin`, `resources.admin_threads`; DEC-41), gRPC `Health` + `Metrics.Scrape`, `GET /metrics`, WPT-1.2 (`WRONG_PLANE 0x031B`), the policy's admin rule, the tokio dependency fence; 12 tests, WPT-11.1's Host half green. **(3/3) done 2026-12-03:** `SchemaAdmin` (`PlanSchemaTxn` = the wire's dry run, R11 with the catalog's grant; `ReloadPolicyTable`; `ListSubjects`) and `Storage.TriggerCompaction`, the control actions bound to `administer`, every call logged; 12 admin tests in all — WPT-11.1, WPT-11.2, WPT-1.2 green; 238 mutations killed; 706 tests x3 |
 | T-402 | TLS-at-origin + PROXY v2 live | SPEC-02 §3, §4, §10, §12.20, §12.25, §12.31 | WPT-3.3–3.4 in real TLS setup; WPT-1.1 (TCP+mTLS leg), WPT-4.1, WPT-4.3 live | T-302, T-319 | review (Supervisor) — 2026-12-02: rustls (`ring`) on the listener's blocking sockets, `STARTTLS` after PARAMS granted by capability `STARTTLS(7)`, client certificates verified and optional, `client_cert` by CN then SAN URI, `scram_sha_256_plus` channel binding enforced, PROXY v2 live (`network.proxy_protocol`; the footgun guard peeks and closes). Host keys `auth.tls_cert_file`/`tls_key_file`/`tls_ca_file` (restart-required; a `verify_ca`/`verify_full` rule without the CA keeps the Host from starting). Found and fixed: three TLS stream faults (MODEL §11), the exact `tls_state` match, a PROXY header read as its signature. Tests: `latticedb` tls 13, lib tls 6, config_wpt10 11, `lattice-wire` auth_wpt4 12; 85 mutations killed in all; 589 workspace tests × 3 under contention. DEC-31 (delegated) records four readings; SQ-68 asks the owner to confirm STARTTLS's place |
-| T-408 | **Research: REST/WS and SPA shapes** (SQ-37, owner 2026-12-01) — a paper with options and a recommendation, discussed with the owner before T-403 | SPEC-04 | the owner's decision recorded as a DEC | T-311, T-312 | pending (the Kotlin track) |
-| T-403 | REST/WS gateway (Kotlin) | SPEC-04 shapes over REST | parity tests vs MCP reads | T-312, T-408 | pending |
-| T-404 | SPA read views (minimal) | SPEC-04 §4 shapes | visual + parity vs wire reads | T-403 | pending |
 | T-405 | Pooler sidecar: churn absorption (v1 scope, SPEC-02 §12.28) | ARCH §2, §10; SPEC-02 §12.28, §12.23 | WPT-5 churn variant through pooler: a lost upstream is replaced and the session resumed by its token, the client unaware | T-305, T-319, T-402 | review (Supervisor) — 2026-12-02, the whole of it: **WPT-5.7** (every upstream connection lost at once; the client's connection stays, its request is answered on it, its watch is the Host's, READY carried no credential and PARAMS no STARTTLS), a client coming back by its own token (RESUME and CANCEL translated), a Host that stays away, a client that stops answering (not resumed; one keepalive in flight is), the methods a TLS-terminating pooler cannot carry (refused by name), a 20 000-cell fetch through the pooler, the configuration's refusals by key, and the binary's start, run and clean stop; DEC-39 and `docs/POOLER.md`; 8 + 3 tests, M198–M213 (M207 retired as equivalent). Before that, landed in steps: step 1: TLS streams both ways in `lattice_wire::tls` — the listener's `accept`, the pooler's `connect`, a client's mTLS material — in the crate ARCH §3 gives the pooler to depend on; 5 unit tests, M181; Rust (SQ-06); no cross-subject pooling, no credential in the pooler; identity translation by token is BL-04 (v1.x). SQ-72 DECIDED 2026-12-02 (owner): **(b), BL-04 in v1** — the pooler's fresh upstream connection is authenticated by a method of its own, `pooler_token`, with a Host-issued resumption credential bound to the pooler's TLS certificate (DEC-38); the churn variant is the acceptance test. SQ-75 presented to the owner 2026-12-02: may a rule admit several methods (T-405b if approved) |
 | T-405b | **A policy rule may admit several methods** (SQ-75 — the owner's confirmation 2026-12-02): `method = ["scram_sha_256", "pooler_token"]`; first match unchanged within a method, a one-method rule as before; additive to §4's grammar; the pooler then keeps one address (`upstream.resume_local_address` stays, optional) | SPEC-02 §4, §12.39, §12.40 (DEC-40) | WPT-4.4 extended: two overlapping rules across methods, order deciding; the pooler on one address passes WPT-5.7 | T-405 | review (Supervisor) — 2026-12-02: `PolicyRule::methods` (a list; `admits`, `primary`), `PolicyRule::covers` (the five keys, one place), `resolve_scopes(…, attempted)` — first match within a method, the rest passed over; SCRAM asks for either variant at both steps and at the ceiling lookup; `lattice-pooler`: `resume_local_address` absent means the clients' address, applied where the connection is made. Tests: auth_wpt4 +3 (several methods, order within a method, passed over; the parser's refusals; both SCRAM variants in one rule), pooler +1 (one address, WPT-5.7, the Host's log naming both methods from that address); the existing suites unchanged in their expectations (321); 682 workspace tests green, three runs under 3× contention; 199 mutations killed in a copy of the tree, each by a test that ran (M214–M221 new; M16, M17, M188–M192 re-pointed to where the code moved). DEC-40. Recorded with it, the owner's confirmations of 2026-12-02: SQ-68 (the handshake sketch in §3 corrected, §12.31 (c)) and SQ-69 (§12.32 as written) |
 | T-406 | Arrow payload completion — the live reads over the wire (`DATA_ARROW` for SNAPSHOT / NODE_READ / CURSOR_FETCH, BLOCKERS and HISTORY shapes, `SCHEMA_READ 0x39`), the read tags pinned by DEC | SPEC-02 §2, §8, §12.13, §12.18, §12.27, §12.32; D-10.6 | WPT-8.1–8.4 over live sockets from Rust; the zero-copy JVM read test (WPT-8.3 via SDK) follows with T-311 | T-308, T-319 | review (Supervisor) — 2026-12-02: the read plane over live sockets — `latticedb` reads 15 (WPT-8.1: 40 snapshots under 40×40 concurrent commits, each equal to the kernel's view at its own epoch marker; WPT-8.2 time travel; WPT-8.3: 20 000 cells in four 5 000-row windows, five frames each, one schema, no dup/loss; WPT-8.4 over the wire; WPT-6.1: two frames in flight, one a renewal; WPT-5.5: CANCEL from a control connection, `CANCELLED` ≤ 100 ms, the cursor continuing exactly where it stopped; the §6 notice; the kernels, filters, index kinds and `shared_key`; NODE_READ inline with every value kind; SCHEMA_READ's tables and grant filter; DEC-18's refusals and filters; the refusals) and 5 at the kernel (`lattice-tx` read_plane_kernel). Also carried: `ROW_APPEND`/`CELLS_APPEND` (WPT-7.1's column half) over the completed inline value codec (eleven type bytes, ED-18's enum shape), `NOTICE 0x0E`, `CANCEL`'s `target_request_id 0x0025` and the control connection. DEC-32 (delegated) pins every number and shape; SQ-69 asks the owner to confirm seven readings. Found and fixed on the way: ED-58 (`aux` read as u64), ED-59 (WATCH_SUB's ACK without request_id), ED-60 (a watch on an uncovered subtree was registered), ED-61 (cursors outlived their session), ED-62 (a fetch read ahead and a CANCEL dropped a page). Found and proposed: ED-57 + ED-63 (T-409), ED-46 re-scoped (T-410). 119 mutations killed in all; 623 workspace tests green, three runs under 3× contention |
@@ -190,14 +187,221 @@ database-wide identity; SQ-07 is decided with shard groups in mind.
 | T-509 | **Test evidence reports** (owner request 2026-12-08): every test runs and keeps its log; every launch of a product binary is a pair — the test's record and the application's own log — matched on its time window, its event sequence and its ids; numbered, named sets under `~/dev/isolated/latticedb-reports/`, each with its known gaps | AGENTS rules 2, 3, 15; ARCHITECTURE §12.1; SPEC-02 §12.16; `docs/TEST-EVIDENCE.md` | every test target runs — each test alone in its own process, and the whole suite as CI runs it; 0 unpaired pairs or each explained; a secrets scan of every saved log; a README with gaps per set | T-316, T-319, T-407 | review (2026-12-08) — `latticedb_tests::evidence` records one launch as one pair (a `test.jsonl` line, `app/<step>.stderr.log`, the answers) and is a passthrough unless `LATTICEDB_EVIDENCE_DIR` is set; the nine test files that spawn `latticedb-cli`, `latticedb` or `lattice-pooler` go through them. `tools/test-evidence/run.py` + `gaps.toml` run every test alone, keep the gates' logs, check each pair on three attributes, scan for secret shapes and write numbered, named sets with their gaps. **Compliance findings — the tests did not meet the goal before:** no test that launched the product kept its log or recorded one correlation attribute (every spawn helper threw stderr away or filtered it; one sent it to `/dev/null`) — fixed. **Recorded, not fixed (T-510):** the in-process kernel and listener tests emit their log events to no subscriber, so they have no application log to pair. Report `001-2026-12-08-full-suite-3d8daf6`: 737 tests, all passed (alone and as CI runs them), 108 sets, 321 pairs, 0 unpaired, 90 id checks with 0 mismatches, no secret shape in any log. Tests: `latticedb-tests` lib 4 (the recorder launches the test binary as a product, four ways). 14 mutations killed. **The command** `latticedb-evidence` (`~/.local/bin`, which runs `tools/test-evidence/cli.py`): `summary`, `run`, `list`, `show`, `pair`, `gaps`, `check` — so an audit session reads a report from a shell. **The external audit kit** (the owner's second reading: the database tool and a working database for a black-box audit): `tools/test-evidence/audit-kit.py` builds `~/dev/isolated/latticedb-reports/<NNN>-<date>-external-audit-kit/` — the tool as a release binary, the same tool as a Docker image (the database on a volume), the guide with its examples and their real output on the build, and the 23 tests that drove the tool as a client does (252 launches, each with its command line beside the tool's own output); its documents carry the client's vocabulary only. Checked from the kit alone: 564 files match the checksums, the image builds, the guide's commands run, data persists across containers. What it cannot audit is T-512's |
 | T-510 | **In-process test logs** — the application's own log for every test that runs the database inside the test process, paired with that test the way the real-binary tests are. It is the report's largest gap: 77 integration sets have no application log. *Design.* One subscriber per test process is the law (`tracing::subscriber::set_global_default`, once). Today three test binaries install a private global capture and ignore a failed install — `lattice-tx` `tests/common` (`install_capture_subscriber`, read by kernel_indices and kernel_recovery), `latticedb` `tests/tls.rs` and `tests/admin.rs` — so a blanket evidence subscriber would leave those tests reading nothing. T-510 replaces the three with ONE subscriber in `latticedb_tests::evidence`: the registry, a file layer (JSON Lines in the Host's own line shape, ARCHITECTURE §12.1, plus the thread name — libtest names a test's thread after the test, and that is the correlation attribute), and a reloadable capture layer the three sites read through. The runner then slices the process log by thread into `evidence/<test>/process.jsonl` beside a synthesized record (the test's window) and pairs it like any launch: time window, event sequence (`kernel.opened` with its `database_id`…), ids. *Steps.* (1) the subscriber in `latticedb_tests::evidence` — `install_process_log`: idempotent; the file only when `LATTICEDB_EVIDENCE_DIR` is set, the capture slot always — with its own test. (2) Convert the three capture sites to it; kernel_indices, kernel_recovery, tls and admin keep their assertions unchanged. (3) Call it from the fixtures every in-process database test goes through: `lattice-tx` `tests/common` (`kernel`, `reopen`), `latticedb` `tests/support/harness.rs` (`database`, `start`), the pooler's and the Host's in-process fixtures. (4) The runner: slice by thread, synthesize the record, match, and report "in-process sets without an application log" as a number that must reach the two by design (`logging` and `audit_export` install `latticedb::logging::init` themselves). (5) A report run: the 77 sets gain pairs, 0 unpaired, no secret shape — the `security` channel's lines are among those captured, so the no-secrets law gets its widest test. (6) Mutations, ledgers, docs. *Risk:* an event emitted before the fixture installs the subscriber is lost — the install goes at the top of each fixture, and the report shows each test's first event | ARCHITECTURE §12.1; SPEC-02 §12.8 (kernel crates stay runtime-free; the subscriber is test-only); `docs/TEST-EVIDENCE.md` | every integration set that opens a database in-process records an application log per test and a pair; the four converted capture tests read the same lines as before; `logging` and `audit_export` still install their own; a report counts the in-process sets without a log at exactly the two by design; no secret shape in any captured line | T-509 | proposed with this plan (2026-12-08) — for the architect pair to schedule; about one session |
 | T-511 | **Fuzz campaign — coverage-guided fuzzing of every decoder** (proposed 2026-12-08, on the owner's question). *What it is:* a fuzzer (libFuzzer through cargo-fuzz) mutates bytes, measures which code they reach, keeps the inputs that reach new code and runs for hours; a panic, an abort or a hang stops the run with the input that caused it, and that input becomes a regression test. The seeded oracles are not that: they build VALID logs from a seed and compare two runs, and never hand a decoder damaged or hostile bytes. `fuzz/README.md` records that a determinism target "adds little to a two-run comparison" — true — and that `fuzz_targets/` would be created at T-208; it was not. What nothing tests today is the law "refuse, never guess" on malformed input (SPEC-03 §8; AGENTS "Rust rules"). *Targets:* the journal frame reader (SPEC-03 §6), the part reader and its codecs (§4–§5), the snapshot (§3), the machine sidecar (§9.12b), the MANIFEST (§2); on the wire the frame, the TLV map, the inline value codec, the Arrow payload and the schema op-log (SPEC-02 §2, §6, §8). *Steps.* (1) Prerequisites: the nightly toolchain and `cargo-fuzz` — neither on the dev machine; the CI job installs them. (2) `cargo fuzz init` in `fuzz/`, one target per decoder; each must return `Ok` or a typed error for any bytes — never panic. (3) Seeds from the fixtures the existing tests already build. (4) A local pass of ten minutes per target and triage of the first findings — each a defect entry and a regression test in the owning crate. (5) A CI job (`fuzz-smoke`: minutes per target) on every pull request, a longer one nightly. (6) Re-read the three spec rows that say "fuzz" (SFT-1.1, SFT-5.1, SFT-7.1) and record in `fuzz/README.md` which of them a campaign satisfies and which stays with the oracles. (7) Ledgers. *Not in it:* fuzzing the kernel's determinism — the README's judgment stands unless the owner overrules it | SPEC-03 §1, §2–§6, §8, §9.12b; SPEC-02 §2, §6, §8; `fuzz/README.md`; AGENTS "Rust rules" | every decoder target runs its budget with no panic, abort or hang; every finding is a regression test; the CI job is green; the README says what runs and what does not | T-208, T-502 (the oracles it seeds from) | proposed with this plan (2026-12-08) — the owner's call: schedule in M5, or decline |
-| T-512 | **Black-box readiness of the client/server surface** (proposed 2026-12-08, on the owner's plan for an external audit "as with PostgreSQL"). *What an auditor cannot do today — found by running the two release binaries with nothing else:* (1) `latticedb-cli` has no network option. It works on the database directory directly, so it cannot connect to a running `latticedb serve`; the only client of the wire protocol is the Rust test harness inside the repository, and the first real client is the Kotlin SDK (T-311, not started). (2) `latticedb serve --host <dir> --profile dev` refuses to start without `policies.toml` and the other auth files, and no shipped command creates them. (3) `latticedb-cli --help` cites internal document numbers to an end user ("SPEC-02 §12.16", "SPEC-01 §16–§17"). (4) No attribute can be declared with a record type from the CLI, though `record create` is accepted and `--help` lists a record as a value. *Steps.* (a) Decide the client: a wire mode for `latticedb-cli` (`--connect <socket|address>`, the wire crate the test harness already speaks, made a product surface) — or the Kotlin SDK first. (b) An out-of-the-box `serve`: a command, or a documented minimal set, that creates the policy table and the auth files (`user create` already writes the secrets file). (c) `--help` without internal references. (d) Record-typed attributes: declarable from the CLI, or `--help` saying plainly they are not available. (e) The kit rebuilt with a server image and a client that connects: the guide's "Run it in Docker" becomes launch-and-connect. | SPEC-02 §4, §11, §12.15–§12.16, §12.26; SPEC-01 §16 | an auditor with no source starts the server from the kit's image, connects the tool from another container, and runs the guide's sequence over the connection; `serve` starts from the kit's files alone; `--help` names no internal document | T-319, T-402; T-311 if the SDK is the client  *Why it happened (2026-12-08, on the owner's question):* (i) the client over the network was always the Kotlin SDK (T-311), sequenced after the Rust track on 2026-12-01 — the server half was built and proven by a client that lives only in the repository's tests (`tests/support/harness.rs`), and nothing flagged that this leaves no client a person can use until the SDK exists; (ii) no task ever had "a user starts the server and connects" as its acceptance — T-319's tests wrote `policies.toml` and the auth files by hand, so the server passed every test while being unstartable from the shipped tool, and no re-read (T-401, T-407) caught it; (iii) a connection string — how a client names an endpoint, a database, its credentials and TLS — was never specified: the wire carries each of them (HELLO's database key, AUTH, STARTTLS; `network.listen_uds` / `listen_tcp`), SQ-40 listed the SDK's calls and no connection object, and the contract nowhere defines one (the first occurrence of the words is this row). The plan listed the mechanisms; it never listed what a user can do with them. | DECIDED by the owner 2026-12-08 (MANIFEST §10, "Sequence re-cut (2026-12-08)") — the tool is the full CLI: a client that connects (a connection string), and a server that starts from the shipped files; all of it before any SDK. The plan is drawn at the session that follows the first audit's report; not started |
+| T-512 | **Black-box readiness of the client/server surface** (proposed 2026-12-08, on the owner's plan for an external audit "as with PostgreSQL"). *What an auditor cannot do today — found by running the two release binaries with nothing else:* (1) `latticedb-cli` has no network option. It works on the database directory directly, so it cannot connect to a running `latticedb serve`; the only client of the wire protocol is the Rust test harness inside the repository, and the first real client is the Kotlin SDK (T-311, not started). (2) `latticedb serve --host <dir> --profile dev` refuses to start without `policies.toml` and the other auth files, and no shipped command creates them. (3) `latticedb-cli --help` cites internal document numbers to an end user ("SPEC-02 §12.16", "SPEC-01 §16–§17"). (4) No attribute can be declared with a record type from the CLI, though `record create` is accepted and `--help` lists a record as a value. *Steps.* (a) Decide the client: a wire mode for `latticedb-cli` (`--connect <socket|address>`, the wire crate the test harness already speaks, made a product surface) — or the Kotlin SDK first. (b) An out-of-the-box `serve`: a command, or a documented minimal set, that creates the policy table and the auth files (`user create` already writes the secrets file). (c) `--help` without internal references. (d) Record-typed attributes: declarable from the CLI, or `--help` saying plainly they are not available. (e) The kit rebuilt with a server image and a client that connects: the guide's "Run it in Docker" becomes launch-and-connect. | SPEC-02 §4, §11, §12.15–§12.16, §12.26; SPEC-01 §16 | an auditor with no source starts the server from the kit's image, connects the tool from another container, and runs the guide's sequence over the connection; `serve` starts from the kit's files alone; `--help` names no internal document | T-319, T-402; T-311 if the SDK is the client  *Why it happened (2026-12-08, on the owner's question):* (i) the client over the network was always the Kotlin SDK (T-311), sequenced after the Rust track on 2026-12-01 — the server half was built and proven by a client that lives only in the repository's tests (`tests/support/harness.rs`), and nothing flagged that this leaves no client a person can use until the SDK exists; (ii) no task ever had "a user starts the server and connects" as its acceptance — T-319's tests wrote `policies.toml` and the auth files by hand, so the server passed every test while being unstartable from the shipped tool, and no re-read (T-401, T-407) caught it; (iii) a connection string — how a client names an endpoint, a database, its credentials and TLS — was never specified: the wire carries each of them (HELLO's database key, AUTH, STARTTLS; `network.listen_uds` / `listen_tcp`), SQ-40 listed the SDK's calls and no connection object, and the contract nowhere defines one (the first occurrence of the words is this row). The plan listed the mechanisms; it never listed what a user can do with them. | DECIDED by the owner 2026-12-08 (MANIFEST §10, "Sequence re-cut (2026-12-08)") — the tool is the full CLI: a client that connects (a connection string), and a server that starts from the shipped files; all of it before any SDK. SPLIT (2026-12-08) into T-513…T-523 by the approved plan — see "The client/server plan" below |
+| T-513 | **The connection string** (D1): a URL form and a `key=value` form, as PostgreSQL's; a password never on the tool's command line | SPEC-02 §1, §3–§4, §10, §12.43 (DEC-43) | every component and every refusal by name; a string round-trips to the same settings and back; the tool refuses a password typed on its command line and says where it goes instead | — (lands in the crate T-514 creates; may be written first) | pending |
+| T-514 | **The client library — a new crate, `lattice-client`** (D2): the client half of the wire as a product. Connect over a Unix socket or TCP; the handshake; STARTTLS; authentication by password, certificate or peer credentials; credit and windows; keepalive; NOTICE; CANCEL; RESUME. Typed requests and typed replies; every error a value | ARCHITECTURE §3; SPEC-02 §2–§9, §12.19–§12.24 | WPT-1.1 in its full form — ONE client at three reach distances (library calls, Unix socket, TCP with TLS): the same command semantics and the same journal LSN sequence. The client drives the running server binary over live sockets with no test code between them | T-513 | pending |
+| T-515 | **The wire's completion for what a client needs** (D7, D8): additive frames for `status`, `checkpoint`, `advance-time`, `reindex` and the database lifecycle; the reply fields the embedded tool prints and the wire did not carry | SPEC-02 §7–§8, §12.19–§12.23, §12.44–§12.45 (DEC-44, DEC-45) | the registry golden grows with every number; each new verb is refused without `administer` and answered with it; the tool over the wire prints what it prints in embedded mode, field for field | T-319, T-320, T-402, T-406 | pending |
+| T-516 | **The tool as a network client** (D3): `latticedb-cli` reaches a database by a connection string; every verb over the wire | SPEC-02 §12.16, §12.43; `docs/CLI.md` | the tool's own acceptance — SGT-17.x, SGT-16.3, WPT-7.1, 7.3, 7.4, WPT-8.2 — passes in BOTH modes with identical text and identical JSON | T-514, T-515 | pending |
+| T-517 | **The default manifest generator** (D5): one command writes everything a Host needs to start, and `serve` starts from that and nothing else | SPEC-02 §4, §10, §12.15, §12.26, §12.29 | from an EMPTY directory with the shipped binaries only: generate → start → the listener answers and the tool connects | T-319, T-401, T-402 | pending |
+| T-518 | **The server as a Docker image — launch, then connect** | ARCHITECTURE §2 | from the kit alone: `docker compose up` starts the server with its data on a volume; the tool connects from ANOTHER container and runs the guide's sequence | T-516, T-517 | pending |
+| T-519 | **The interactive session** (D6): a shell over a connection or a data directory — a session held open, a live `watch`, cursors paged, transactions across lines | SPEC-02 §5, §6, §9 | in the shell: an event pushed by the server prints as it happens; a transaction spans several lines; a cursor is fetched page by page; `.help` lists the commands | T-516 | pending |
+| T-520 | **Scripts run as they are read** (the audit's F5) | SPEC-02 §12.16 | a script piped in prints its output before its input ends; a transaction spans lines; a failure keeps what ran before it | T-316 | pending |
+| T-521 | **The auditor's defects**: F1 (a snapshot hides a vector's cells), F2 (`--config` cannot be produced), F3 (`--guard` and a predicate's commas), F4 (the embedded mode's trust, said plainly), F6 (retention, documented), F7 (a code printed twice) | SPEC-02 §10, §12.16; SPEC-01 §19 DEC-13; AGENTS "Rust rules" | each with a test that failed before the fix | — | pending |
+| T-522 | **Evidence to match the product**: the release binaries, all four profiles, `--config`, and the client/server acceptance of T-512 | AGENTS rules 2, 3, 15; `docs/TEST-EVIDENCE.md` | a report run from RELEASE binaries (the audit's point: the evidence documented a debug build); 0 unpaired pairs; among them the server binary and the tool connecting to it | T-516 … T-521 | pending |
+| T-523 | **The second audit kit — launch and connect** | — | checked from the kit alone: the server starts from the image, the tool connects from another container, the guide's sequence runs end to end | T-518, T-522 | pending |
 
 ---
+
+
+## M7 — SDKs and gateways (after the second audit of V1; MANIFEST §8, §10 — 2026-12-08)
+
+> **Order (owner, 2026-12-08):** V1 complete (M1–M4; whether all of M5's gates precede the audit
+> is the owner's to confirm) → the second external audit →
+> the FIRST SDK, Java/Kotlin (T-311) → Rust (T-706) → Python (T-707) → Node.js (T-708) → C++
+> (T-709) → others. The MCP server, the REST/WS gateway and the SPA read views follow the first
+> SDK. **No SDK starts before V1 is complete and the second audit has passed.** Every SDK
+> connects by the one connection string (SPEC-02 §12.43, DEC-43 — TASKS.md T-513) and is built
+> on the client library's design (`lattice-client`, T-514). These rows were M4's until the
+> re-cut; their scope is unchanged.
+
+| ID | Task | Spec refs | Acceptance | Deps | Status |
+|---|---|---|---|---|---|
+| T-311 | Kotlin SDK core (`sdk-kotlin` repo) | SPEC-02 (client side) | mirrors WPT-2–5 acceptance from JVM | T-301–T-305, T-319 | pending (moved from M3, DEC 2026-11-28; toolchain decided — STATE.md). Client law: SPEC-02 §12.31 — STARTTLS after PARAMS by capability, close if not granted, bind SCRAM under TLS. **2026-12-08 (owner, MANIFEST §10):** starts only after V1 is complete and has passed the second audit; it is the first SDK — Java/Kotlin — followed by Rust, Python, Node.js, C++ and others |
+| T-312 | MCP gateway: 16 tools | SPEC-04 §3–§7 | MCT-3.1–3.3, 4.x, 5.x, 6.1–6.3, 7.1–7.2 | T-308–T-310, T-319 | pending (moved from M3, DEC 2026-11-28) — Kotlin, `gateway-mcp` repo (ARCH §3), after T-311; `schema_read` is the wire read `SCHEMA_READ` (SPEC-02 §12.27) |
+| T-408 | **Research: REST/WS and SPA shapes** (SQ-37, owner 2026-12-01) — a paper with options and a recommendation, discussed with the owner before T-403 | SPEC-04 | the owner's decision recorded as a DEC | T-311, T-312 | pending (the Kotlin track) |
+| T-403 | REST/WS gateway (Kotlin) | SPEC-04 shapes over REST | parity tests vs MCP reads | T-312, T-408 | pending |
+| T-404 | SPA read views (minimal) | SPEC-04 §4 shapes | visual + parity vs wire reads | T-403 | pending |
+| T-706 | Rust SDK — the second SDK | SPEC-02 (client side); §12.43 | mirrors the tool's acceptance from Rust; `lattice-client` is its core | T-311, T-514, T-523 | pending — after the second audit and the first SDK |
+| T-707 | Python SDK | SPEC-02 (client side); §12.43 | mirrors the first SDK's acceptance from Python | T-706 | pending |
+| T-708 | Node.js SDK | SPEC-02 (client side); §12.43 | mirrors the first SDK's acceptance from JavaScript | T-707 | pending |
+| T-709 | C++ SDK | SPEC-02 (client side); §12.43 | mirrors the first SDK's acceptance from C++ | T-708 | pending |
+| T-710 | Further SDKs | SPEC-02 (client side); §12.43 | proposed when a platform is named | T-709 | pending |
+
+## The client/server plan (2026-12-08) — read before T-513…T-523
+
+> Decided by the owner on 2026-12-08, after the first external audit (MANIFEST §10,
+> "Sequence re-cut (2026-12-08)"): "full CLI" is a client tool, and decisions D1–D8 were
+> approved with the lead agent's recommendations. Nothing here widens the schema or the
+> data model — the audit's advice and the owner's agreement: a SQL-like query surface is
+> a later grand stage, research first (BACKLOG BL-06). The audit's report is the
+> auditor's file in `~/dev/isolated/latticedb-reports/003-…-external-audit-kit/AUDIT-REPORT.md`
+> (not copied into the repository); its findings F1–F8 are BACKLOG ED-73…ED-80.
+
+**Order.** Each task on its own: the rule-10 re-read → the plan in its row → implement →
+tests that failed before → mutations → ledgers → commit → push.
+
+    T-521 → T-517 → T-513 → T-514 → T-515 → T-516 → T-520 → T-519 → T-518 → T-522 → T-523
+
+*Why:* T-521 first — small, independent, and it exercises the whole toolchain in a fresh
+session. T-517 next — the server starts from shipped files, which every later "connect"
+test needs. Then the client (T-513, T-514) and the wire (T-515), which meet in the tool
+(T-516); the session work (T-520, T-519); the image (T-518); the evidence and the kit.
+*Size, roughly, in sessions:* T-521 1 · T-517 1 · T-513 under 1 · T-514 2–3 · T-515 1–2 ·
+T-516 2–3 · T-520 under 1 · T-519 1–2 · T-518 1 · T-522 1 · T-523 under 1.
+
+**After this plan:** M5's gates (hardening, Supervisor), then the second external audit
+(T-523 is its kit), and only after it passes the first SDK — M7, above. Whether M5
+precedes the second audit in full is the owner's to confirm; it is not decided here.
+
+### Decisions made under AGENTS rule 14 — the owner is told in the next report
+
+- **R1 — the database lifecycle goes over the wire** (inside D7's "a few additive control
+  frames"): `database list`, `status`, `create`, `drop` by an authenticated session whose
+  rule grants `administer`; a database created while the Host runs is served at once (this
+  closes ED-52's live-registry half). Without it a client that has connected cannot create
+  a database, as a client of any server database can.
+- **R2 — who may run the operator verbs over the wire.** `status`: any authenticated
+  session. `checkpoint`, `advance-time`, `reindex` and R1's verbs: `administer` in the
+  session's ceiling, as the admin plane's two control actions ask (DEC-41).
+- **R3 — the generator's shape.** `latticedb init --host <dir> [--profile <name>]`: writes
+  into the directory a materialized configuration (`config.toml` — the profile as a file,
+  so nothing is defaulted silently), the registry, the policy table with one rule per
+  enabled listener, an empty identity map, the first subject (password from the tty or
+  stdin, never an argument), and — for development, said so in its output — a self-signed
+  certificate and key when a TCP listener is asked for; then prints how to start and how
+  to connect. `latticedb serve --host <dir>` then needs no profile: it reads the file the
+  operator generated. Production brings its own certificate.
+- **R4 — a guard's predicate stays a rule key** (F3). The audit tried
+  `predicate=attr_cmp(amount,gte,5)`; an inline predicate on a command line would be a
+  schema definition inline (P3). What changes: `--help` says "a rule's key", and the
+  refusal of a call names the way out (`rule create`).
+- **R5 — how the tool is addressed.** One tool, two reach ways, chosen by its flags:
+  `--host <dir>` is the embedded mode (library mode, SPEC-02 §1); `--connect "<string>"`
+  or the environment variable `LATTICEDB_URL` is the client mode. Given both: a usage
+  error naming the two.
+- **R6 — the connection string's content** (D1's shape, to be pinned verbatim in DEC-43):
+  `latticedb://[user@][host][:port][/database][?key=value…]` and
+  `key=value [key=value…]` (`host`, `port`, `dbname`, `user`, `tls`, `tls_ca`, `tls_cert`,
+  `tls_key`, `connect_timeout_ms`). A Unix socket is `host=<socket path>` (the URL form
+  then has no authority) — PostgreSQL's own way. No default port (no number is invented).
+  `tls` is `disable`, `require`, `verify_ca` or `verify_full` — no `prefer`: a silent
+  fallback is a silent default (SPEC-02 §10). The library accepts a `password` setting;
+  the TOOL never takes it from its command line — a prompt, `LATTICEDB_PASSWORD`, or a
+  password file — and refuses the string that carries one.
+
+### Facts the survey established (2026-12-08) — do not re-derive
+
+- **The only client of the wire is test code:** `crates/latticedb/tests/support/harness.rs`
+  (1 910 lines; `include!`d by seven test files). Its generic client half is about 990
+  lines: `Conn` (387–692: Unix socket / TCP / TLS, framing, timeouts), `Session` (732–988:
+  HELLO → PARAMS → AUTH → READY; `request`; credit), the reads (`Answer`, `fetch`,
+  `open_column`: 1517–1604), `ScramClient` (1169–1235), RESUME (1294–1385), STARTTLS
+  (529–569). Test-only in it: hard-coded fixtures, `expect`/`panic` on every path, a
+  deterministic nonce (`test_nonce`), the server name `"localhost"`, credit constants
+  (64 frames, 1 MiB), no CANCEL method, no correlation of `request_id`, about 70 tags
+  re-declared instead of `control::tags`.
+- **`lattice-wire` holds the SERVER's half:** decoders for commands (`CommandDispatch`,
+  commands.rs:146–516) and reads (`decode_read`, reads.rs:451), encoders for replies.
+  Client-usable today: `Frame::encode`, `TlvMap`, `Capabilities`,
+  `client_check_capabilities`, `schema::encode_ops` and `decode_results` (`PlanRow`),
+  `TlsStream::connect` (TCP) and `ClientMaterial::client_config`, the `crypto` primitives.
+  **To write:** a `Command` → (frame type, TLV) encoder; a `Read` → TLV encoder; typed
+  decoders for ERROR (→ `KernelError`), the ACK's fields, NODE_READ, BLOCKERS, HISTORY,
+  SCHEMA_READ; Arrow batches → rows; a SCRAM CLIENT with an entropy nonce (the crate has
+  the server only); a PEM loader for client material; WATCH_SUB's encoder and EVENT's
+  decoder. No type in the crate represents a connection.
+- **The tool calls the engine in-process:** `cli/src/session.rs` (`Session { global,
+  kernel, window }`); every data verb parses its values against the in-process catalog
+  (`session.catalog()`, `value::parse(literal, &ty, catalog)`). A typed catalog decoded
+  from SCHEMA_READ is therefore a prerequisite of the client mode.
+- **What the wire cannot carry today:** `advance-time` (no frame); `watch --since` (the
+  wire is WATCH_SUB and pushed EVENT); `checkpoint` (the admin plane's gRPC only);
+  `reindex`, `status` (no frames); `schema bundle install|list` (typed schema state);
+  `schema dump` (SCHEMA_READ is carried as Arrow, with no decoder). **Reply fields the
+  embedded tool prints and the wire lacks:** the append ACK's `first_k` and `count`; the
+  action ACK's `from`, `spawned`, `cancelled` (and the server forces `payload` to none);
+  a snapshot's node `epoch` and scalar `lsn`; `read-node`'s `epoch`; a cursor cell's
+  `lsn`. **File-based by design, not over the wire:** `verify`, export/import,
+  `rebuild-from-snapshot`, `user *` (out of band), `audit *`.
+- **What `serve` needs to start:** `databases.toml` with one present database;
+  `policies.toml` (`[[rules]]` with `listener`, `database`, `subject`, `source`, `tls`,
+  `method`, `scope` — a hand-rolled LINE parser: no inline comments, no multi-line lists;
+  written by NO command); `identity.toml` (may be empty; written by no command); optional
+  `secrets.toml` (`user create` writes it) and TLS PEM files. On success it prints one
+  line: `latticedb {version} serving {keys} on {socket} (SIGINT or SIGTERM stops it)`.
+- **The configuration has no defaults by design** (SPEC-02 §10): all 66 keys are required
+  of `--config`. `HostConfig` serializes: `toml::to_string(&load_profile(name)?)` is a
+  profile dump that no command prints. A missing parent table is reported in its child's
+  section (`annotate` / `section_at` in `config/mod.rs:69-90`).
+- **Evidence and release:** the tests reach the binaries through `CARGO_BIN_EXE_*`, so
+  `cargo test --release` exercises the release builds; `tools/test-evidence/run.py` does
+  not have a `--release` yet.
+
+### The tasks, step by step
+
+**T-521 — the auditor's defects** (BACKLOG ED-73…ED-79). F1: a text `snapshot` says how
+many cells a vector attribute holds (`cli/src/read.rs:124-199` prints `view.scalars`, the
+cells at `k = 0` only). F2: a command prints a profile as TOML (`HostConfig` serializes);
+an example configuration ships in the repository; a missing section is reported as that
+section (`config/mod.rs:69-90`); `--help` names the way to a valid file. F3: R4. F4:
+`--help` and `docs/CLI.md` say plainly that the embedded mode trusts the operating-system
+user — `--subject` attributes, it does not authenticate — and that authentication and
+grants act on network sessions. F6: the guide documents time travel's bound (the oldest
+readable epoch is the retained one). F7: the code is printed once (`lattice-validate`
+`rules.rs:268,273` puts `NOT_MONOTONE:` into the reason; `cli/src/app.rs:114` prints
+`code: detail`).
+
+**T-517 — the default manifest generator** (R3). (1) Re-read SPEC-02 §4 (the policy
+table), §10, §12.15, §12.26, §12.29. (2) `latticedb init`: the files of R3; every
+refusal by name (a directory that is not empty; a key outside the grammar). (3) `serve`
+reads `<dir>/config.toml`; `--profile` and `--config` still override it, explicitly.
+(4) The DEC in SPEC-02 (§12.46): the generated set and its names. (5) Acceptance on the
+binaries: an empty directory → `init` → `serve` → the tool connects — no file written by
+hand. (6) Mutations; ledgers.
+
+**T-513 — the connection string** (R6). (1) DEC-43 in SPEC-02: the two forms, the
+settings, percent-encoding, the refusals. (2) The parser where T-514's crate will hold
+it (the crate may be created here with the parser as its first module). (3) Tests: every
+setting; the round trip; every malformed string refused by name; a string with a password
+refused BY THE TOOL.
+
+**T-514 — `lattice-client`.** (1) ARCHITECTURE §3 gains the crate (the diagram line is
+there, marked T-514); the workspace's layout fence (`tests/tests/skeleton.rs`) lists it;
+the dependency fence (`async_free_kernel`) covers it. (2) Move the harness's generic
+half: `Conn`, `Session`, the reads, the SCRAM client, RESUME, STARTTLS — every `expect`
+becomes an error of the crate's own type. (3) Write what is missing (the list above).
+(4) The harness then USES the crate (the tests keep their assertions; the duplicated
+client code goes). (5) WPT-1.1 in its full form: one client, library calls, Unix socket,
+TCP with TLS — the same replies and the same LSN sequence. (6) The server binary driven
+by the crate, no test server in process. (7) Mutations; ledgers.
+
+**T-515 — the wire's completion** (R1, R2, D8). (1) Re-read the registry law (SPEC-02
+§12.19, §12.22–§12.23): numbers are assigned there, never guessed. (2) DEC-44: the
+control frames and who may send them. (3) DEC-45: the reply fields, additive tags. (4)
+The server's arms; the client's encoders and decoders. (5) The registry golden grows with
+every number. (6) A session without `administer` is refused by name; with it, answered;
+the refusals are journaled as the other authorization decisions are. (7) ED-52 closes.
+
+**T-516 — the tool as a client** (R5). (1) The typed catalog from SCHEMA_READ, so values
+parse as they do in embedded mode. (2) A `Backend` the command modules talk to — the
+embedded one is today's code; the client one goes through `lattice-client`. (3) Every
+verb; the same text and the same JSON. (4) The acceptance runs twice: `--host <dir>` and
+`--connect`. (5) The verbs that stay local say so when used in client mode (a usage
+error naming the way: the server's files).
+
+**T-520, T-519 — the session work.** `script -` executes line by line as input arrives.
+The shell: a session held open; a live `watch`; `fetch`; `txn` across lines; `.help`.
+Line editing: a small dependency or none — decided in T-519 and recorded.
+
+**T-518, T-522, T-523 — the product as a client sees it.** A server image (the server
+binary, the tool, an entry point that runs `init` on an empty volume and then `serve`)
+and a compose file with the data on a volume. `run.py --release`. The kit builder makes
+the launch-and-connect kit. Every example run before it is written down.
 
 ## Traceability checklists
 
 - SPEC-01: SGT-1…17 → T-102–T-104, T-112, T-201–T-209, T-313, T-317, T-318, T-312
-- SPEC-02: WPT-1…11 → T-301–T-309, T-313, T-314, T-319, T-320, T-401–T-402, T-311–T-312
+- SPEC-02: WPT-1…11 → T-301–T-309, T-313, T-314, T-319, T-320, T-401–T-402, T-311–T-312; WPT-1.1 in its full form → T-514; the tool's acceptance in both modes → T-516
 - SPEC-03: SFT-1…8 → T-105–T-110, T-208, T-313, T-501–T-502, T-506; T-407 (SFT-6.3, the export's half)
 - SPEC-04: MCT-1…8 → T-312, T-403–T-404, T-505
 

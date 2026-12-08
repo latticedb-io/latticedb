@@ -116,7 +116,10 @@ latticedb/                    (github.com/latticedb-io/latticedb)
 │   ├── lattice-pooler/       the sidecar: v1's churn absorber (SPEC-02 §12.28, §12.38 —
 │   │                         one upstream connection a client, resumed by the host-issued
 │   │                         credential; `docs/POOLER.md`).       depends: wire
-│   │                                                              depends: wire
+│   ├── lattice-client/      the CLIENT of the wire: connect, handshake, STARTTLS,
+│   │                         authentication, credit, typed requests and replies, the
+│   │                         connection string.  (2026-12-08; created by T-514.)
+│   │                                                              depends: wire, tx
 │   └── latticedb/            the Host binary: assembly + config.  depends: all
 ├── cli/                      latticedb-cli
 ├── fuzz/                     determinism oracle + replay fuzz (M5, seeded in M2; the
@@ -405,8 +408,9 @@ rotated files, size-based rotation, and OpenTelemetry export are post-v1 (ED-31)
 | M1 | `core`, `storage`, `schema` (compiler skeleton), config subsystem (profiles + autodetect skeleton), `latticedb` bin skeleton, CLI | CLI smoke: build graph, write cells, restart, verify replay; config strict-validation test green |
 | M2 | `engine` (algebra, FSMs, timers, worklist), `validate` (R1–R13), dry-run API | determinism fuzz green; algebra property tests green |
 | M3 | kernel assembly (`tx` write path over the durable journal, `latticedb` library-mode API, kernel read path, secondary indices), full CLI (library mode), kernel semantics completion, `wire` (UDS+TCP full), concurrent writers + sequencer | full CLI drives every command class on a real database with restart/replay identity; every kernel-level SGT ID tested through the assembled kernel; pipelined sessions; subtree-locked parallel writes; every integration-level WPT green over live connections |
-| M4 | external surfaces, protocol clients only: `admin`, Kotlin SDK, MCP gateway, REST/WS gateway, SPA read views, TLS-at-origin, PROXY v2, pooler, Arrow payloads | gateway matrix demo; MCP tool demo; pooler identity translation live |
+| M4 | the client/server product (re-cut 2026-12-08): `lattice-client` (the wire's client half), the full CLI as a client and embedded, an interactive session, a Host that starts from generated files, the server as an image; with it `admin`, TLS-at-origin, PROXY v2, pooler, Arrow payloads | a user with the shipped files only starts the server and connects the tool to it (T-517, T-518); WPT-1.1 in its full form — one client at three reach distances (T-514); the tool's acceptance passes in both modes with identical output (T-516); the launch-and-connect kit checked from the kit alone (T-523) |
 | M5 | hardening: compaction under load, audit export, fuzz expansion, index-module seam | load + fuzz gates; seam documented for ANN/BM25 (post-beta) |
+| M7 (after the second audit) | SDKs — Java/Kotlin first, then Rust, Python, Node.js, C++ and others — and the gateways built on the first (MCP, REST/WS, SPA) | each SDK mirrors the tool's acceptance from its platform; none starts before V1 is complete and the second external audit has passed |
 | M6 (planned) | sharding and replication: replica sets per shard group, segment chains, graph/domain/horizontal/vertical/subtree sharding — `docs/SHARDING.md` | opens only when scale targets (BACKLOG SQ-43) demand it |
 
 Sharding (M6, planned) has its own design outline in `docs/SHARDING.md` — phases,

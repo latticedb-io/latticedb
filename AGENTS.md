@@ -135,9 +135,14 @@ v1, no multi-master distribution, no manual state management. Full list: MANIFES
     are done, the time elapsed, the time remaining (an estimate from the average so
     far). The wait for it is polled in short slices that print that line, so the
     owner sees movement and can stop at any point without losing the run. The
-    mutation runner works in a copy of the tree (`/tmp/opencode/mutsync.sh`, then
-    run in `/tmp/opencode/mutcopy` with `CARGO_TARGET_DIR=/tmp/opencode/mut-target`)
-    and writes `/tmp/opencode/mutate.status`;
-    `/tmp/opencode/wait_on.sh <mutate|stress> <slice-seconds>` shows it. The `timeout`
-    on such a run is a cap of last resort against a hanging mutant, never the plan.
+    mutation runner works in a copy of the tree (`tools/mutation/mutsync.sh`, then
+    `tools/mutation/mutate2.py` run against `/tmp/opencode/mutcopy` with
+    `CARGO_TARGET_DIR=/tmp/opencode/mut-target`) and writes
+    `/tmp/opencode/mutate.status`; `tools/mutation/wait_on.sh <mutate|stress>
+    <slice-seconds>` shows it, and `tools/mutation/stress.sh <runs>` runs the whole
+    suite N times the same way. The scripts live in the repository since 2026-12-08 —
+    the copies in `/tmp` died with the power-off (BACKLOG ED-71); only their scratch
+    (the copy, the build directory, the status files) is under `/tmp/opencode`. The
+    `timeout` on such a run is a cap of last resort against a hanging mutant, never
+    the plan.
 
