@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-08 · Read this first after any restart, then continue from "Next".
+> Updated: 2026-12-08 (evening) · Read this first after any restart: the first entry is the owner's waiting instruction.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,6 +10,18 @@
 
 ## Where we are
 
+- **WAITING (owner, 2026-12-08): the external audit's report. Do not touch `~/dev/isolated/`.**
+  Nothing is implemented until the owner opens the discussion of that report; then the next
+  steps are planned together, and only then does implementation start. **Decided by the owner
+  the same day (MANIFEST §10, "Sequence re-cut (2026-12-08)"):** "full CLI" is a full
+  command-line client tool — it connects over the socket or the network, with a connection
+  string — not the embedded tool built so far. Order: the V1 database and its CLI tools
+  complete (a server that starts from the shipped files; the tool that connects; the default
+  manifest generator — SQ-77, an open name) → the second external audit → the first SDK,
+  Java/Kotlin → Rust, Python, Node.js, C++ and others. No SDK before V1 is done.
+  **To re-cut at the planning session** (decision entries, never silently): TASKS.md's Kotlin
+  rows, the "protocol clients only" wording of M4 (MANIFEST §8, ARCHITECTURE §13), and the
+  task itself — T-512 carries the findings and the causes.
 - **2026-12-07 — resumed after the power-off.** The machine lost power on 2026-12-04 at
   22:06 (`journalctl --list-boots`: boot -2 ends there) and twice more on the 5th. Nothing
   of the repository was lost: the last session had ended on the 3rd at 20:59:51 (its last

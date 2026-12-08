@@ -298,6 +298,21 @@ compliance time-travel (epoch reads + audit).
   under the sequencer, no CLI — and library mode is a first-class reach distance
   (SPEC-02 §1, WPT-1.1), so the CLI proves the very command semantics the wire later
   carries. Surfaces stay designed-in from day one (P12); only the build order changes.
+- **Sequence re-cut (2026-12-08, owner):** "full CLI" means a full command-line **client**
+  tool — it connects to a running database over the socket or the network, the way a client
+  of any database does — not a tool embedded in the database's files. The CLI built under
+  the 2026-11-28 wording works on the database directory directly: that is library mode,
+  still a first-class reach distance (SPEC-02 §1), and it is not the full CLI. **Order:**
+  the V1 database and its CLI tools are completed first — everything a user needs to start
+  a server from the shipped files and to connect to it, a connection string included, and
+  a default manifest generator (BACKLOG SQ-77) — and **no SDK is started before that is
+  done.** Then a second external audit of the finished product; **only after it passes**
+  the first SDK is begun — Java/Kotlin — then Rust, Python, Node.js, C++ and the rest. The
+  rows that contradict this (TASKS.md's Kotlin track, the "protocol clients" wording of M4
+  in §8 and ARCHITECTURE §13) are re-cut at the planning session that follows the first
+  audit's report. *Why:* found while preparing an external audit — no task ever had "a user
+  starts the server and connects" as its acceptance (the server's tests wrote its policy and
+  auth files by hand), and a connection string was never specified (TASKS.md T-512).
 - **Logging (2026-11-28, owner):** structured events (`tracing`), JSON lines by default,
   channel per concern, a `security` audit channel with an `info` floor that the global
   level cannot silence, and a strict no-secrets law. The design — ARCHITECTURE §12.1 —
