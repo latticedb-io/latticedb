@@ -72,6 +72,7 @@ no ANN/BM25 in core, no multi-master distribution. Full list: `MANIFEST.md` §4.
 | [`docs/SHARDING.md`](docs/SHARDING.md) | Sharding and replication (M6, planned): proposals, prior art, phases, readiness seams |
 | [`docs/MODEL.md`](docs/MODEL.md) | The one reading of the contract — every statement labelled stated / derived / open; required reading before any task |
 | [`docs/CLI.md`](docs/CLI.md) | `latticedb-cli`: addressing, every command, the host config and a file of one's own, values, output, exit statuses, the textual grammar |
+| [`docs/INSTALLATION.md`](docs/INSTALLATION.md) | Where LatticeDB lives on a file system — install, configure, run (a proposal: FHS, XDG, what PostgreSQL and the others do; decisions pending) |
 | [`examples/audit-log.toml`](examples/audit-log.toml) | An annotated host configuration: the `dev` profile with its log as JSON in a file — the start of a `--config` file |
 | [`docs/VERSIONING.md`](docs/VERSIONING.md) | Versioning and releases: stages (alpha → beta → rc → 1.0), what each version axis promises, the 1.0 gates |
 | [`CHANGELOG.md`](CHANGELOG.md) | What changed, per release |

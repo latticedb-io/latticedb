@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-08 (after T-517) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-08 (after SQ-78; SQ-79 waits for the owner) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,10 +10,31 @@
 
 ## Where we are
 
-- **START HERE: T-521 and T-517 are done — the next task is T-513** (the connection
-  string, R6 → DEC-43), after the rule-10 re-read its row asks for. The plan is TASKS.md
-  §"The client/server plan (2026-12-08)": **T-521 → T-517 → T-513 → T-514 → T-515 →
-  T-516 → T-520 → T-519 → T-518 → T-522 → T-523**; of it T-521 and T-517 are implemented.
+- **START HERE: SQ-79 WAITS FOR THE OWNER — nothing is implemented until D1–D8 are
+  decided.** `docs/INSTALLATION.md` is the research and the proposal (the file system
+  layout: install → configure → run, by FHS 3.0 / UAPI.9 / XDG, against PostgreSQL,
+  MariaDB, ClickHouse, Redis); its §7 holds decisions D1–D8, all recommended yes. The
+  owner's word on ED-84 (2026-12-08): an application meets the FHS and has a lifecycle;
+  we were redefining it ad hoc — "we are working on the model software". **Once decided:
+  T-517 is REWORKED first** (the system layout `/etc/latticedb`, `/var/lib/latticedb`,
+  `/run/latticedb`, the user layout, the portable one; `config.toml` names its data
+  directory; one rule for relative paths; the search order), then T-513 (the connection
+  string, R6 → DEC-43, taking D8's default socket). The plan is TASKS.md §"The
+  client/server plan (2026-12-08)": **T-521 → T-517 → [SQ-79: T-517 reworked] → T-513 →
+  T-514 → T-515 → T-516 → T-520 → T-519 → T-518 → T-522 → T-523**; of it T-521 and T-517
+  (first form) are implemented.
+- **2026-12-08 — SQ-78 → DEC-48 (a subject's name is a key): done.** The owner's decision
+  ("of course we need it for each subject … based on already defined common rules and
+  principals"): the SPEC-01 §2 key grammar for every subject, no new rule. SPEC-02
+  §12.48 is the record. Enforced where a name is born: `user create|passwd|drop` and
+  `--subject` (usage error, before any file is touched), `init` (already), the secrets
+  file's writer and parser (`lattice-wire`, by name), the identity map (by table and
+  value), the kernel's `GRANT`/`REVOKE` (`INVALID_KEY`, nothing planned). **BREAKING for
+  an alpha secrets file** holding a subject outside the grammar. Tests: `lattice-wire`
+  secrets_file (the quoted-names test became `a_subject_s_name_is_a_key`),
+  `lattice-tx` kernel_authz +1, `latticedb` config_wpt10 extended, `latticedb-cli`
+  user_cli +1. **ED-84 is superseded by SQ-79**: its two rules were the symptom of one
+  directory holding everything.
 - **2026-12-08 — T-517 (the default manifest generator): `review`.** DEC-46 (SPEC-02
   §12.46) is the record, delegated under AGENTS rule 14 — **the owner is told in the
   report.** `latticedb init --host <dir> [--profile <name>] [--database <key>]
