@@ -443,10 +443,23 @@ mod tests {
     const CHILD: &str = "LATTICEDB_EVIDENCE_SELF_TEST";
     /// The child that runs WITHOUT a directory.
     const PLAIN: &str = "LATTICEDB_EVIDENCE_SELF_TEST_PLAIN";
+    /// Set on every launch of this test binary as a product. The test binary
+    /// is the "product" here: a launch that lost its `--list` would run these
+    /// tests again, and again — in product mode every test returns at once,
+    /// so that run ends instead of multiplying (a depth counter did not
+    /// suffice: the plain child's launch was not counted).
+    const PRODUCT: &str = "LATTICEDB_EVIDENCE_SELF_TEST_PRODUCT";
+
+    fn product() -> bool {
+        std::env::var_os(PRODUCT).is_some()
+    }
     const CASE: &str = "evidence::tests::a_launch_is_recorded_as_a_pair";
 
     #[test]
     fn the_calendar_is_the_gregorian_one() {
+        if product() {
+            return;
+        }
         assert_eq!(civil(0), (1970, 1, 1));
         assert_eq!(civil(19), (1970, 1, 20));
         assert_eq!(civil(11_016), (2000, 2, 29), "a leap day");
@@ -455,6 +468,9 @@ mod tests {
 
     #[test]
     fn the_clock_is_rfc3339_in_utc() {
+        if product() {
+            return;
+        }
         // 2026-12-08T09:30:05Z is 1_796_722_205 seconds after the epoch.
         let time = UNIX_EPOCH + std::time::Duration::new(1_796_722_205, 123_456_789);
         assert_eq!(rfc3339(time), "2026-12-08T09:30:05.123456789Z");
@@ -467,6 +483,9 @@ mod tests {
     /// even when a report run gave this process one.
     #[test]
     fn without_a_directory_nothing_is_recorded() {
+        if product() {
+            return;
+        }
         if std::env::var_os(PLAIN).is_none() {
             let exe = std::env::current_exe().expect("the test binary");
             let child = Command::new(&exe)
@@ -494,7 +513,9 @@ mod tests {
         let exe = std::env::current_exe().expect("the test binary");
         let exe_str = exe.to_str().expect("utf8");
         let output = output(&[exe_str, "--list"], |command| {
-            command.stdin(Stdio::null()).output()
+            // The command is the test's own: nothing was added to it.
+            assert_eq!(color_of(command), None, "no NO_COLOR when not recording");
+            command.env(PRODUCT, "1").stdin(Stdio::null()).output()
         })
         .expect("it runs");
         assert!(output.status.success());
@@ -511,7 +532,7 @@ mod tests {
         assert!(!recording());
     }
 
-    /// The child half of the pair test: three launches, three ways.
+    /// The child half of the pair test: four launches, four ways.
     #[test]
     fn a_launch_is_recorded_as_a_pair() {
         if std::env::var_os(CHILD).is_none() {
@@ -519,11 +540,20 @@ mod tests {
             return;
         }
         assert!(recording());
+        if product() {
+            return;
+        }
         let exe = std::env::current_exe().expect("the test binary");
         let exe_str = exe.to_str().expect("utf8");
         // 1. `output`: the pipes were the recorder's.
         let first = output(&[exe_str, "--list", "--format", "terse"], |command| {
-            command.stdin(Stdio::null()).output()
+            // A report run asks the product for plain logs.
+            assert_eq!(
+                color_of(command),
+                Some("1".to_string()),
+                "NO_COLOR=1 on the child when recording"
+            );
+            command.env(PRODUCT, "1").stdin(Stdio::null()).output()
         })
         .expect("it runs");
         assert!(first.status.success());
@@ -531,6 +561,7 @@ mod tests {
         //    the recorder's.
         let child = start(&[exe_str, "--list"], |command| {
             command
+                .env(PRODUCT, "1")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -542,6 +573,7 @@ mod tests {
         // 3. `start`, the test drains the pipes and hands the log over.
         let mut child = start(&[exe_str, "--list"], |command| {
             command
+                .env(PRODUCT, "1")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -560,6 +592,21 @@ mod tests {
             }
         };
         child.settle(Some(status), &drained);
+        // 4. `start` then `wait`: nothing was piped, so nothing is captured —
+        //    and the record says so.
+        let child = start(&[exe_str, "--list"], |command| {
+            command.env(PRODUCT, "1").spawn()
+        })
+        .expect("it starts");
+        assert!(child.wait().expect("it ends").success());
+    }
+
+    /// `NO_COLOR` as the command would hand it to the child.
+    fn color_of(command: &Command) -> Option<String> {
+        command
+            .get_envs()
+            .find(|(key, _)| key.to_str() == Some("NO_COLOR"))
+            .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
     }
 
     /// The parent half: launch the child test as a product, then read what
@@ -589,7 +636,7 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).expect("a JSON line"))
             .collect();
-        assert_eq!(records.len(), 3, "three launches, three lines: {text}");
+        assert_eq!(records.len(), 4, "four launches, four lines: {text}");
         for (at, record) in records.iter().enumerate() {
             assert_eq!(record["step"], at + 1);
             assert_eq!(record["case"], CASE);
@@ -616,9 +663,10 @@ mod tests {
                 log.len() as u64,
                 record["stderr_bytes"].as_u64().expect("bytes")
             );
+            // Counted here, on its own — not with the function under test.
             assert_eq!(
                 record["app_log_lines"].as_u64().expect("lines"),
-                lines_of(&log) as u64
+                log.iter().filter(|b| **b == b'\n').count() as u64
             );
             let answers =
                 fs::read(case.join(record["stdout"].as_str().expect("path"))).expect("the answers");
@@ -656,6 +704,11 @@ mod tests {
             fs::read(case.join("app/0003.stderr.log")).expect("the handed-over log"),
             fs::read(case.join("app/0002.stdout")).expect("the piped answers")
         );
+        // 4. `start` + `wait`: nothing was piped — recorded as not captured.
+        assert_eq!(records[3]["app_log_source"], "none");
+        assert_eq!(records[3]["app_log_complete"], false);
+        assert_eq!(records[3]["stderr_bytes"], 0);
+        assert!(records[3]["pid"].as_u64().expect("a pid") > 0);
         assert_eq!(
             fs::read_dir(&case).expect("the case").count(),
             2,
@@ -663,8 +716,8 @@ mod tests {
         );
         assert_eq!(
             fs::read_dir(case.join("app")).expect("app").count(),
-            6,
-            "two files for each of the three launches"
+            8,
+            "two files for each of the four launches"
         );
         let _ = fs::remove_dir_all(&dir);
     }

@@ -258,6 +258,17 @@ and, where a contract decision is involved, its DEC.
   DEC-42 (5)): the segments the checkpoints sealed are in the export —
   present, and importable; the restore is opened under SPEC-03 §8 and
   verified. The retention half stays with T-503 (BACKLOG ED-16).
+- **T-509: test evidence reports** (owner request 2026-12-08; AGENTS rules
+  2, 3, 15; `docs/TEST-EVIDENCE.md`). `latticedb_tests::evidence` records
+  every launch of a product binary as a pair — the test's record and the
+  application's own log — when `LATTICEDB_EVIDENCE_DIR` is set, and is a
+  plain passthrough otherwise; every test that launches `latticedb-cli`,
+  `latticedb` or `lattice-pooler` goes through it. `tools/test-evidence/
+  run.py` runs every test alone, keeps the CI gates' logs, matches each pair
+  on its time window, its event sequence and its ids, scans the logs for
+  secret shapes, and writes numbered, named report sets with their known
+  gaps. First report: 737 tests, 321 pairs, 0 unpaired. Tests:
+  `latticedb-tests` lib, 4; 14 mutations killed.
 
 
 ### Changed

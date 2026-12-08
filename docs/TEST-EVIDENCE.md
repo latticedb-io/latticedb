@@ -1,0 +1,95 @@
+# Test evidence — a report of every test, its log, and the application's own
+
+> Owner request 2026-12-08; TASKS.md T-509. The tooling is
+> `tools/test-evidence/` (`run.py`, `gaps.toml`) and
+> `latticedb_tests::evidence`. The procedure, written to be reused in other
+> projects, is the `test-evidence-report` skill.
+
+A report is a numbered, named directory under `~/dev/isolated/latticedb-reports/`:
+
+```
+001-2026-12-08-full-suite-<commit>/
+├── README.md      totals by level, the CI gates, the secrets scan, the suite's gaps
+├── INDEX.tsv      one line per set
+├── logs/          fmt, clippy, `cargo test --workspace`, the doc tests — as CI runs them
+└── sets/NNN-<level>-<package>--<target>/
+    ├── README.md  what the set covers, its pairs, its KNOWN GAPS
+    ├── tests/NN-<test>.log
+    ├── pair.json  every pair with its checks
+    └── evidence/<test>/test.jsonl, app/<step>.stderr.log, app/<step>.stdout
+```
+
+## Producing one
+
+```
+python3 tools/test-evidence/run.py                 # the whole workspace, the gates included
+python3 tools/test-evidence/run.py --only 'cli--audit_cli' --skip-gates
+```
+
+Every test runs **alone in its own process** (`--exact`, `--nocapture`) with
+`LATTICEDB_EVIDENCE_DIR` set, so each test's log is its own and each launch
+of a product binary is recorded. The run prints one progress line per set
+(done, elapsed, remaining); start it detached for a full run — it is a few
+minutes.
+
+## Reading a pair
+
+A test that launches `latticedb-cli`, `latticedb` or `lattice-pooler` goes
+through `latticedb_tests::evidence`. One launch is one pair:
+
+- **the test's record** — `test.jsonl`, one line per launch: the case (the
+  test's name), a step, the argv, the UTC start and end, the exit status, the
+  child's pid, the sizes;
+- **the application's own log** — `app/<step>.stderr.log`, the binary's
+  stderr exactly as it wrote it (plain: a report run sets `NO_COLOR=1`), and
+  its answers in `app/<step>.stdout`.
+
+`pair.json` checks three attributes and records each:
+
+1. **the time window** — every log line's RFC 3339 timestamp lies between
+   the launch's start and end;
+2. **the event sequence against the argv** — `database create` logs
+   `kernel.created`, `database export` logs `kernel.opened` then
+   `kernel.checkpoint`, `user create` logs `security.subject_created`…;
+3. **the ids** — what the product answered (`database_id`, `generation`,
+   `last_lsn`…) against what it logged.
+
+A pair is `paired`, `paired (the product logged nothing)`, `paired (the
+test drained the pipes)`, or `UNPAIRED`. A report with an unpaired pair is
+not finished: either the test or the matcher is wrong.
+
+## Known gaps
+
+Each set's README ends with its gaps: what the tests do **not** show, and
+what closes it — a task ID, a decision, or "no task yet". They come from
+two places:
+
+- `tools/test-evidence/gaps.toml` — curated: `[set."<package>.<target>"]`,
+  `[level.<level>]`, `[suite]`, `[structural]`. Add a note there when a
+  task leaves something untested, and name the task that will close it;
+- the test's own source — every `ED-n`/`SQ-n` it names, with its status in
+  `BACKLOG.md`, extracted by the runner.
+
+## Adding a test that launches the product
+
+Spawn through the recorder; it is a plain passthrough unless a report run
+sets the directory:
+
+```rust
+let mut argv = vec![env!("CARGO_BIN_EXE_latticedb-cli").to_string()];
+argv.extend(args.iter().map(|arg| (*arg).to_string()));
+let output = latticedb_tests::evidence::output(&argv, |command| command.output())?;
+```
+
+`argv[0]` is the program. Pipe the child's stderr — a log sent to
+`Stdio::null()` is a pair nobody can match, and the report says so. For a
+process the test drains itself: `evidence::start(&argv, |command| command
+.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn())`, then
+`child.settle(Some(status), &drained)`.
+
+## What a report does not claim
+
+It is one run. It does not replace three runs under load, the Supervisor's
+sign-off (T-505), or a fuzz campaign; and in-process tests — the kernel and
+the listener inside the test process — keep no application log, because
+their events reach no subscriber (T-510, proposed).

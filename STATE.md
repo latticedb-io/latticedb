@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-07 · Read this first after any restart, then continue from "Next".
+> Updated: 2026-12-08 · Read this first after any restart, then continue from "Next".
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -22,7 +22,33 @@
   nothing was in flight. **Recovery checklist after any power loss:** `git status`,
   `git fsck`, `git ls-remote origin` (branch and tags), hash every tracked file against
   `ls-tree` (stat data survives a crash; content may not), the whole workspace suite.
-- **2026-12-07 — T-407 (the backup, its restore, the audit export): `review`, awaiting
+- **2026-12-08 — T-509 (test evidence reports): `review`.** Owner request; `docs/TEST-EVIDENCE.md`
+  is the reference. `latticedb_tests::evidence` (a passthrough unless `LATTICEDB_EVIDENCE_DIR` is
+  set) records one launch as one pair — the test's record and the application's own log; the nine
+  spawn sites go through it; `tools/test-evidence/run.py` + `gaps.toml` write
+  `~/dev/isolated/latticedb-reports/<NNN>-<date>-full-suite-<commit>/`: 108 numbered, named sets,
+  a README and an INDEX, and per set the tests' logs, `pair.json`, `evidence/`, known gaps.
+  Report `001-2026-12-08-full-suite-3d8daf6`: 737 tests passed alone and as CI runs them; 321
+  pairs, 0 unpaired; 90 id checks, 0 mismatched; no secret shape in any log. The skill
+  `test-evidence-report` and the command `/test-evidence-report` (`~/.config/opencode/`) carry
+  the procedure to other projects — opencode must be restarted to load them.
+  **The compliance answer:** the tests did NOT meet the goal — nothing that launched the product
+  kept its log, or recorded one correlation attribute; fixed for every real-binary test. Open, as
+  **T-510 (proposed)**: the in-process kernel and listener tests emit their log events to no
+  subscriber, so they have no application log to pair.
+  **Lessons of the day — the hard ones.** (1) A test that launches its OWN test binary as a
+  product must make a lost-argument launch harmless: under mutant E16 the binary re-ran its tests
+  recursively (65 000 processes). A depth counter did not suffice; a `…SELF_TEST_PRODUCT`
+  environment under which every test returns at once does — proved by hand under the mutant
+  before the runner ran again. (2) `pkill -f <pattern>` kills the shell running it when the
+  pattern matches its own command line — write `[m]utate2\.py`. (3) An `&&` chain whose first
+  step fails skips the rest in silence: the commit-message file was never rewritten and two local
+  commits took the previous task's message (folded with `reset --soft`; nothing had been pushed).
+  Write the message first, commit last, read `git log` after. (4) A test must not compute its
+  expectation with the function under test — a mutant survived on that tautology. (5) A patch
+  script aimed at rustfmt'd text keeps missing: read, then edit with the edit tool.
+  **Next:** the owner's call on T-510, the M4 close and the Kotlin track (the T-407 entry below).
+
   Supervisor sign-off.** DEC-42 (SPEC-02 §12.42) is the record; MODEL §8a the reading.
   (a) `Kernel::export` — one checkpoint, then the live file set beside `EXPORT` (their
   lengths and CRC32Cs; `lattice-storage::backup`, a literal golden); a destination is
