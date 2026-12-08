@@ -15,9 +15,10 @@
 use lattice_schema::txn::SchemaOp as Op;
 use lattice_storage::journal::{RecordKind, recover};
 use lattice_tx::{Record, RecordData};
+use latticedb_tests::evidence;
 use serde_json::Value as Json;
 use std::path::PathBuf;
-use std::process::{Command as Process, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -160,14 +161,15 @@ impl Lab {
 }
 
 fn run(args: &[String]) -> (i32, String, String) {
+    // Through the evidence recorder (TASKS.md T-509): a plain launch unless
+    // a report run asks for the pair of this test and the binary's log.
+    let mut argv = vec![env!("CARGO_BIN_EXE_latticedb-cli").to_string()];
+    argv.extend_from_slice(args);
     let Output {
         status,
         stdout,
         stderr,
-    } = Process::new(env!("CARGO_BIN_EXE_latticedb-cli"))
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
+    } = evidence::output(&argv, |command| command.stdin(Stdio::null()).output())
         .expect("the binary spawns");
     // stderr carries the kernel's log lines (ARCHITECTURE §12.1); only the
     // CLI's own diagnostics matter here.

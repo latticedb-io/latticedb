@@ -6,7 +6,7 @@
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -23,25 +23,30 @@ fn tmpdir(name: &str) -> PathBuf {
 }
 
 fn run(args: &[&str], stdin: &str) -> (i32, String, String) {
+    // Through the evidence recorder (TASKS.md T-509).
     use std::io::Write;
-    let mut child = Process::new(env!("CARGO_BIN_EXE_latticedb-cli"))
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the binary spawns");
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin pipe")
-        .write_all(stdin.as_bytes())
-        .expect("stdin");
+    let mut argv = vec![env!("CARGO_BIN_EXE_latticedb-cli").to_string()];
+    argv.extend(args.iter().map(|arg| (*arg).to_string()));
     let Output {
         status,
         stdout,
         stderr,
-    } = child.wait_with_output().expect("the binary runs");
+    } = latticedb_tests::evidence::output(&argv, |command| {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                child
+                    .stdin
+                    .as_mut()
+                    .expect("stdin pipe")
+                    .write_all(stdin.as_bytes())?;
+                child.wait_with_output()
+            })
+    })
+    .expect("the binary runs");
     (
         status.code().unwrap_or(-1),
         String::from_utf8_lossy(&stdout).into_owned(),

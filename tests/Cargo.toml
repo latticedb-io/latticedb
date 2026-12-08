@@ -8,6 +8,8 @@ repository.workspace = true
 [dependencies]
 # The manifests, read by the dependency fence (SPEC-02 §12.8).
 toml = "0.9"
+# The evidence records are JSON Lines.
+serde_json = "1"
 
 [lints]
 workspace = true

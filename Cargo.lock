@@ -850,6 +850,7 @@ dependencies = [
  "lattice-tx",
  "lattice-wire",
  "latticedb",
+ "latticedb-tests",
  "libc",
  "rcgen",
  "rustls",
@@ -936,6 +937,7 @@ dependencies = [
  "lattice-tx",
  "lattice-validate",
  "lattice-wire",
+ "latticedb-tests",
  "libc",
  "rcgen",
  "rustls",
@@ -963,6 +965,7 @@ dependencies = [
  "lattice-tx",
  "lattice-wire",
  "latticedb",
+ "latticedb-tests",
  "libc",
  "serde_json",
  "tracing",
@@ -972,6 +975,7 @@ dependencies = [
 name = "latticedb-tests"
 version = "0.1.0-alpha.2"
 dependencies = [
+ "serde_json",
  "toml",
 ]
 

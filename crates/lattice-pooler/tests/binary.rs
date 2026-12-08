@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use latticedb_tests::evidence;
+
 const BIN: &str = env!("CARGO_BIN_EXE_lattice-pooler");
 
 struct Dir(PathBuf);
@@ -39,10 +41,10 @@ impl Drop for Dir {
 }
 
 fn run(args: &[&str]) -> (i32, String) {
-    let out = Command::new(BIN)
-        .args(args)
-        .output()
-        .expect("the binary runs");
+    // Through the evidence recorder (TASKS.md T-509).
+    let mut argv = vec![BIN.to_string()];
+    argv.extend(args.iter().map(|arg| (*arg).to_string()));
+    let out = evidence::output(&argv, |command| command.output()).expect("the binary runs");
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -130,14 +132,19 @@ fn started_right_it_listens_and_stops_cleanly() {
         ),
     )
     .expect("the file");
-    let mut child = Command::new(BIN)
-        .arg("--config")
-        .arg(&file)
-        .env("RUST_LOG", "info")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the binary starts");
+    let argv = [
+        BIN.to_string(),
+        "--config".to_string(),
+        file.to_string_lossy().into_owned(),
+    ];
+    let mut child = evidence::start(&argv, |command| {
+        command
+            .env("RUST_LOG", "info")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    })
+    .expect("the binary starts");
     nonblocking(child.stdout.as_ref().expect("stdout"));
     nonblocking(child.stderr.as_ref().expect("stderr"));
     let mut said = String::new();
@@ -175,6 +182,9 @@ fn started_right_it_listens_and_stops_cleanly() {
     assert!(status.success(), "{status}: {said}");
     assert!(said.contains("pooler.stopping"), "{said}");
     assert!(!sock.exists(), "the socket file went with it");
+    // The pipes were this test's to drain: the evidence record takes the log
+    // it collected (TASKS.md T-509).
+    child.settle(Some(status), said.as_bytes());
 }
 
 /// Both pipes non-blocking, so a poll of them never waits.

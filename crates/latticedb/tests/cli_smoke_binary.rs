@@ -3,16 +3,15 @@
 //! verifies in process two; a corrupted database must fail with a non-zero
 //! exit. This is the "DB managed by the CLI" gate, not a library call.
 
-use std::process::Command;
-
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_latticedb")
 }
 
 fn run(args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(binary())
-        .args(args)
-        .output()
+    // Through the evidence recorder (TASKS.md T-509).
+    let mut argv = vec![binary().to_string()];
+    argv.extend(args.iter().map(|arg| (*arg).to_string()));
+    let out = latticedb_tests::evidence::output(&argv, |command| command.output())
         .expect("binary spawns");
     (
         out.status.code().unwrap_or(-1),

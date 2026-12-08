@@ -19,5 +19,8 @@ lattice-engine = { path = "../crates/lattice-engine" }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+latticedb-tests = { path = "../tests" }
+
 [lints]
 workspace = true

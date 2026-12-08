@@ -32,6 +32,7 @@ rustls = { version = "0.23", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+latticedb-tests = { path = "../../tests" }
 lattice-storage = { path = "../lattice-storage" }
 rcgen = "0.13"
 toml = "0.9"

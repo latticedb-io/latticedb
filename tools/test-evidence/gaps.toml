@@ -1,0 +1,167 @@
+# Known gaps of the test sets, curated (TASKS.md T-509).
+#
+# A gap says what a test does NOT show and names what closes it: a task ID
+# (TASKS.md), a DEC, or "no task yet" when nothing owns it. The report's
+# generator adds, per set, the ED-/SQ- entries the test's own source names,
+# with their BACKLOG.md status — so this file holds what the source does not
+# say out loud.
+#
+#   [suite]        notes  — gaps of the whole run
+#   [structural]   in_process_no_subscriber — added to every in-process
+#                  integration/oracle set
+#   [level.<lvl>]  notes  — added to every set of that level
+#   [set."<package>.<target>"]  notes — that set alone
+
+[suite]
+notes = [
+  "**Nothing here is signed.** Every test is in `review`: the Supervisor's gate has not run, so no spec test ID has a Supervisor sign-off yet — it closes with **T-505** (M5), the full acceptance run under the Supervisor.",
+  "**One run, twice.** Each test ran alone in its own process, and the whole suite ran once as CI runs it (`logs/03-cargo-test-workspace.log`). A flake that needs contention would not necessarily show: the per-task habit is three runs under 3× load (STATE.md), which this report did not repeat — it belongs to **T-505**.",
+  "**The specs' fuzz level has no fuzz campaign.** `fuzz/` holds a README only; there is no cargo-fuzz target and no coverage-guided fuzzing. The two seeded oracles stand in for it (`kernel_oracle`, `determinism_oracle`). Not scheduled: a campaign is an M5 proposal, with no task ID yet.",
+  "**The JVM halves are not here.** WPT-2…5's acceptance mirrored from the JVM (**T-311**) and every MCT ID (**T-312**) are the Kotlin track (T-311 → T-312 → T-408 → T-403 → T-404), which has not started.",
+  "**In-process database tests keep no application log.** The kernel and the listener run inside the test process and emit their log events to no subscriber (three binaries carry an ad-hoc capture of their own). For those sets there is no application log to pair — see each set's first gap. **T-510** (proposed 2026-12-08) closes it.",
+]
+
+[structural]
+in_process_no_subscriber = [
+  "**No application log to pair.** This set runs the database inside the test process; its `tracing` events reach no subscriber, so only the test's own log exists. Fix: **T-510** (proposed, not yet in TASKS.md as more than a proposal): one evidence subscriber per test process, writing JSON Lines named after the test (its thread), unified with the three ad-hoc capture subscribers in `lattice-tx` tests, `tls` and `admin`.",
+]
+
+[level.unit]
+notes = [
+  "Golden files live inside the test source: a change to a form is a change to the test and the code together. That is the regime the specs chose (SPEC-02 §12.22), and it means a golden proves *unchanged since written*, not *correct* — correctness is what the integration and e2e sets show.",
+]
+
+[level.e2e]
+notes = [
+  "The product's text log format carries ANSI colour on a terminal; a report run starts the binary with `NO_COLOR=1`, so the saved log is plain. The tests themselves never read the colour either way.",
+  "Pairs are matched on the time window, the event sequence and the ids the product answers with. A command run in the default text output answers nothing machine-readable, so for it the id check does not run (it is counted under `ids checked`).",
+]
+
+[level.fuzz]
+notes = [
+  "A seeded oracle, not a fuzz campaign: the same seeds every run, the coverage asserted by the oracle itself (`LATTICEDB_ORACLE_LOGS` overrides the count; this run used the default). Coverage-guided fuzzing is an M5 proposal with no task ID yet.",
+]
+
+# ---- unit sets -------------------------------------------------------------
+
+[set."latticedb.latticedb"]
+notes = [
+  "The Host library's own unit tests are two (the clock); the Host is tested through its integration and e2e sets, not here.",
+]
+
+[set."latticedb.ci_workflow"]
+notes = [
+  "It parses the workflow and `sh -n`s every `run`; it does not execute the workflow. CI itself is the test of CI (ED-48). No task owns a local workflow run.",
+]
+
+[set."latticedb-tests.async_free_kernel"]
+notes = [
+  "A fence on the manifests: no kernel crate reaches an async runtime through path dependencies. It says nothing about blocking inside an async context once a runtime exists (the SQ-65 trigger, SPEC-02 §12.24) — that is **T-508**'s question, at M5.",
+]
+
+# ---- smoke -----------------------------------------------------------------
+
+[set."latticedb.cli_smoke_binary"]
+notes = [
+  "`--smoke` and `--verify` install no log subscriber by design: the pair exists, and the application's log is empty. Not a gap in the test; it is what the verb is.",
+]
+
+[set."latticedb.smoke_sft1"]
+notes = [
+  "Library mode: the smoke goes through the library handle, not a process. The process leg is `cli_smoke_binary`; a smoke that drives `latticedb serve` is not scheduled — **T-505** is where a full-stack smoke would be pinned.",
+]
+
+[set."latticedb-tests.skeleton"]
+notes = [
+  "The workspace layout against ARCHITECTURE §3 and the toolchain pins: a fence, not a behaviour test.",
+]
+
+# ---- e2e: the real binaries ------------------------------------------------
+
+[set."latticedb-cli.acceptance"]
+notes = [
+  "What it cannot show: the same commands under a served Host (the CLI refuses a database a Host holds — `host_serve`, `serve`), and the wire itself. Those are the in-process socket sets and the Kotlin track (**T-311**).",
+  "The schema-file DSL is the CLI's own (SQ-70): nothing here says what an SDK user would type. That is **T-311**/**T-408**.",
+]
+
+[set."latticedb-cli.export_import_cli"]
+notes = [
+  "**SFT-6.3's retention half is not tested end-to-end.** The export carries the sealed segments and the restore verifies — but the kernel retiring segments at a checkpoint by `audit_retain` needs ED-16's horizon: **T-503** (M5).",
+  "There is no online export of a served database in v1: the CLI is refused while a Host serves it, and the admin plane's streaming is v1.x (SPEC-02 §11, DEC-42 (3)). No task owns it before v1.x.",
+]
+
+[set."latticedb-cli.audit_cli"]
+notes = [
+  "The export reads JSON log files; it does not read a log a running Host is still writing, and the rotation and retention of exports are not scheduled (ED-31, post-v1; `audit export`'s completion is **T-503**).",
+  "Nothing here asserts that the log a served Host writes to a file (`observability.log_dest`) exports cleanly end-to-end: the socket sets and this one meet only through the CLI. A test that serves to a file and exports it is **T-510**'s to add with the subscriber.",
+]
+
+[set."latticedb-cli.user_cli"]
+notes = [
+  "Passwords come from stdin (`--password-stdin`) in every test. The interactive tty prompt (echo off, typed twice) is exercised by no test — the harness has no pty. No task owns a pty test; it should be pinned at **T-505**.",
+]
+
+[set."latticedb-cli.database_cli"]
+notes = [
+  "`drop` of a database held open is tested against a second CLI process, not against a running `latticedb serve`; from the server's side the lock's release is `host_serve`'s SIGTERM test.",
+]
+
+[set."latticedb.host_serve"]
+notes = [
+  "One test of six drives the real `latticedb serve` binary: start → serve → SIGTERM → lock released → socket gone. Not covered on the binary: a crash mid-serve, a restart with a torn tail under load, SIGHUP. The first two are **T-501** (compaction under load, M5) and **T-506**'s corruption cases in-process; SIGHUP has no task — the reload trigger is the admin plane's (`ReloadPolicyTable`, T-401).",
+  "The binary is started with `--profile dev` (text logs): its pair is matched on time and events only. No id check runs for it.",
+]
+
+[set."latticedb.config_wpt10"]
+notes = [
+  "The binary is driven for `config validate|autodetect` only; those verbs install no subscriber, so their pairs have empty logs. `serve`'s own config refusals are tested in-process (`host_serve`).",
+]
+
+[set."lattice-pooler.binary"]
+notes = [
+  "The pooler has no `log_dest`/`log_format` knobs: it logs text to stderr, always. Its pairs are matched on time and events, never on JSON fields. A config home for the pooler's log has no task — to propose with **T-503**.",
+]
+
+# ---- integration: the in-process sets that stand out -----------------------
+
+[set."latticedb.admin"]
+notes = [
+  "Memory arenas are exposed by no metric (ED-70): the allocator and the arenas are parsed configuration that no code reads, so no test can assert a number for them. No task owns wiring them — proposed for M5.",
+  "The admin plane's audit export streaming is v1.x (SPEC-02 §11): only `TriggerCompaction` and the read/dry-run RPCs are tested.",
+]
+
+[set."latticedb.release_check"]
+notes = [
+  "It runs `latticedb release` against a temporary git repository. It does not cut or push a real tag: the first real cut (`v0.1.0-alpha.2`, `docs/VERSIONING.md` §9) is the owner's.",
+]
+
+[set."latticedb.logging"]
+notes = [
+  "One test, one subscriber: `logging::init` is once per process, so every test that needs the subscriber lives in a binary of its own (`audit_export` is the other). A test that needs two subscribers cannot be written this way — no task owns a layered subscriber.",
+]
+
+[set."latticedb.audit_export"]
+notes = [
+  "One test per process may install the subscriber (see `logging`). The rest of the set drives the library with hand-written log lines: they are the subscriber's shape as `logging`'s test pins it, not a Host's live output.",
+]
+
+[set."lattice-wire.security_log"]
+notes = [
+  "The one wire test with a capture subscriber of its own (a scoped one). Its lines come from the authentication engine in-process, not from a listener: the listener's security events are the socket sets'.",
+]
+
+[set."lattice-pooler.pooler"]
+notes = [
+  "Identity translation across clients is v1.x (BL-04), and there is no cross-subject pooling by design (SPEC-02 §12.28): neither is a gap, but neither is tested, because neither exists.",
+]
+
+[set."lattice-tx.kernel_oracle"]
+notes = [
+  "The oracle's coverage is asserted by the oracle (≈ 4 850 nodes, 820 actions, 1 240 deadline firings per 1000 logs): it proves the command surface is *touched*, not that every rule is *contested* — the per-rule tests are the SGT sets.",
+]
+
+[set."latticedb.serve"]
+notes = [
+  "The listener runs inside the test process, not as the `latticedb serve` binary: what the binary adds (the registry, the auth files read from disk, SIGTERM) is `host_serve`'s one binary test.",
+  "WPT-8.3's zero-copy JVM read is the SDK's half (**T-311**); from Rust the same test reads Arrow IPC into memory.",
+]

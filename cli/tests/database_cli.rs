@@ -11,9 +11,10 @@ use lattice_tx::{Command, Reply, Subject};
 use latticedb::config::profiles::load_profile;
 use latticedb::host::Host;
 use latticedb::kernel_options::{kernel_options, monotonic_clock};
+use latticedb_tests::evidence;
 use serde_json::Value;
 use std::path::PathBuf;
-use std::process::{Command as Process, Output};
+use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -29,14 +30,14 @@ fn test_host(name: &str) -> PathBuf {
 }
 
 fn run(args: &[&str]) -> (i32, String, String) {
+    // Through the evidence recorder (TASKS.md T-509).
+    let mut argv = vec![env!("CARGO_BIN_EXE_latticedb-cli").to_string()];
+    argv.extend(args.iter().map(|arg| (*arg).to_string()));
     let Output {
         status,
         stdout,
         stderr,
-    } = Process::new(env!("CARGO_BIN_EXE_latticedb-cli"))
-        .args(args)
-        .output()
-        .expect("the binary spawns");
+    } = evidence::output(&argv, |command| command.output()).expect("the binary spawns");
     (
         status.code().unwrap_or(-1),
         String::from_utf8_lossy(&stdout).into_owned(),
@@ -362,26 +363,34 @@ fn concurrent_cli_processes_each_create_a_database() {
     let host = dir.to_str().expect("utf8 temp path");
     let mut children = Vec::new();
     for i in 0..N {
+        let key = format!("db{i}");
+        let mut argv = vec![env!("CARGO_BIN_EXE_latticedb-cli").to_string()];
+        argv.extend(
+            [
+                "--host",
+                host,
+                "--profile",
+                "dev",
+                "database",
+                "create",
+                key.as_str(),
+            ]
+            .map(String::from),
+        );
         children.push(
-            Process::new(env!("CARGO_BIN_EXE_latticedb-cli"))
-                .args([
-                    "--host",
-                    host,
-                    "--profile",
-                    "dev",
-                    "database",
-                    "create",
-                    &format!("db{i}"),
-                ])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .expect("spawns"),
+            // Piped, so each launch's own log is kept as evidence (T-509).
+            evidence::start(&argv, |command| {
+                command
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+            })
+            .expect("spawns"),
         );
     }
-    for child in &mut children {
+    for child in children {
         assert!(
-            child.wait().expect("waits").success(),
+            child.wait_with_output().expect("waits").status.success(),
             "every concurrent create succeeds"
         );
     }

@@ -540,9 +540,10 @@ fn logging_config_comes_from_the_config() {
 #[test]
 fn the_host_binary_takes_the_config_verbs() {
     let out = |args: &[&str]| {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_latticedb"))
-            .args(args)
-            .output()
+        // Through the evidence recorder (TASKS.md T-509).
+        let mut argv = vec![env!("CARGO_BIN_EXE_latticedb").to_string()];
+        argv.extend(args.iter().map(|arg| (*arg).to_string()));
+        let out = latticedb_tests::evidence::output(&argv, |command| command.output())
             .expect("binary spawns");
         (
             out.status.code().unwrap_or(-1),

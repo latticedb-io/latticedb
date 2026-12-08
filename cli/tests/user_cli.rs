@@ -16,8 +16,9 @@ use lattice_tx::{Command, Reply, Subject};
 use latticedb::config::profiles::load_profile;
 use latticedb::host::Host;
 use latticedb::kernel_options::{kernel_options, monotonic_clock};
+use latticedb_tests::evidence;
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -38,26 +39,30 @@ fn argv(parts: &[&str]) -> Vec<String> {
 }
 
 fn run<A: AsRef<str> + std::fmt::Debug>(args: &[A], stdin: &str) -> (i32, String, String) {
+    // Through the evidence recorder (TASKS.md T-509).
+    let mut argv = vec![env!("CARGO_BIN_EXE_latticedb-cli").to_string()];
+    argv.extend(args.iter().map(|arg| arg.as_ref().to_string()));
     let Output {
         status,
         stdout,
         stderr,
-    } = Process::new(env!("CARGO_BIN_EXE_latticedb-cli"))
-        .args(args.iter().map(AsRef::as_ref))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .and_then(|mut child| {
-            use std::io::Write;
-            child
-                .stdin
-                .take()
-                .unwrap_or_else(|| panic!("stdin pipe"))
-                .write_all(stdin.as_bytes())?;
-            child.wait_with_output()
-        })
-        .expect("the binary spawns");
+    } = evidence::output(&argv, |command| {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                child
+                    .stdin
+                    .take()
+                    .unwrap_or_else(|| panic!("stdin pipe"))
+                    .write_all(stdin.as_bytes())?;
+                child.wait_with_output()
+            })
+    })
+    .expect("the binary spawns");
     (
         status.code().unwrap_or(-1),
         String::from_utf8_lossy(&stdout).into_owned(),

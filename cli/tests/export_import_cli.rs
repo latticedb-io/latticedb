@@ -9,7 +9,7 @@
 use lattice_storage::backup;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Output};
+use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -43,13 +43,14 @@ fn one_json(text: &str) -> Value {
 }
 
 fn run(args: &[String]) -> (i32, String, String) {
+    // Through the evidence recorder (TASKS.md T-509).
+    let mut argv = vec![env!("CARGO_BIN_EXE_latticedb-cli").to_string()];
+    argv.extend_from_slice(args);
     let Output {
         status,
         stdout,
         stderr,
-    } = Process::new(env!("CARGO_BIN_EXE_latticedb-cli"))
-        .args(args)
-        .output()
+    } = latticedb_tests::evidence::output(&argv, |command| command.output())
         .expect("the binary spawns");
     (
         status.code().unwrap_or(-1),
