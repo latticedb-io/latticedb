@@ -331,6 +331,10 @@ fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
         config,
         secrets: leading.flag("secrets").map(PathBuf::from),
     };
+    if let Some(subject) = leading.flag("subject") {
+        // `--subject` names a subject, and a subject's name is a key.
+        crate::session::parse_subject(subject)?;
+    }
     if !leading.positional().is_empty() {
         return Err(CliError::Usage(format!(
             "unexpected argument `{}` before the command",

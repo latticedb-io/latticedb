@@ -1599,7 +1599,7 @@ fn grants_do_not_rebuild_the_index_views() {
 
     let grant = lattice_schema::entities::Grant {
         role: key("reader"),
-        subject: "agent-7".into(),
+        subject: "agent_7".into(),
         target: lattice_schema::entities::GrantTarget::Graph(key("pm")),
     };
     for _ in 0..3 {
@@ -1619,7 +1619,7 @@ fn grants_do_not_rebuild_the_index_views() {
             &subject(),
             &Command::Revoke {
                 role: key("reader"),
-                subject: "agent-7".into(),
+                subject: "agent_7".into(),
                 target: lattice_schema::entities::GrantTarget::Graph(key("pm")),
             },
         )

@@ -578,3 +578,59 @@ fn kernel_events_go_to_stderr_as_json_lines() {
         "{stderr}"
     );
 }
+
+/// SPEC-02 §12.48 (DEC-48): a subject's name is a key (SPEC-01 §2). Every
+/// verb that takes a subject's name refuses another one as a usage error,
+/// before the secrets file is touched — and `--subject` names a subject too.
+#[test]
+fn a_subject_s_name_is_a_key() {
+    let secrets = temp("subject-keys.toml");
+    let s = secrets.to_str().expect("utf8");
+    let with = |extra: &[&str]| -> Vec<String> {
+        let mut all: Vec<String> = vec![
+            "--profile".into(),
+            "dev".into(),
+            "--secrets".into(),
+            s.into(),
+        ];
+        all.extend(extra.iter().map(|x| (*x).to_string()));
+        all
+    };
+    for name in [
+        "Bad Name",
+        "Alice",
+        "agent-7",
+        "svc.alice",
+        "bob@example",
+        "7even",
+    ] {
+        for verb in ["create", "passwd", "drop"] {
+            let stderr = fails(2, &with(&["user", verb, name, "--password-stdin"]), "pw\n");
+            assert!(
+                stderr.contains(&format!("`{name}` is not a valid subject name"))
+                    && stderr.contains("a subject's name is a key"),
+                "{verb} {name}: {stderr}"
+            );
+        }
+    }
+    assert!(!secrets.exists(), "a refused name wrote no file");
+    let stderr = fails(
+        2,
+        &with(&["--db", "pm", "--subject", "Bad Name", "status"]),
+        "",
+    );
+    assert!(
+        stderr.contains("`Bad Name` is not a valid subject name"),
+        "{stderr}"
+    );
+
+    // Keys are subjects: every rule of the grammar, at both ends.
+    for name in ["a", "agent_7", "u7", "timer"] {
+        let text = ok(&with(&["user", "create", name, "--password-stdin"]), "pw\n");
+        assert_eq!(text, format!("subject  {name}\npath     {s}\n"), "{name}");
+    }
+    assert_eq!(
+        ok(&with(&["user", "list"]), ""),
+        "subject\na\nagent_7\ntimer\nu7\n"
+    );
+}

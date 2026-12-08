@@ -355,6 +355,15 @@ and, where a contract decision is involved, its DEC.
   `database create` completes.
 - **T-517: `rcgen` is a dependency of the `latticedb` crate** (it was a
   dev-dependency of the tests' PKI): the development certificate's generator.
+- **SQ-78: a subject's name is a key** (SPEC-02 §12.48 — DEC-48; the
+  owner's decision): the SPEC-01 §2 grammar — a lowercase letter, then
+  lowercase letters, digits or `_`, up to 64 characters — holds for every
+  subject. `user create|passwd|drop` and `--subject` refuse another name as
+  a usage error before any file is touched; a grant or a revoke to one is
+  refused `INVALID_KEY`; a secrets file or an identity map that holds one
+  is refused by name. **BREAKING for an alpha secrets file** with a subject
+  outside the grammar: the file is refused by name — create the subject
+  again under a key, then grant it what it held.
 
 ### Fixed
 

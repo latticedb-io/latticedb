@@ -45,6 +45,9 @@ pub fn run(global: &Global, words: &[String], out: &mut Out) -> Result<(), CliEr
                 .one_positional("subject name")
                 .map_err(arg)?
                 .to_string();
+            // Every subject has a key for a name (SPEC-02 §12.48): checked
+            // before the file is touched, for all three verbs.
+            crate::session::parse_subject(&name)?;
             match sub.as_str() {
                 "create" => create(global, &name, args.has("password-stdin"), out),
                 "passwd" => passwd(global, &name, args.has("password-stdin"), out),

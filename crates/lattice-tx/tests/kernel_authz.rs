@@ -866,3 +866,46 @@ fn a_denial_inside_a_txn_aborts_it() {
     );
     assert!(!kernel.in_txn(0), "aborted like any failing command");
 }
+
+/// SPEC-02 §12.48 (DEC-48): a subject's name is a key (SPEC-01 §2). A
+/// grant to any other name is refused before anything is planned, a revoke
+/// of one the same way, and a refusal journals nothing.
+#[test]
+fn a_grant_names_its_subject_by_a_key() {
+    let (mut kernel, _dir) = open("authz-subject-key");
+    let [p, ..] = two_subtrees(&mut kernel);
+    let before = kernel.last_lsn();
+    for name in ["agent-7", "Alice", "svc.alice", "bob@example", "7even", ""] {
+        let err = grant(&mut kernel, "reader", name, GrantTarget::Node(p))
+            .expect_err("refused by the grammar");
+        assert_eq!(err.code, codes::INVALID_KEY, "{name:?}: {err}");
+        assert!(
+            err.detail.contains(&format!("`{name}` is not a key"))
+                && err.hint.contains("a subject's name is a key"),
+            "{name:?}: {err}"
+        );
+    }
+    let err = kernel
+        .execute(
+            0,
+            &subject(),
+            &Command::Revoke {
+                role: key("reader"),
+                subject: "agent-7".into(),
+                target: GrantTarget::Node(p),
+            },
+        )
+        .expect_err("refused by the grammar");
+    assert_eq!(err.code, codes::INVALID_KEY, "{err}");
+    assert_eq!(kernel.last_lsn(), before, "a refusal journals nothing");
+    assert!(
+        kernel
+            .state()
+            .catalog()
+            .grants
+            .iter()
+            .all(|g| g.subject != "agent-7"),
+        "no grant for a name that cannot exist"
+    );
+    grant(&mut kernel, "reader", "agent_7", GrantTarget::Node(p)).expect("a key is granted");
+}

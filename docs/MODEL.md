@@ -355,6 +355,13 @@ checkpoint makes a stream seek again.
 
 ## 6a. Authorization [S]
 
+- **[S] A subject's name is a key** (SPEC-02 §12.48 — DEC-48; SPEC-01 §2):
+  every subject — one created with a password, a mapped identity, a grant's
+  grantee, the author `--subject` names — is named in the key grammar. The
+  rule is enforced where a name is born (the `user` verbs, `init`, the
+  secrets file's writer and parser, the identity map, the kernel's
+  `GRANT`/`REVOKE`) and nowhere guessed; SCRAM never escapes such a name.
+
 - **A grant covers everything below its target** (SPEC-01 §19 DEC-16): the target is
   `Database`, `Graph(key)` or `Node(id)`; a node's grant covers the node and every
   descendant, a graph's every node of the graph and the right to create roots there.

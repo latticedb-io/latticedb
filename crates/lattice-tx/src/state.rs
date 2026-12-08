@@ -348,6 +348,22 @@ pub struct Workload {
     pub steps: u64,
 }
 
+/// A subject's name is a key (SPEC-01 §2; SPEC-02 §12.48, DEC-48): a grant
+/// to any other name is refused before anything is planned — no path can
+/// make a right for a subject that cannot exist.
+fn check_subject_name(subject: &str) -> Result<(), KernelError> {
+    lattice_schema::key::Key::parse(subject)
+        .map(|_| ())
+        .map_err(|e| {
+            KernelError::new(
+                codes::INVALID_KEY,
+                "a subject's name is a key (SPEC-01 §2): a lowercase letter, then \
+                 lowercase letters, digits or `_`, up to 64 characters",
+                format!("`{subject}` is not a key: {e}"),
+            )
+        })
+}
+
 impl EngineState {
     /// A fresh, empty database state over the given schema.
     pub fn fresh(schema: SchemaState) -> Result<Self, TxError> {
@@ -736,6 +752,7 @@ impl EngineState {
                 })
             }
             Command::Grant { grant } => {
+                check_subject_name(&grant.subject)?;
                 if !self.schema.catalog.roles.contains_key(&grant.role) {
                     return Err(KernelError::new(
                         codes::NOT_FOUND,
@@ -762,6 +779,7 @@ impl EngineState {
                 subject: grantee,
                 target,
             } => {
+                check_subject_name(grantee)?;
                 let known = self
                     .schema
                     .catalog

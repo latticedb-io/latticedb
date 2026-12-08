@@ -143,7 +143,7 @@ fn the_file_text_is_a_pure_function_of_its_content() {
     let mut file = SecretsFile::default();
     file.set_password("alice", "correct horse battery staple", &[0x0A; 16])
         .expect("set");
-    file.set_password("agent-7", "another", &[0x0B; 16])
+    file.set_password("agent_7", "another", &[0x0B; 16])
         .expect("set");
     let text = file.to_text().expect("serializes");
     assert_eq!(
@@ -152,17 +152,17 @@ fn the_file_text_is_a_pure_function_of_its_content() {
             "# LatticeDB secrets (SPEC-02 §12.15): SCRAM verifiers, one table per subject.\n\
              # Mode 0600. Replaced atomically by `latticedb-cli user`; never edited by hand.\n\
              \n\
-             [subjects.agent-7]\n\
+             [subjects.agent_7]\n\
              scram_sha_256 = \"{}\"\n\
              \n\
              [subjects.alice]\n\
              scram_sha_256 = \"{GOLDEN}\"\n",
-            lattice_wire::secrets::format_verifier(file.verifier("agent-7").expect("present")),
+            lattice_wire::secrets::format_verifier(file.verifier("agent_7").expect("present")),
         )
     );
     let parsed = SecretsFile::parse(&text).expect("parses back");
     assert_eq!(parsed, file);
-    assert_eq!(parsed.names(), ["agent-7", "alice"]);
+    assert_eq!(parsed.names(), ["agent_7", "alice"]);
 
     let twice = SecretsFile::parse(&file.to_text().expect("serializes")).expect("parses");
     assert_eq!(
@@ -313,23 +313,66 @@ fn malformed_verifiers_are_refused_by_subject_and_field() {
     }
 }
 
-/// Subjects with names TOML must quote round-trip.
+/// A subject's name is a key (SPEC-02 §12.48, DEC-48): a name outside the
+/// SPEC-01 §2 grammar is refused where it is written and where a file is
+/// read — naming the subject and what is wrong — and a key is written bare.
 #[test]
-fn quoted_names_round_trip() {
+fn a_subject_s_name_is_a_key() {
+    let too_long = "a".repeat(65);
+    let too_long = too_long.as_str();
+    for (name, wrong) in [
+        ("Agent", "must start with a lowercase letter"),
+        ("agent-7", "invalid character '-'"),
+        ("svc.alice", "invalid character '.'"),
+        ("Ops Team", "must start with a lowercase letter"),
+        ("bob@example", "invalid character '@'"),
+        ("7eleven", "must start with a lowercase letter"),
+        ("", "must not be empty"),
+        (too_long, "exceeds cap"),
+    ] {
+        let err = SecretsFile::default()
+            .set_password(name, "pw", &[0x01; 16])
+            .expect_err("refused where it is written");
+        let shown = err.to_string();
+        assert!(
+            shown.contains(name) && shown.contains(wrong),
+            "{name}: {shown}"
+        );
+        assert!(
+            shown.contains("not a key (SPEC-01 §2)"),
+            "{name}: the grammar is named: {shown}"
+        );
+        // Read back from a file that was edited by hand: refused as well.
+        let verifier = "SCRAM-SHA-256$4096:AAAAAAAAAAAAAAAAAAAAAA==$b64:OK";
+        let text = format!("[subjects.\"{name}\"]\nscram_sha_256 = \"{verifier}\"\n");
+        let err = SecretsFile::parse(&text).expect_err("refused where it is read");
+        let shown = err.to_string();
+        assert!(
+            shown.contains(name) && shown.contains(wrong),
+            "{name}: {shown}"
+        );
+    }
     let mut file = SecretsFile::default();
-    for name in ["agent-7", "svc.alice", "Ops Team", "bob@example"] {
-        file.set_password(name, "pw", &[0x01; 16]).expect("set");
+    for name in ["agent_7", "svc_alice", "alice", "u1", "timer"] {
+        file.set_password(name, "pw", &[0x01; 16])
+            .expect("a key is taken");
     }
     let text = file.to_text().expect("serializes");
     assert!(
-        text.contains("[subjects.\"Ops Team\"]") && text.contains("[subjects.\"bob@example\"]"),
-        "TOML quotes what a bare key cannot hold: {text}"
+        !text.contains("[subjects.\""),
+        "a key is a bare TOML key: {text}"
     );
+    for name in ["agent_7", "alice", "svc_alice", "timer", "u1"] {
+        assert!(
+            text.contains(&format!("[subjects.{name}]")),
+            "{name}: {text}"
+        );
+    }
     let back = SecretsFile::parse(&text).expect("parses");
     assert_eq!(back, file);
     assert_eq!(
         back.names(),
-        ["Ops Team", "agent-7", "bob@example", "svc.alice"]
+        ["agent_7", "alice", "svc_alice", "timer", "u1"]
     );
 }
 

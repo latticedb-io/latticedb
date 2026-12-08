@@ -289,7 +289,7 @@ fn sgt_9_1_requirement_gate_and_enabled_index() {
         "start disabled without title"
     );
     let err = m
-        .apply_action(t1, &key("start"), ActorClass::Human, "user:1", None)
+        .apply_action(t1, &key("start"), ActorClass::Human, "user_1", None)
         .expect_err("requirement gate fires");
     match err {
         DispatchError::RequirementsUnmet { failing } => {
@@ -319,7 +319,7 @@ fn sgt_9_1_requirement_gate_and_enabled_index() {
     );
 
     let outcome = m
-        .apply_action(t1, &key("start"), ActorClass::Human, "user:1", None)
+        .apply_action(t1, &key("start"), ActorClass::Human, "user_1", None)
         .expect("start applies");
     assert_eq!(outcome.from, key("open"));
     assert_eq!(outcome.to, key("running"));
@@ -331,7 +331,7 @@ fn sgt_9_1_requirement_gate_and_enabled_index() {
             node: t1,
             transition: key("start"),
             actor_class: ActorClass::Human,
-            subject: "user:1".into(),
+            subject: "user_1".into(),
             payload: None,
             from: key("open"),
             to: key("running"),
@@ -362,7 +362,7 @@ fn sgt_9_2_motion_and_multi_rule_gate() {
     m.set_cell(t1, &key("amount"), 0.into(), Value::I64(5), 2.into())
         .expect("cell");
     let err = m
-        .apply_action(t1, &key("complete"), ActorClass::Human, "user:1", None)
+        .apply_action(t1, &key("complete"), ActorClass::Human, "user_1", None)
         .expect_err("state mismatch: node is `open`, complete fires from `running`");
     match err {
         DispatchError::StateMismatch {

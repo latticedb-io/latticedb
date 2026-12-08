@@ -298,15 +298,15 @@ fn grants_idempotent_and_revocable() {
     let target = GrantTarget::Graph(key("main"));
     c.grant(Grant {
         role: key("reader"),
-        subject: "agent:42".into(),
+        subject: "agent_42".into(),
         target: target.clone(),
     });
     c.grant(Grant {
         role: key("reader"),
-        subject: "agent:42".into(),
+        subject: "agent_42".into(),
         target: target.clone(),
     });
     assert_eq!(c.grants.len(), 1, "duplicate grant is a no-op");
-    assert_eq!(c.revoke(&key("reader"), "agent:42", &target), 1);
-    assert_eq!(c.revoke(&key("reader"), "agent:42", &target), 0);
+    assert_eq!(c.revoke(&key("reader"), "agent_42", &target), 1);
+    assert_eq!(c.revoke(&key("reader"), "agent_42", &target), 0);
 }

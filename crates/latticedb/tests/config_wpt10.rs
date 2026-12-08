@@ -900,6 +900,16 @@ fn the_identity_map_is_strict() {
         ("[uds]\n\"1000:1:2\" = \"svc\"\n", "uid"),
         ("[uds]\n\"1000\" = \"\"\n", "identity map"),
         ("[certs]\n\"\" = \"svc\"\n", "certificate"),
+        // SPEC-02 §12.48: a map value names a subject, and a subject's name
+        // is a key — the table, the value and the grammar are named.
+        (
+            "[uds]\n\"1000\" = \"Bad Name\"\n",
+            "`[uds]` names subject `Bad Name`, which is not a key",
+        ),
+        (
+            "[certs]\n\"alice\" = \"svc.alice\"\n",
+            "`[certs]` names subject `svc.alice`, which is not a key",
+        ),
         ("[users]\n\"1000\" = \"svc\"\n", "identity map"),
         (
             "[uds]\n1000 = \"svc\"\n[certs]\n\"a\" = \"b\"\n[extra]\n",

@@ -15,6 +15,10 @@
 //!   the field, never the bytes.
 //! - The file is replaced by write → fsync → atomic rename at mode 0600; a
 //!   file readable by group or other is refused at load.
+//! - A subject's name is a key (SPEC-02 §12.48, DEC-48): the SPEC-01 §2
+//!   grammar, checked here where the name is written and where the file is
+//!   read — so a table name never needs TOML's quoting and a SCRAM `n=`
+//!   never needs RFC 5802's escaping.
 
 use crate::crypto::{base64_decode_lenient, base64_encode};
 use crate::scram::{DEFAULT_ITERATIONS, ScramVerifier};
@@ -96,6 +100,19 @@ fn malformed(subject: &str, reason: impl Into<String>) -> SecretsError {
     }
 }
 
+/// A subject's name is a key (SPEC-01 §2) — or the file refuses it, naming
+/// the subject and what is wrong with the name.
+fn check_name(name: &str) -> Result<(), SecretsError> {
+    lattice_schema::key::Key::parse(name)
+        .map(|_| ())
+        .map_err(|e| {
+            malformed(
+                name,
+                format!("the subject name is not a key (SPEC-01 §2): {e}"),
+            )
+        })
+}
+
 /// The file's TOML shape — strict: nothing else is defined.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,9 +142,7 @@ impl SecretsFile {
         })?;
         let mut subjects = BTreeMap::new();
         for (name, entry) in file.subjects {
-            if name.trim().is_empty() {
-                return Err(malformed(&name, "the subject name is empty"));
-            }
+            check_name(&name)?;
             let verifier = parse_verifier(&name, &entry.scram_sha_256)?;
             subjects.insert(name, verifier);
         }
@@ -231,9 +246,7 @@ impl SecretsFile {
         password: &str,
         salt: &[u8],
     ) -> Result<(), SecretsError> {
-        if name.trim().is_empty() {
-            return Err(malformed(name, "the subject name is empty"));
-        }
+        check_name(name)?;
         if salt.is_empty() {
             return Err(malformed(name, "the salt is empty"));
         }

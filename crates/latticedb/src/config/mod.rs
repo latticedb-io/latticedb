@@ -965,6 +965,19 @@ pub struct IdentityMap {
     pub certs: BTreeMap<String, String>,
 }
 
+/// A map value names a subject, and a subject's name is a key (SPEC-01 §2;
+/// SPEC-02 §12.48): any other value is a startup error naming the table.
+fn subject_key(table: &str, subject: &str) -> Result<(), ConfigError> {
+    lattice_schema::key::Key::parse(subject)
+        .map(|_| ())
+        .map_err(|e| {
+            err(format!(
+                "identity map: `[{table}]` names subject `{subject}`, which is not a key \
+             (SPEC-01 §2): {e}"
+            ))
+        })
+}
+
 impl IdentityMap {
     /// Strict: a malformed document, an unknown table or key, a `[uds]` key
     /// that is not a `uid` or a `uid:pid`, or an empty subject is refused
@@ -984,7 +997,7 @@ impl IdentityMap {
                     "identity map: a `[uds]` key is a uid or a `uid:pid`, not `{credential}`"
                 )));
             }
-            non_empty("identity map", "uds", subject)?;
+            subject_key("uds", subject)?;
         }
         for (credential, subject) in &self.certs {
             if credential.trim().is_empty() {
@@ -992,7 +1005,7 @@ impl IdentityMap {
                     "identity map: a `[certs]` key is a certificate's CN or SAN URI",
                 ));
             }
-            non_empty("identity map", "certs", subject)?;
+            subject_key("certs", subject)?;
         }
         Ok(())
     }

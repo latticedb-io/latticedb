@@ -184,7 +184,7 @@ fn sgt_16_1_r13_matrix() {
     .expect("graph created");
     st.commit(vec![SchemaOp::GrantOp(Grant {
         role: key("reader"),
-        subject: "agent:1".into(),
+        subject: "agent_1".into(),
         target: GrantTarget::Graph(key("main")),
     })])
     .expect("grant recorded");

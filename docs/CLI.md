@@ -43,7 +43,7 @@ Global flags come **before** the command.
 | `--profile <name>` | host config: `dev`, `laptop`, `server`, `analytics` |
 | `--config <file.toml>` | host config from a file of your own (`--profile` or `--config`): every key, nothing defaulted (below) |
 | `--format text\|json` | `text` (default) or `json` — JSON Lines, one object per record |
-| `--subject <name>` | the author named in `ACTION` records (default `host`) — a label, not a login (below) |
+| `--subject <name>` | the author named in `ACTION` records (default `host`) — a label, not a login (below); a subject's name is a key (SPEC-01 §2) |
 | `--secrets <file>` | the secrets file (default: the config's `auth.verifier_path`) |
 | `--help` | the usage text |
 
@@ -319,6 +319,15 @@ members) — and the commit names the same indices.
 The password is read from the tty (echo off), or from stdin with
 `--password-stdin` (scripts, tests). It is never an argument. `user drop`
 needs `--db <key>`: the database whose grants are checked — REVOKE first.
+
+**A subject's name is a key** (SPEC-02 §12.48): lowercase letters, digits
+and `_`, starting with a letter, up to 64 characters — the grammar of every
+key in a schema (SPEC-01 §2), applied to one more kind of name. It holds
+for every subject: the `user` verbs, the author `--subject` names, the
+`--subject` of a grant, and the subject an identity map's entry resolves
+to. Another name is a usage error (exit 2) before any file is touched; a
+secrets file or an identity map that holds one is refused by name; a grant
+to one is refused `INVALID_KEY`.
 
 The secrets file is TOML, mode 0600, replaced atomically:
 

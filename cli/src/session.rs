@@ -111,6 +111,17 @@ pub fn parse_key(text: &str) -> Result<Key, CliError> {
     Key::parse(text).map_err(|e| CliError::Usage(format!("`{text}` is not a key: {e}")))
 }
 
+/// A subject's name is a key (SPEC-01 §2; SPEC-02 §12.48): `--subject`,
+/// `user create|passwd|drop <name>` and a grant's `--subject` all take one.
+pub fn parse_subject(text: &str) -> Result<Key, CliError> {
+    Key::parse(text).map_err(|e| {
+        CliError::Usage(format!(
+            "`{text}` is not a valid subject name — a subject's name is a key (a lowercase \
+             letter, then lowercase letters, digits or `_`, up to 64): {e}"
+        ))
+    })
+}
+
 /// A node id.
 pub fn parse_node(text: &str) -> Result<NodeId, CliError> {
     text.parse::<u32>()
