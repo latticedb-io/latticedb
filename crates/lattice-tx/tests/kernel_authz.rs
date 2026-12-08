@@ -18,7 +18,7 @@ use lattice_storage::journal::{self, RecordKind};
 use lattice_tx::read::Selector;
 use lattice_tx::{
     Budget, Command, CursorFilter, Kernel, KernelError, Read, ReadReply, Record, RecordData, Reply,
-    Subject, codes,
+    Row, Subject, codes,
 };
 use lattice_validate::RequiredScope as S;
 use std::collections::BTreeSet;
@@ -718,6 +718,57 @@ fn reads_are_refused_by_name_or_filtered() {
             },
         )
         .expect("the graph is granted");
+}
+
+/// T-521: the cell counts a snapshot carries are filtered like its rows — a
+/// grant-checked subject learns nothing of a vector on a node outside its
+/// grants, while the trusted host sees every one.
+#[test]
+fn a_filtered_snapshot_counts_no_vector_outside_the_grant() {
+    let (mut kernel, _dir) = open("authz-vector-counts");
+    let [p, t, _q, u] = two_subtrees(&mut kernel);
+    let rows = |node: NodeId, values: &[i64]| Command::RowAppend {
+        node,
+        set: key_of("task_table"),
+        rows: values
+            .iter()
+            .map(|v| Row {
+                k_skip: 0,
+                cells: vec![(key_of("log"), Value::I64(*v))],
+            })
+            .collect(),
+    };
+    kernel
+        .execute(0, &subject(), &rows(t, &[1, 2]))
+        .expect("rows on the granted task");
+    kernel
+        .execute(0, &subject(), &rows(u, &[3]))
+        .expect("rows on the other task");
+    grant(&mut kernel, "reader", "r", GrantTarget::Node(p)).expect("grant");
+    let r = scoped("r", &ALL);
+    let unscoped = Read::Snapshot {
+        graph: None,
+        subtree: None,
+        at_epoch: None,
+    };
+    let ReadReply::Snapshot(view) = kernel.read_as(0, &r, &unscoped).expect("filtered") else {
+        panic!("a snapshot");
+    };
+    let counted: BTreeSet<u32> = view.vectors.keys().map(|(node, _)| *node).collect();
+    assert_eq!(
+        counted,
+        BTreeSet::from([t.0]),
+        "only the granted subtree's task is counted"
+    );
+    let ReadReply::Snapshot(all) = kernel.read(0, &unscoped).expect("trusted") else {
+        panic!("a snapshot");
+    };
+    let counted: BTreeSet<u32> = all.vectors.keys().map(|(node, _)| *node).collect();
+    assert_eq!(
+        counted,
+        BTreeSet::from([t.0, u.0]),
+        "the trusted host sees both"
+    );
 }
 
 /// A trusted subject writes no `AUTHZ`; the same work under a trusted and a

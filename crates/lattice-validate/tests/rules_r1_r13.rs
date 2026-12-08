@@ -106,7 +106,7 @@ fn r7_monotone_writes() {
     let err = Validators::r7_monotone_write(M::Increasing, Some(&cur), &Value::I64(9))
         .expect_err("NOT_MONOTONE");
     assert_eq!(err.rule, "R7");
-    assert!(err.reason.contains("NOT_MONOTONE"));
+    assert!(err.reason.contains("increasing — lower value rejected"));
     // increasing: 10 == 10 → allowed (equal is conforming).
     assert!(Validators::r7_monotone_write(M::Increasing, Some(&cur), &Value::I64(10)).is_ok());
     // decreasing: 11 > 10 → rejected.
@@ -125,7 +125,7 @@ fn r7_monotone_writes() {
 fn r12_append_only_axis() {
     let err = Validators::r12_append_only(Some(5), 3).expect_err("k below max");
     assert_eq!(err.rule, "R12");
-    assert!(err.reason.contains("NOT_APPENDABLE"));
+    assert!(err.reason.contains("k 3 is below current max 5"));
     assert!(
         Validators::r12_append_only(Some(5), 5).is_ok(),
         "k == max is the next append slot"
@@ -144,7 +144,11 @@ fn r11_kernel_scope() {
     assert!(Validators::r11_scope(&reader, RequiredScope::ReadSubtree).is_ok());
     let err = Validators::r11_scope(&reader, RequiredScope::InvokeAction).expect_err("FORBIDDEN");
     assert_eq!(err.rule, "R11");
-    assert!(err.reason.contains("FORBIDDEN"));
+    assert!(
+        err.reason.contains("lacks required scope `invoke_action`"),
+        "{}",
+        err.reason
+    );
     let admin = [
         RequiredScope::ReadSubtree,
         RequiredScope::WriteStructure,
@@ -172,9 +176,13 @@ fn r2_containment() {
     let err = Validators::r2_containment(&key("subtask"), Some(&key("task")), &key("project"))
         .expect_err("CONTAINMENT");
     assert_eq!(err.rule, "R2");
-    assert!(err.reason.contains("CONTAINMENT"));
-    // Root type cannot nest.
-    assert!(Validators::r2_containment(&key("task"), None, &key("task")).is_err());
+    assert_eq!(
+        err.reason,
+        "`subtask` is nested under a node of type `project`"
+    );
+    // Root type cannot nest: the same finding, the kernel's hint says why.
+    let err = Validators::r2_containment(&key("task"), None, &key("task")).expect_err("root");
+    assert_eq!(err.reason, "`task` is nested under a node of type `task`");
 }
 
 /// R3: dependency acyclicity — closing a cycle rejected with the path.
@@ -201,7 +209,7 @@ fn r3_dependency_acyclicity() {
     // src=a ⇒ CYCLE rejected.
     let err = Validators::r3_acyclicity(&arrays, &dep_out, a, c).expect_err("cycle");
     assert_eq!(err.rule, "R3");
-    assert!(err.reason.contains("CYCLE"));
+    assert!(err.reason.contains("closes a dependency cycle"));
 }
 
 /// R3 (positive control): a DAG edge that does NOT close a cycle passes.
@@ -275,4 +283,50 @@ fn r1_r4_r5_facade_pins() {
     assert!(format!("{e2}").contains("absorbing"));
     // R1 lives in algebra::ParamError — exercised by algebra_sgt10.
     let _ = (e, e2);
+}
+
+/// T-521 (the first audit's F7, BACKLOG ED-79): a violation's reason states
+/// what was found and names no wire code. The code is the kernel's — on the
+/// `KernelError` it answers — and a reason that carried it too reached a
+/// client as `NOT_MONOTONE: NOT_MONOTONE: …`, `CONTAINMENT: CONTAINMENT: …`.
+#[test]
+fn a_reason_names_no_code() {
+    use lattice_schema::entities::Monotonicity as M;
+    let ten = Value::I64(10);
+    let reasons = [
+        Validators::r7_monotone_write(M::Increasing, Some(&ten), &Value::I64(9)).expect_err("R7"),
+        Validators::r7_monotone_write(M::Decreasing, Some(&ten), &Value::I64(11)).expect_err("R7"),
+        Validators::r12_append_only(Some(5), 3).expect_err("R12"),
+        Validators::r11_scope(&[RequiredScope::ReadSubtree], RequiredScope::InvokeAction)
+            .expect_err("R11"),
+        Validators::r2_containment(&key("subtask"), Some(&key("task")), &key("project"))
+            .expect_err("R2"),
+        Validators::r2_containment(&key("task"), None, &key("task")).expect_err("R2"),
+    ];
+    for violation in reasons {
+        let code_like = |word: &str| {
+            !word.is_empty() && word.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+        };
+        assert!(
+            !violation.reason.split(':').any(code_like),
+            "{}: `{}` names a code",
+            violation.rule,
+            violation.reason
+        );
+        assert!(
+            violation
+                .reason
+                .chars()
+                .find(|c| c.is_alphabetic())
+                .is_some_and(char::is_lowercase),
+            "{}: `{}` does not start a sentence of its own",
+            violation.rule,
+            violation.reason
+        );
+        assert_eq!(
+            violation.to_string(),
+            format!("{}: {}", violation.rule, violation.reason),
+            "the rule id is the violation's own name for itself"
+        );
+    }
 }

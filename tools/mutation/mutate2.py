@@ -36,6 +36,8 @@ COPY = pathlib.Path("/tmp/opencode/mutcopy")
 TARGET = "/tmp/opencode/mut-target"
 STATUS = pathlib.Path("/tmp/opencode/mutate.status")
 LOG = pathlib.Path("/tmp/opencode/mutate.log")
+# This process's pid: wait_on.sh tells a run in flight by it, not by a name.
+PID = pathlib.Path("/tmp/opencode/mutate.pid")
 
 
 def clock(seconds: float) -> str:
@@ -55,6 +57,7 @@ def main() -> int:
     env = dict(os.environ, CARGO_TARGET_DIR=TARGET)
 
     if not check_only:
+        PID.write_text(f"{os.getpid()}\n")
         STATUS.write_text("running\n")
         LOG.write_text("")
         started = time.time()
@@ -126,6 +129,7 @@ def main() -> int:
     lines = STATUS.read_text().splitlines()[1:]
     STATUS.write_text("finished\n" + "\n".join(lines) + "\n" + summary + "\n")
     LOG.open("a").write(summary + "\n")
+    PID.unlink(missing_ok=True)
     print(summary, flush=True)
     return 1 if tally["SURVIVED"] or tally["BROKEN"] or tally["SKIP"] else 0
 

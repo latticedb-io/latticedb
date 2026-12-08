@@ -18,14 +18,14 @@
 mod common;
 
 use common::*;
-use lattice_core::ids::NodeId;
+use lattice_core::ids::{AttrId, NodeId};
 use lattice_core::value::{Decimal, RecordValue, Value};
 use lattice_engine::algebra::GuardParams;
 use lattice_engine::dispatch::kinds;
 use lattice_schema::entities::ActorClass;
 use lattice_tx::{
     Budget, CellRow, Command, CursorFilter, GraphView, Kernel, KernelHandle, Read, ReadReply,
-    Reply, Row, Selector, SubtreeLockTable, codes, shutdown_shared,
+    Reply, Row, Selector, SubtreeLockTable, VectorSpan, codes, shutdown_shared,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -1666,4 +1666,145 @@ fn a_snapshot_scopes_to_a_graph_or_subtree_and_reads_your_own_txn() {
     );
     kernel.rollback_txn(5).expect("rollback");
     let _ = project;
+}
+
+// -- T-521: the audit's F1 -------------------------------------------------------
+
+fn cells_append(kernel: &mut Kernel, node: NodeId, attr: &str, cells: Vec<(u64, Value)>) {
+    kernel
+        .execute(
+            0,
+            &subject(),
+            &Command::CellsAppend {
+                node,
+                attr: key(attr),
+                cells,
+            },
+        )
+        .expect("cells append");
+}
+
+fn span(view: &GraphView, node: u32, attr: u16) -> Option<VectorSpan> {
+    view.vectors.get(&(node, AttrId(attr))).copied()
+}
+
+/// T-521 (the first audit's F1): a snapshot says how many cells each vector
+/// holds. `vectors`, by `(node, attr)`, carries the count and the keys the
+/// cells span — as of the epoch read, inside the scope asked, the same after
+/// a reopen — whether or not the vector has a cell at `k = 0`. A scalar
+/// attribute has no entry.
+#[test]
+fn a_snapshot_counts_each_vectors_cells_as_of_its_epoch_and_scope() {
+    let (dir, mut kernel, _project, tasks) = populated("vector-counts", 2);
+    let (a, b) = (tasks[0], tasks[1]);
+    let log = attr_id(&kernel, "log");
+    let reading = attr_id(&kernel, "reading");
+    let title = attr_id(&kernel, "title");
+
+    // Nothing written: no vector and no scalar is counted.
+    let view = snapshot(&mut kernel);
+    assert!(view.vectors.is_empty(), "{:?}", view.vectors);
+
+    // `a`: four cells from k = 0. `b`: two cells around a hole, none at 0.
+    log_rows(&mut kernel, a, &[1, 2]);
+    let two_cells = kernel.last_lsn();
+    log_rows(&mut kernel, a, &[3, 4]);
+    cells_append(
+        &mut kernel,
+        b,
+        "log",
+        vec![(5, Value::I64(9)), (9, Value::I64(10))],
+    );
+    let view = snapshot(&mut kernel);
+    assert_eq!(
+        span(&view, a.0, log),
+        Some(VectorSpan {
+            count: 4,
+            first_k: 0,
+            last_k: 3
+        })
+    );
+    assert_eq!(
+        span(&view, b.0, log),
+        Some(VectorSpan {
+            count: 2,
+            first_k: 5,
+            last_k: 9
+        }),
+        "a hole is not a cell"
+    );
+    // The k = 0 row is a vector's first cell where it has one — and only
+    // then; a scalar attribute is never a vector.
+    assert!(
+        view.scalars
+            .iter()
+            .any(|c| c.node == a.0 && c.attr.0 == log && c.k == 0)
+    );
+    assert!(
+        !view
+            .scalars
+            .iter()
+            .any(|c| c.node == b.0 && c.attr.0 == log),
+        "no cell at k = 0, no row"
+    );
+    assert_eq!(span(&view, a.0, title), None);
+    assert!(!view.vectors.contains_key(&(a.0, AttrId(title))));
+    // The rows stay the cells at k = 0 — a vector's other cells are a
+    // cursor's, however many it holds.
+    let mut rows: Vec<(u16, u64)> = view
+        .scalars
+        .iter()
+        .filter(|c| c.node == a.0)
+        .map(|c| (c.attr.0, c.k))
+        .collect();
+    rows.sort_unstable();
+    assert_eq!(rows, vec![(title, 0), (log, 0)]);
+
+    // A second vector on the same node counts on its own.
+    cells_append(&mut kernel, a, "reading", vec![(0, Value::F64(1.5))]);
+    let view = snapshot(&mut kernel);
+    assert_eq!(
+        span(&view, a.0, reading),
+        Some(VectorSpan {
+            count: 1,
+            first_k: 0,
+            last_k: 0
+        })
+    );
+    assert_eq!(
+        span(&view, a.0, log)
+            .map(|v| v.count)
+            .expect("log is still there"),
+        4
+    );
+
+    // As of the epoch after `a`'s first two cells: two, and no `reading`.
+    let early = snapshot_at(&mut kernel, two_cells);
+    assert_eq!(span(&early, a.0, log).map(|v| v.count), Some(2));
+    assert_eq!(span(&early, a.0, reading), None);
+    assert_eq!(span(&early, b.0, log), None, "b had nothing yet");
+
+    // Inside a scope: only the nodes in it.
+    let of_b = match read(
+        &mut kernel,
+        &Read::Snapshot {
+            graph: None,
+            subtree: Some(b),
+            at_epoch: None,
+        },
+    ) {
+        ReadReply::Snapshot(view) => view,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        of_b.vectors.keys().copied().collect::<Vec<_>>(),
+        vec![(b.0, AttrId(log))]
+    );
+
+    // The same after a reopen (the writer's lock is the first kernel's).
+    let live = view.vectors.clone();
+    kernel.close().expect("close");
+    let (mut reopened, _) = Kernel::open(&dir, options()).expect("reopen");
+    assert_eq!(snapshot(&mut reopened).vectors, live);
+    reopened.close().expect("close");
 }

@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-08 (before the restart) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-08 (after T-521) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,17 +10,57 @@
 
 ## Where we are
 
-- **START HERE after the restart (owner, 2026-12-08: "pin the state and the memory … start
-  implementation with a clean session").** The first external audit is read; the owner
-  approved decisions D1–D8 with the recommendations; **the plan is TASKS.md §"The
-  client/server plan (2026-12-08)"** — T-513…T-523, in this order: **T-521 → T-517 →
-  T-513 → T-514 → T-515 → T-516 → T-520 → T-519 → T-518 → T-522 → T-523.** None of it is
-  implemented. **Begin with T-521** (the auditor's defects), after the rule-10 re-read its
-  row asks for.
-  **Before the first line of code, read:** that plan section — the order, the six decisions
-  R1–R6 made under AGENTS rule 14 (tell the owner in the next report), the surveyed facts
-  (do not re-derive them), the steps per task; MANIFEST §10 "Client/server re-cut
-  (2026-12-08)"; and the task's own spec refs.
+- **START HERE: T-521 is done — the next task is T-517**, after the rule-10 re-read its
+  row asks for. The plan is TASKS.md §"The client/server plan (2026-12-08)": **T-521 →
+  T-517 → T-513 → T-514 → T-515 → T-516 → T-520 → T-519 → T-518 → T-522 → T-523**; of it
+  only T-521 is implemented.
+- **2026-12-08 — T-521 (the auditor's defects): `review`.** DEC-47 (SPEC-02 §12.47) is
+  the record, delegated under AGENTS rule 14 — **the owner is told in the report.**
+  BACKLOG ED-73…ED-79 are closed. F1: `GraphView.vectors` (`count`, `first_k`,
+  `last_k` per node and vector attribute; filtered by grants like the rows); the tool's
+  vector row is `kind: "vector"`, in text `10 (the first cell of a vector of 4, k 0…3)`,
+  and a vector with no cell at `k = 0` is listed where it had no row. F2:
+  `latticedb config show <profile>`; `examples/audit-log.toml` ships (the kit builder
+  copies it; the guide's §7 runs it in `quickstart.sh`); an error names the place of its
+  key; `--help` names the way. F3: the grammar is unchanged (a rule's key); a call is
+  refused naming `rule create`. F4 and F6 are said in `--help`, `docs/CLI.md` and the
+  kit's guide; MODEL §7 carries the bound. F7: reasons name no code — in
+  `lattice-validate` and the engine's `ParamError`; the mechanism had doubled
+  `CONTAINMENT` and a GUARD's `SCHEMA` reference too; a containment reason is now what
+  was found, the hint what is required.
+  **Found on the way (tell the owner):** **ED-81, fixed** — with a log FILE a one-shot
+  command's last lines were lost with it (16 of 20 `user create` left the day's file
+  empty): the writer is non-blocking and its guard sat in a static; `latticedb::logging::flush`
+  now runs after every tool command and after the Host's stop. **ED-82, open** — the
+  file log is lossy at capacity (`tracing_appender`'s default; 128 lines) on the
+  `security` channel too: backpressure or a dropped-line counter is the architect pair's
+  call, proposed for T-503. **ED-83, open** — the host config's 64 keys have no reference
+  a client reads (the docs said 66; the inventory is 64); proposed beside T-517's
+  generated set. **Tooling** (`tools/mutation`): `stress.sh` wrote `finished` below
+  `running`, where `wait_on.sh` never looked; each runner now leaves a pid file and the
+  wait reads it.
+  Tests: `latticedb-cli` audit_findings (15 — 11 failed before the fixes),
+  `lattice-tx` kernel_read_path +1 and kernel_authz +1, `latticedb` config_wpt10 +3 and
+  logging extended, `lattice-validate` rules_r1_r13 +1, `lattice-engine`
+  algebra_sgt10 +1; **758 in the workspace, green; fmt and clippy clean.** Mutations:
+  **41 — 41 killed, 0 survived, 0 broken** (`tools/mutation/mutants_t521.py`).
+  **Lessons.** (1) A flush is proved by its JOIN, not by a race: without it a one-shot
+  command lost its last line 16 of 20 times in a shell loop and 60 of 60 under a harness
+  — and still one mutant run in thirteen saw the tool-level test pass. The logging test
+  counts the worker's thread (`/proc/self/task`) before and after `flush`, with a
+  bounded wait; the tool-level kills (A01, L02) are by schedule and are marked so.
+  (2) `mutsync.sh`
+  syncs the tree IT LIVES IN: run the repository's copy by absolute path — run from the
+  copy it synced the copy to itself, and two mutants "survived" against a stale tree.
+  (3) `mutate2.py`'s third argument is not a mutant filter: it runs the whole file.
+  (4) A row's `k` is written by the row builder, so a mutant on the k = 0 filter
+  (`<= 1`) hid behind it: assert the row LIST, not a set. (5) `Lab`-style fixtures that
+  prepend the binary must not be handed an argv that already has it.
+  **Next:** T-517 (`latticedb init`, R3).
+  **Before the first line of code of a task, read:** that plan section — the order, the
+  six decisions R1–R6 made under AGENTS rule 14 (tell the owner in the next report), the
+  surveyed facts (do not re-derive them), the steps per task; MANIFEST §10
+  "Client/server re-cut (2026-12-08)"; and the task's own spec refs.
   **The owner's standing instructions (2026-12-08):** minor decisions are the lead agent's;
   a major, unobvious or ambiguous one is REPORTED — description, options, recommendation —
   and waits. No SDK before V1 is complete and the second audit has passed. The SQL-like

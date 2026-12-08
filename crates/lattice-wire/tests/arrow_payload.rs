@@ -326,6 +326,7 @@ fn a_snapshot_is_three_batches_keyed_by_node() {
             cell_row(0, 10, 0, Value::I64(1)),
             cell_row(2, 20, 0, Value::str("third").expect("string")),
         ],
+        vectors: BTreeMap::new(),
         graphs: BTreeMap::from([(1, key("pm"))]),
         attributes: BTreeMap::from([
             (
@@ -929,6 +930,7 @@ fn edge_kinds_are_the_registrys_own_bytes() {
             aux: 0,
         }],
         scalars: Vec::new(),
+        vectors: BTreeMap::new(),
         graphs: BTreeMap::from([(1, key("pm"))]),
         attributes: BTreeMap::new(),
     };

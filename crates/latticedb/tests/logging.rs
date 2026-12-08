@@ -2,7 +2,7 @@
 //! every channel under the global level except `security`, live level changes.
 
 use latticedb::logging::{
-    LogDest, LogFormat, LoggingConfig, LoggingError, Rotation, init, set_level,
+    LogDest, LogFormat, LoggingConfig, LoggingError, Rotation, flush, init, set_level,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -81,4 +81,52 @@ fn one_subscriber_json_lines_security_floor_and_live_level() {
         ],
         "{text}"
     );
+
+    // T-521: what the process wrote is on disk once `flush` returns — the
+    // file writer is non-blocking, and a one-shot command used to end before
+    // its last lines were written (16 of 20 audit logs came out empty).
+    // `flush` drops the writer's guard: the worker is told to stop, writes
+    // what it holds, and is joined. The join is what a test holds on to —
+    // whether one unwritten line reaches the file first is the worker's
+    // schedule, not a fact. After the flush the worker's thread is gone (its
+    // entry leaves /proc a moment after the join returns: the wait is bounded).
+    const BURST: usize = 100;
+    for i in 0..BURST {
+        tracing::info!(
+            target: "latticedb::security",
+            event = "security.before_the_end",
+            i
+        );
+    }
+    let before = threads();
+    flush().expect("flush");
+    flush().expect("a second flush is nothing");
+    let mut waited = Duration::ZERO;
+    while threads() >= before && waited < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+        waited += Duration::from_millis(10);
+    }
+    assert!(
+        threads() < before,
+        "the writer's worker ended with the flush (joined, it has written all it held); \
+         {before} threads before, {} after {waited:?}",
+        threads()
+    );
+    let text = std::fs::read_to_string(dir.join("latticedb.log")).expect("the log");
+    let events: Vec<&str> = text
+        .lines()
+        .filter_map(|l| {
+            let start = l.find("\"event\":\"")? + "\"event\":\"".len();
+            Some(&l[start..l[start..].find('"')? + start])
+        })
+        .collect();
+    assert_eq!(events.len(), 4 + BURST, "every line, with no wait");
+    assert_eq!(events.last().copied(), Some("security.before_the_end"));
+}
+
+/// The threads of this process (Linux: one entry per thread).
+fn threads() -> usize {
+    std::fs::read_dir("/proc/self/task")
+        .expect("/proc/self/task")
+        .count()
 }

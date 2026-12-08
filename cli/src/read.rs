@@ -9,16 +9,17 @@
 
 use crate::app::CliError;
 use crate::session::{Session, parse_key, parse_node, parse_u64};
-use lattice_core::ids::NodeId;
+use lattice_core::ids::{AttrId, NodeId};
 use lattice_core::value::Value;
 use lattice_schema::entities::AttrType;
 use lattice_schema::key::Key;
 use lattice_tx::read::{AlignedBatch, AlignedFilter, Batch, Budget, KeyScope};
-use lattice_tx::{CursorFilter, EventKind, Read, ReadReply, Selector};
+use lattice_tx::{CellRow, CursorFilter, EventKind, GraphView, Read, ReadReply, Selector};
 use latticedb_cli::args::{ArgError, Args};
 use latticedb_cli::output::{Dual, Out, absent};
 use latticedb_cli::value::{self, to_json};
 use serde_json::Value as Json;
+use std::collections::BTreeMap;
 
 fn arg(e: ArgError) -> CliError {
     CliError::Usage(e.to_string())
@@ -172,30 +173,108 @@ fn snapshot(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Resul
             ]
         })
         .collect();
-    let scalars: Vec<Vec<Dual>> = view
-        .scalars
-        .iter()
-        .map(|c| {
-            let key = lineage
-                .iter()
-                .find(|(_, known)| **known == c.attr)
-                .map(|(key, _)| key.clone());
-            let ty = key.as_ref().and_then(|k| ty_of(session, k));
-            let literal = value::render(&c.value, ty.as_ref(), session.catalog());
-            vec![
-                "scalar".into(),
-                c.node.into(),
-                nullable(key.map(|k| Json::String(k.as_str().to_string()))).into(),
-                c.k.into(),
-                c.lsn.into(),
-                Dual(to_json(&c.value, ty.as_ref(), session.catalog()), literal),
-            ]
-        })
-        .collect();
     section(out, "nodes", &NODE_COLUMNS, &nodes);
     section(out, "edges", &EDGE_COLUMNS, &edges);
-    section(out, "scalars", &SCALAR_COLUMNS, &scalars);
+    cells(session, out, &view, &lineage);
     Ok(())
+}
+
+/// The `scalars` section: every cell at `k = 0`, each as the attribute's
+/// one value — or, for a vector, as the first of the cells it holds, with
+/// their count; a vector with no cell at `k = 0` is listed by its count
+/// alone (T-521, the audit's F1: a vector's row read as one value). In JSON
+/// a vector's row is `kind: "vector"` and carries `count`, `first_k` and
+/// `last_k`; a scalar's row is unchanged.
+fn cells(session: &Session<'_>, out: &mut Out, view: &GraphView, lineage: &BTreeMap<Key, AttrId>) {
+    let mut by_key: BTreeMap<(u32, AttrId), Option<&CellRow>> = BTreeMap::new();
+    for cell in &view.scalars {
+        by_key.insert((cell.node, cell.attr), Some(cell));
+    }
+    for key in view.vectors.keys() {
+        by_key.entry(*key).or_insert(None);
+    }
+    let mut rows: Vec<Vec<Dual>> = Vec::new();
+    for ((node, attr), cell) in by_key {
+        let key = lineage
+            .iter()
+            .find(|(_, known)| **known == attr)
+            .map(|(key, _)| key.clone());
+        let ty = key.as_ref().and_then(|k| ty_of(session, k));
+        let span = view.vectors.get(&(node, attr)).copied();
+        let (kind, marker) = match (span, cell) {
+            (Some(s), Some(_)) => (
+                "vector",
+                Some(format!(
+                    "the first cell of a vector of {}, k {}…{}",
+                    s.count, s.first_k, s.last_k
+                )),
+            ),
+            (Some(s), None) => (
+                "vector",
+                Some(format!(
+                    "a vector of {}, k {}…{} — none at k = 0",
+                    count_text(s.count),
+                    s.first_k,
+                    s.last_k
+                )),
+            ),
+            (None, _) => ("scalar", None),
+        };
+        let shown = cell.map(|c| {
+            let literal = value::render(&c.value, ty.as_ref(), session.catalog());
+            Dual(
+                to_json(&c.value, ty.as_ref(), session.catalog()),
+                match &marker {
+                    Some(marker) => format!("{literal} ({marker})"),
+                    None => literal,
+                },
+            )
+        });
+        if out.is_json() {
+            let mut fields: Vec<(&str, Json)> = vec![
+                ("kind", Json::String(kind.into())),
+                ("node", Json::from(node)),
+                (
+                    "attr",
+                    nullable(key.map(|k| Json::String(k.as_str().to_string()))),
+                ),
+                ("k", cell.map_or(Json::Null, |c| Json::from(c.k))),
+                ("lsn", cell.map_or(Json::Null, |c| Json::from(c.lsn))),
+                ("value", shown.as_ref().map_or(Json::Null, |v| v.0.clone())),
+            ];
+            if let Some(s) = span {
+                fields.extend([
+                    ("count", Json::from(s.count)),
+                    ("first_k", Json::from(s.first_k)),
+                    ("last_k", Json::from(s.last_k)),
+                ]);
+            }
+            out.record(&fields);
+        } else {
+            rows.push(vec![
+                kind.into(),
+                node.into(),
+                nullable(key.map(|k| Json::String(k.as_str().to_string()))).into(),
+                cell.map_or_else(absent, |c| c.k.into()),
+                cell.map_or_else(absent, |c| c.lsn.into()),
+                shown.unwrap_or_else(|| {
+                    marker.map_or_else(absent, |m| Dual(Json::Null, format!("({m})")))
+                }),
+            ]);
+        }
+    }
+    if !rows.is_empty() {
+        out.note("scalars:");
+        out.table(&SCALAR_COLUMNS, &rows);
+    }
+}
+
+/// `2 cells`, `1 cell`.
+fn count_text(count: u64) -> String {
+    match count {
+        1 => "1 cell".to_string(),
+        n => format!("{n} cells"),
+    }
 }
 
 /// A section of one shape: a heading line in text, nothing in JSON (the

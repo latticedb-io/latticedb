@@ -385,11 +385,27 @@ pub struct GraphView {
     pub edges: Vec<EdgeRow>,
     /// Every in-scope cell at k = 0, by `(node, attr)`.
     pub scalars: Vec<CellRow>,
+    /// The cells each in-scope node holds of a vector attribute, by
+    /// `(node, attr)`: how many and on which keys — so that a row of
+    /// `scalars` that is a vector's cell at `k = 0` is known to be the first
+    /// of several, and a vector with no cell there is not invisible
+    /// (BACKLOG ED-73). A node with no cell of the attribute has no entry.
+    pub vectors: BTreeMap<(u32, AttrId), VectorSpan>,
     /// The graphs the nodes live in, by graph id.
     pub graphs: BTreeMap<u16, Key>,
     /// The attributes the scalar cells hold, by attribute id: the key and
     /// what the cells hold.
     pub attributes: BTreeMap<AttrId, (Key, CellType)>,
+}
+
+/// The cells one node holds of one vector attribute, for a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct VectorSpan {
+    pub count: u64,
+    /// The least key a cell sits on.
+    pub first_k: u64,
+    /// The greatest key a cell sits on — a hole between the two is no cell.
+    pub last_k: u64,
 }
 
 /// What one cursor column holds — identical for every batch of a cursor
@@ -817,18 +833,48 @@ pub fn graph_view(
             aux: r.aux,
         })
         .collect();
-    let mut scalars: Vec<CellRow> = state
+    // One pass over the cells: the rows at k = 0, and — for the vector
+    // attributes — how many cells each in-scope node holds and where.
+    let vectors: BTreeSet<AttrId> = state
         .machine()
-        .cells()
-        .filter(|((n, _, k), _)| k.0 == 0 && arrays.is_alive(*n) && in_scope(n.0))
-        .map(|((n, a, k), cell)| CellRow {
-            node: n.0,
-            attr: a,
-            k: k.0,
-            lsn: cell.lsn.0,
-            value: cell.value.clone(),
+        .compiled_ref()
+        .attr_ids
+        .iter()
+        .filter(|(key, _)| {
+            state
+                .catalog()
+                .attributes
+                .get(key)
+                .is_some_and(|def| matches!(def.attr_type, AttrType::Vector { .. }))
         })
+        .map(|(_, id)| *id)
         .collect();
+    let mut scalars: Vec<CellRow> = Vec::new();
+    let mut counts: BTreeMap<(u32, AttrId), VectorSpan> = BTreeMap::new();
+    for ((n, a, k), cell) in state.machine().cells() {
+        if !arrays.is_alive(n) || !in_scope(n.0) {
+            continue;
+        }
+        if k.0 == 0 {
+            scalars.push(CellRow {
+                node: n.0,
+                attr: a,
+                k: 0,
+                lsn: cell.lsn.0,
+                value: cell.value.clone(),
+            });
+        }
+        if vectors.contains(&a) {
+            let span = counts.entry((n.0, a)).or_insert(VectorSpan {
+                count: 0,
+                first_k: k.0,
+                last_k: k.0,
+            });
+            span.count += 1;
+            span.first_k = span.first_k.min(k.0);
+            span.last_k = span.last_k.max(k.0);
+        }
+    }
     // Declared defaults for absent cells (DEC-06): `lsn == 0` — no write
     // made them, no byte stores them.
     for node in &nodes {
@@ -885,6 +931,7 @@ pub fn graph_view(
         nodes,
         edges,
         scalars,
+        vectors: counts,
         graphs,
         attributes,
     })

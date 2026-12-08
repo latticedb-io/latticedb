@@ -39,9 +39,9 @@ Global flags come **before** the command.
 | `--host <dir>` | the Host directory |
 | `--db <key>` | the database to act on |
 | `--profile <name>` | host config: `dev`, `laptop`, `server`, `analytics` |
-| `--config <file.toml>` | host config from a file (`--profile` or `--config`) |
+| `--config <file.toml>` | host config from a file of your own (`--profile` or `--config`): every key, nothing defaulted (below) |
 | `--format text\|json` | `text` (default) or `json` — JSON Lines, one object per record |
-| `--subject <name>` | the author recorded in `ACTION` records (default `host`) |
+| `--subject <name>` | the author named in `ACTION` records (default `host`) — a label, not a login (below) |
 | `--secrets <file>` | the secrets file (default: the config's `auth.verifier_path`) |
 | `--help` | the usage text |
 
@@ -50,6 +50,26 @@ tunable comes from it (SPEC-03 §9.13), and a default would be a silent one.
 Loading it also installs the log subscriber it fixes (`observability.log_*`,
 ARCHITECTURE §12.1): the kernel's and audit events go to **stderr** (text or
 JSON lines per the config), data to stdout.
+
+**A file of your own.** A `--config` file holds **every key** of the host
+config (SPEC-02 §10): nothing is defaulted inside a file, and a missing or
+misspelled key is refused by name, with the section it belongs to — a
+top-level table that is missing is said to be so. To write one, print a
+profile as a file and change what you need:
+
+```
+latticedb config show dev > host.toml      # a profile as a file: dev | laptop | server | analytics
+latticedb config validate host.toml        # the strict check, before use
+latticedb-cli --host <dir> --config host.toml --db <key> status
+```
+
+`examples/audit-log.toml` ships as an annotated example: the `dev` profile
+with its log written as JSON to a file — the form `audit export` reads. The
+log file of a rotated destination is `<log_dest>.<date>`; a relative
+`log_dest`, like the `auth.*_path` files, is relative to the working
+directory of the process. Before the tool ends it writes its log out
+(`latticedb::logging::flush`): a one-shot command's last lines reach the
+file.
 
 ## Commands
 
@@ -155,7 +175,7 @@ state — the restart / replay identity check.
 |---|---|
 | `create-node` | `--graph <g> --type <t> [--parent <id>] [attr=value …]` |
 | `delete-node` | `<id> [--cascade]` |
-| `link` | `<src> <dst> --kind and\|or\|kofn\|guard\|inhibit\|xor\|mirror\|weighted [--aux <n>] [--guard <sigma>,<tau>[,lag=<ms>][,predicate=<rule>]]` — a GUARD's σ first, τ second; `lag` counts from the moment its condition holds (the source reaching σ, or the link when it already holds) and starts over if the condition stops holding; `predicate` is a NamedRule evaluated on the SOURCE (SPEC-01 §19 DEC-13) |
+| `link` | `<src> <dst> --kind and\|or\|kofn\|guard\|inhibit\|xor\|mirror\|weighted [--aux <n>] [--guard <sigma>,<tau>[,lag=<ms>][,predicate=<key>]]` — a GUARD's σ first, τ second; `lag` counts from the moment its condition holds (the source reaching σ, or the link when it already holds) and starts over if the condition stops holding; `predicate` is the **key of a rule** declared in the schema, a NamedRule evaluated on the SOURCE (SPEC-01 §19 DEC-13) |
 | `unlink` | `<edge id>` |
 | `set-attr` | `<id> <attr> <value>` |
 | `append-rows` | `<id> --set <table_set> --rows "<cells>[;<cells>…]"` — cells `,`-separated `attr=value`; a row may open with `skip=<n>` |
@@ -166,11 +186,23 @@ state — the restart / replay identity check.
 A reply is a record: the created node id, the edge id, the first `k` and the
 count of a row append, an action's `from`/`to`/spawned/cancelled.
 
+A guard's predicate is **a rule's key, never a predicate call**. A predicate
+is schema (P3: none is defined on a command line): it is declared once in a
+schema file — `rule create amount_gte_5 attr_cmp(amount,gte,5)` — applied
+with `schema apply`, and the link names its key:
+
+```
+latticedb-cli … link 1 2 --kind guard --guard failed,auto_settle,predicate=amount_gte_5,lag=5000
+```
+
+`--guard` separates its parts with commas, so a call written there is cut by
+them; the refusal names the call and the line that declares it.
+
 ### Reads (SPEC-02 §8) and watches (§9)
 
 | Command | Shape |
 |---|---|
-| `snapshot` | `[--graph <g>] [--subtree <id>] [--at-epoch <lsn>]` — nodes, edges, scalars as of one epoch |
+| `snapshot` | `[--graph <g>] [--subtree <id>] [--at-epoch <lsn>]` — nodes, edges and the cells at `k = 0` as of one epoch; a vector's row says how many cells it holds (below); `--at-epoch` reads back to the last checkpoint (below) |
 | `read-node` | `<id>` — the node, its scalars, a head/tail preview of every vector |
 | `cursor` | `--attr <a>` (one column) or `--key-type <kt>` (key-aligned) — one-shot: opens, drains, closes. With `--attr`, `--kernel latest` (the cell with the greatest key per node), `--kernel top:<k>:<greatest\|least>` (the last / first `k` cells per node) or `--kernel agg:<sum\|avg\|min\|max\|count\|first\|latest>` (one value per node over its cells) folds each node's cells instead of listing them (SPEC-02 §12.14); `sum`/`avg` need a numeric attribute, `avg` never a decimal; a sum that does not fit is refused `LIMIT_EXCEEDED` |
 | `blockers` | `<id>` — kind, transition, detail |
@@ -190,6 +222,31 @@ In a script, `cursor open <flags>` prints a cursor id, `cursor fetch <id>
 
 `watch` in library mode drains the retained event buffer from an LSN; the
 long-running subscription is the wire's (T-319).
+
+**A snapshot and a vector.** `snapshot` lists the cell at `k = 0` of every
+attribute a node holds. A scalar's row is `kind: scalar`. A vector's row is
+`kind: "vector"` and carries `count`, `first_k` and `last_k`: the cell shown
+is the first of `count`, and a vector with no cell at `k = 0` (a row append
+that opened with `skip=<n>`, explicit keys) is listed by its count alone —
+`k`, `lsn` and `value` are null, and the text says `none at k = 0`. In text
+the marker is in the value column:
+
+```
+scalar  1     title  0  10   "T"
+vector  1     log    0  13   10 (the first cell of a vector of 4, k 0…3)
+vector  2     log         (a vector of 1 cell, k 2…2 — none at k = 0)
+```
+
+`read-node <id>` shows each vector's count and its first and last cells;
+`cursor --attr <name>` lists every cell.
+
+**Time travel's bound.** `--at-epoch <lsn>` answers the state as of the last
+committed transaction at or before `lsn`. The **oldest readable epoch is the
+retained snapshot's**: the LSN of the last checkpoint (`created_lsn`) — an
+explicit `checkpoint`, or the automatic one `storage.checkpoint_journal_bytes`
+triggers. An epoch before it is refused `NOT_FOUND`, and the message names
+the oldest readable epoch; an epoch after the current one is `INVALID_KEY`.
+Without a checkpoint, every epoch of the journal is readable.
 
 ### Schema (SPEC-01 §16–§17)
 
@@ -322,7 +379,9 @@ $ latticedb-cli --host /data/latticedb --format json database list
 ```
 
 A snapshot is three sections (`nodes:`, `edges:`, `scalars:`) with a `kind`
-per line in JSON. A key-aligned row carries each present cell as
+per line in JSON — `node`, `edge`, and for a cell `scalar` or `vector` (the
+row of a vector's first cell, or of a vector with none at `k = 0`; above).
+A key-aligned row carries each present cell as
 `value@lsn` (text) or `{"lsn","value"}` (JSON); an absent cell is empty
 (text) or `null` (JSON). A cell's text is the literal that parses back to it.
 
@@ -331,7 +390,7 @@ per line in JSON. A key-aligned row carries each present cell as
 | Code | Meaning |
 |---|---|
 | 0 | ok |
-| 1 | refused — `CODE: hint — detail` on stderr, a SPEC-02 §7 registry name; a plan with rejections; a failed `verify` |
+| 1 | refused — `CODE: hint — detail` on stderr, a SPEC-02 §7 registry name, named once; a plan with rejections; a failed `verify` |
 | 2 | usage — the command line, a key, a value, or the host config does not parse |
 | 3 | I/O or internal |
 
@@ -346,6 +405,26 @@ does not define is an error that names it and lists what the command takes;
 nothing is silently ignored. A flag's value never starts with `--`. A
 repeatable flag (`--require`, `--actor`, `--effect`, `--set`, `--lock`,
 `--where`) may be given many times.
+
+## The embedded mode trusts the operating-system user
+
+The tool works on the database's files directly, with the rights of the user
+running it — as any program does that opens a file this user owns. **It asks
+for no password and checks no grant**: what the operating system lets that
+user do to the directory, the tool does.
+
+- `--subject <name>` only names the author recorded in `ACTION` records — a
+  label on the record, not a login. A write `--subject bob` needs no
+  credentials; nothing is authenticated, and nothing is authorized.
+- `user create`, `user passwd`, `user drop` define **subjects of the server**
+  (SPEC-02 §12.15), and `grant` / `revoke` the **rights of a network session**:
+  both act on the sessions of `latticedb serve`, where every connection is
+  authenticated by the policy table and every command is checked against the
+  subject's grants (SPEC-02 §12.18). Here they are bookkeeping: the tool runs
+  as the trusted library-mode host (SPEC-02 §4, `trust`) and is never checked
+  itself; the grants it writes bind wire sessions.
+- Access to the data is the directory's: give the directory to the users who
+  may read or change the database, and to nobody else.
 
 ## One process, one writer
 

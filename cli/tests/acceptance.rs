@@ -1070,7 +1070,7 @@ fn t_325_a_guard_takes_a_lag_and_a_predicate_through_the_binary() {
             "failed,auto_settle,extra=1",
         ],
     );
-    assert!(stderr.contains("predicate=<rule>"), "{stderr}");
+    assert!(stderr.contains("predicate=<key>"), "{stderr}");
     // An unknown rule is the kernel's word.
     let stderr = lab.fails(
         1,

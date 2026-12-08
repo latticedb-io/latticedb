@@ -15,7 +15,7 @@ the gap notes and the in-process test sets stay in the internal report.
   ├── .dockerignore
   ├── SHA256SUMS
   ├── docker/                Dockerfile, entrypoint.sh, docker-compose.yml
-  ├── examples/              schema.txt, tour.txt, quickstart.sh, quickstart.out
+  ├── examples/              schema.txt, tour.txt, audit-log.toml, quickstart.sh, quickstart.out
   └── tests/                 SUMMARY.md, and per set: SUMMARY.md, tests/, evidence/
 
 `--report` is the internal report the test logs come from (the newest under
@@ -172,6 +172,8 @@ def main():
     (kit_dir / "docker" / "entrypoint.sh").chmod(0o755)
     for name in ("schema.txt", "tour.txt", "quickstart.sh"):
         shutil.copy2(KIT / "examples" / name, kit_dir / "examples" / name)
+    # The example host configuration ships in the repository (TASKS.md T-521).
+    shutil.copy2(root / "examples" / "audit-log.toml", kit_dir / "examples" / "audit-log.toml")
     shutil.copy2(KIT / ".dockerignore", kit_dir / ".dockerignore")
     (kit_dir / "examples" / "quickstart.sh").chmod(0o755)
     # The guide's own sequence, on this build: the transcript is an artifact.

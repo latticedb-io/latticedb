@@ -10,6 +10,8 @@
 //! - `observability.log_level` is the one level knob; [`set_level`] applies a
 //!   change live (hot-reload class, SPEC-02 §10).
 //! - Destination: stderr (default) or a file with hourly / daily rotation.
+//!   The file writer is non-blocking: a process that is about to end calls
+//!   [`flush`], or its last lines are lost with it.
 //! - Law: no secret ever reaches a log line.
 
 use std::fmt;
@@ -217,6 +219,21 @@ pub fn init(config: &LoggingConfig) -> Result<(), LoggingError> {
             .map_err(|_| LoggingError::Io("log writer state poisoned".into()))? = Some(worker);
     }
     let _ = FILTER.set(handle);
+    Ok(())
+}
+
+/// Write out what is still in flight before the process ends. The file
+/// writer is non-blocking and its worker guard lives in a static — and a
+/// static is never dropped — so without this the last lines of a one-shot
+/// command died with it: found by T-521, when 16 of 20 `user create` left
+/// the day's file empty. Dropping the guard flushes and joins the worker;
+/// a second call does nothing, and stderr needs none.
+pub fn flush() -> Result<(), LoggingError> {
+    let guard = WORKER
+        .lock()
+        .map_err(|_| LoggingError::Io("log writer state poisoned".into()))?
+        .take();
+    drop(guard);
     Ok(())
 }
 

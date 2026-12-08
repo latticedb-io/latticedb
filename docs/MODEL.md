@@ -239,6 +239,15 @@ no grant at all is `FORBIDDEN`); and the server's ownership of the cursors' life
 `forget_cursors(session)` when a session ends, `gc_cursors()` past the idle TTL (§8's
 "server-side GC" was never swept before T-406).
 
+**[S] A snapshot says what a vector holds** (SPEC-02 §12.47 (2); T-521 — the first
+audit's F1): `GraphView.vectors`, by `(node, attr)`, carries `count`, `first_k` and
+`last_k` beside `scalars` (the cells at `k = 0`) — as of the epoch read, inside the
+scope asked, filtered by grants like the rows. **[D]** A vector with no cell at
+`k = 0` (a row append opened with `skip=<n>`, explicit keys) is in `vectors` and in no
+row of `scalars`: a reader that listed `scalars` alone showed nothing of it. The tool
+prints a vector's row as `kind: "vector"` with the three fields; the wire carries
+none of them yet (DEC-45's, T-515).
+
 **[S] The schema plane over the wire** (SPEC-02 §7, §12.33; T-409): `SCHEMA_PLAN` and
 `SCHEMA_TXN` carry ops as typed entries — `kind` (SPEC-01 §16's registry order, `0..=30`)
 and the op's fields; a field number has ONE meaning whatever op it sits on
@@ -438,6 +447,13 @@ checkpoint makes a stream seek again.
   snapshot marker** used by consistent / time-travel reads.
 - **[S] pinned:** the global marker is the COMMIT LSN of the last committed txn a read
   saw (SPEC-02 §12.10).
+- **[D] Time travel's bound is the retained snapshot's** (the kernel's `state_at`;
+  SPEC-02 §12.47): `at_epoch` reads from the MANIFEST's `created_lsn` — the LSN of the
+  last checkpoint, explicit or automatic — to the current epoch. Older is `NOT_FOUND`,
+  the hint naming the oldest readable epoch; later is `INVALID_KEY`. A fresh database
+  stands at its first, empty snapshot (`created_lsn = 0`): without a checkpoint every
+  epoch is readable, and the journal is never truncated in v1 — the bound moves with
+  checkpoints, not with time.
 
 ## 8. Journal and transactions [S]
 
@@ -824,3 +840,6 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-407 row | SFT-6.3 taken as closed since T-109 | the binding row's level is integration and its target is "checkpoint with audit_retain": a storage function's unit test is not that, and the kernel never calls the function | T-407 closes the export's half at integration level; the retention half is ED-16's, T-503's (DEC-42 (5)) |
 | T-407 kernel | the export's destination was checked inside the copy — after the checkpoint | a refused export had spent a checkpoint: the generation moved for nothing | `backup::check_destination` before `run_checkpoint`; `the_export_is_the_one_writer_s_…` — found by the test |
 | T-407 tests | serde_json's own wording for "not JSON" pinned as an exact string | it is the library's, and it moves with the input ("expected value" for `hello`, "trailing characters" for a timestamped text line) | the file, the line and the law are pinned; the library's wording by its ends |
+| T-521 F7 | "a code printed twice" read as one validator's reason (R7's `NOT_MONOTONE:`) | the mechanism is a lower layer's text carrying the code its `KernelError` names — and it doubled `CONTAINMENT` (R2) and a GUARD's unresolved reference (`ParamError`) the same way | a reason names no code, pinned per layer (`lattice-validate`, `lattice-engine`); SPEC-02 §12.47 (5) |
+| T-521 F2 | the example configuration's test found an empty log and was read as a race in the test | the file writer is non-blocking and its guard sat in a static, which is never dropped: a one-shot process ended before its lines were written — 16 of 20 audit logs came out empty | `logging::flush` before a process ends; SPEC-02 §12.47 (4) |
+| T-521 F1 | a vector's `k = 0` row taken as "a scalar with a hidden tail" — the count was the fix | a vector with no cell at `k = 0` (`skip=<n>`, explicit keys) had no row at all | `GraphView.vectors` lists every vector that holds cells, §5 above |

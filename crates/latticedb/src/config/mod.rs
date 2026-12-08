@@ -64,29 +64,91 @@ fn err(msg: impl Into<String>) -> ConfigError {
     }
 }
 
-/// Augment a TOML error with the section it occurred in (WPT-10.5: startup
-/// errors must name the offending key and section).
+/// Augment a TOML error with the place its key sits in (WPT-10.5: startup
+/// errors must name the offending key and section). The TOML reader reports
+/// a missing field at its table — the root table as an empty span at the
+/// document's start, a `[header]` table at its header's key — and every
+/// other error at the key, the value or the token it rejects.
 fn annotate(text: &str, e: &toml::de::Error) -> ConfigError {
     let base = e.message().to_string();
-    let section = e.span().and_then(|span| section_at(text, span.start));
-    match section {
-        Some(s) => err(format!("{base} (in section [{s}])")),
-        None => err(base),
+    let Some(span) = e.span() else {
+        return err(base);
+    };
+    let start = floor_boundary(text, span.start);
+    // The root table's own error: a top-level field. Line 0 may open a
+    // table — that table is not where a top-level key belongs.
+    if span.start == 0 && span.is_empty() {
+        let missing = base
+            .strip_prefix("missing field `")
+            .and_then(|rest| rest.split_once('`'))
+            .map(|(field, _)| field);
+        return err(match missing {
+            Some(field) => format!("{base} (at the top level: the file has no `[{field}]` table)"),
+            None => format!("{base} (at the top level)"),
+        });
+    }
+    let line = line_at(text, start);
+    match header_of(line) {
+        // The header's own key is the error: a table that lacks a field, or
+        // a table that is not known (`unknown field` on a header line).
+        Some(path) if e.message().starts_with("unknown field") => {
+            let place = match path.rsplit_once('.') {
+                Some((parent, _)) => format!("not a table of `[{parent}]`"),
+                None => "not a top-level table".to_string(),
+            };
+            err(format!("{base} (the table header `[{path}]`: {place})"))
+        }
+        Some(path) => err(format!("{base} (in section `[{path}]`)")),
+        None => match section_above(text, start) {
+            Some(path) => err(format!("{base} (in section `[{path}]`)")),
+            None => err(format!("{base} (at the top level)")),
+        },
     }
 }
 
-/// The last `[header]` table path at or before `offset` bytes.
-fn section_at(text: &str, offset: usize) -> Option<String> {
-    let upto = &text[..offset.min(text.len())];
-    let line_no = upto.matches('\n').count();
-    let lines: Vec<&str> = text.lines().take(line_no + 1).collect();
-    for line in lines.iter().rev() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            return Some(trimmed[1..trimmed.len() - 1].to_string());
-        }
+/// `offset`, moved back to the character it is inside.
+fn floor_boundary(text: &str, offset: usize) -> usize {
+    let mut at = offset.min(text.len());
+    while !text.is_char_boundary(at) {
+        at = at.saturating_sub(1);
     }
-    None
+    at
+}
+
+/// The line holding `offset`, without its end of line.
+fn line_at(text: &str, offset: usize) -> &str {
+    let start = text[..offset].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[offset..].find('\n').map_or(text.len(), |i| offset + i);
+    &text[start..end]
+}
+
+/// The table path a header line opens — `[auth]`, `[resources.allocator]`,
+/// `[[rules]]` — else `None`. A header line holds its header and at most a
+/// comment after it.
+fn header_of(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix('[')?;
+    let rest = rest.strip_prefix('[').unwrap_or(rest);
+    let end = rest.find(']')?;
+    let after = rest[end + 1..].trim_start();
+    let after = after.strip_prefix(']').unwrap_or(after).trim_start();
+    (after.is_empty() || after.starts_with('#')).then(|| rest[..end].trim())
+}
+
+/// The last header opened before the line holding `offset`.
+fn section_above(text: &str, offset: usize) -> Option<&str> {
+    let before = &text[..offset];
+    let mut end = before.rfind('\n')?;
+    loop {
+        let start = before[..end].rfind('\n').map_or(0, |i| i + 1);
+        if let Some(path) = header_of(&before[start..end]) {
+            return Some(path);
+        }
+        if start == 0 {
+            return None;
+        }
+        end = start - 1;
+    }
 }
 
 // ---------------------------------------------------------------------------

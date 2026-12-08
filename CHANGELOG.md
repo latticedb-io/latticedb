@@ -276,7 +276,26 @@ and, where a contract decision is involved, its DEC.
   guide whose every example is run on the build, and the logs of the tests that
   drove the tool as a client does. Built for a black-box audit: its documents
   name nothing of the inside.
-
+- **T-521: the first external audit's defects** (BACKLOG ED-73…ED-79;
+  SPEC-02 §12.47 — DEC-47). **`latticedb config show <profile>`** prints one
+  of the four profiles as the TOML of a `--config` file — every key, checked
+  to read back as the same configuration: how a file of one's own starts.
+  **An example ships**: `examples/audit-log.toml`, the `dev` profile with its
+  log written as JSON to a file — the form `audit export` reads; the audit
+  kit carries it and its guide has a section on it. **A snapshot says what a
+  vector holds** (the audit's F1): `GraphView.vectors` carries each node's
+  `count`, `first_k` and `last_k` per vector attribute; the tool prints a
+  vector's row as `kind: "vector"` with the three fields, and in text
+  `10 (the first cell of a vector of 4, k 0…3)` — a vector with no cell at
+  `k = 0`, invisible before, is listed with its count. **`latticedb::logging::flush`**
+  writes the log out before a process ends (below). **Said plainly**, in
+  `--help`, `docs/CLI.md` and the audit kit's guide: the embedded mode trusts
+  the operating-system user (`--subject` names an author and authenticates
+  nobody; `user` and `grant` act on network sessions), and time travel reads
+  back to the last checkpoint only. Tests: `latticedb-cli` audit_findings
+  (15), `lattice-tx` kernel_read_path +1 and kernel_authz +1,
+  `latticedb` config_wpt10 +3 and logging extended, `lattice-validate`
+  rules_r1_r13 +1, `lattice-engine` algebra_sgt10 +1.
 
 ### Changed
 
@@ -287,9 +306,52 @@ and, where a contract decision is involved, its DEC.
   `(sigma, tau)`, naming an optional lag and predicate. This build opens every earlier
   database; a database it has written a GUARD into does not open in an earlier build
   (T-325, DEC-13).
+- **T-521: a snapshot's vector row** (SPEC-02 §12.47 (2)). In JSON a vector's
+  row is `kind: "vector"` and carries `count`, `first_k` and `last_k`; it was
+  `kind: "scalar"`, indistinguishable from a scalar's one value. A scalar's
+  row is unchanged. **BREAKING for a reader that took every `kind: "scalar"`
+  row of a snapshot as a scalar.**
+- **T-521: `--guard …,predicate=<key>`** (the plan's R4): `--help` and
+  `docs/CLI.md` say the predicate is the key of a rule declared in a schema
+  file; a predicate call written on the flag is refused as usage, naming the
+  call and `rule create`. The grammar is unchanged.
+- **T-521: a host config error names the place of its key** (WPT-10.5): a
+  missing top-level table is `at the top level: the file has no `[network]`
+  table` — it was reported in the section of whatever table opened the file;
+  a table header that is not known is named as that header. The section is
+  quoted: `(in section `[auth]`)`.
+- **T-521: refusal reasons name no code.** `NOT_MONOTONE: attribute declares
+  increasing — lower value rejected`, `SCHEMA: sigma must be a state of … —
+  GUARD reference `predicate=…` unresolved`: a reason no longer repeats the
+  code the error names. A containment refusal's reason is what was found
+  (`the parent node is of type `project``); what the type requires is the
+  hint beside it, once (`CONTAINMENT: type `task` requires parent type
+  `project` — `task` is nested under a node of type `task``).
 
 ### Fixed
 
+- **T-521: a one-shot command's last log lines were lost with it** (found by
+  the example configuration's test; SPEC-02 §12.47 (4)). With
+  `observability.log_dest` a file, the log is written by a non-blocking
+  worker whose guard sat in a static — never dropped, never flushed: 16 of 20
+  `user create` left the day's file empty, so the audit channel a file log
+  exists for was unreachable. The tool flushes after every command and the
+  Host after its stop (`latticedb::logging::flush`): 40 of 40 whole.
+- **T-521: a code printed twice** (the audit's F7): `latticedb-cli:
+  NOT_MONOTONE: NOT_MONOTONE: …` — the validator's reason carried the code
+  the tool prints in front of it. The reasons of R2, R3, R7, R11, R12 and of
+  the engine's `ParamError` state what was found; the code is the
+  `KernelError`'s alone. The same mechanism had doubled `CONTAINMENT` and a
+  GUARD's unresolved reference.
+- **T-521: a vector hid its cells in a text `snapshot`** (the audit's F1): the
+  row of a vector's first cell read as the attribute's one value. It now says
+  it is the first of how many, and a vector whose first cell is not at
+  `k = 0` is listed where it had no row at all.
+- **T-521: the wait tool gave up on a running suite** (`tools/mutation`): the
+  stress runner's `finished` marker was appended below `running`, where the
+  wait never looked, and the wait told a run in flight by a process name it
+  did not match. Each runner now leaves its pid in a file and replaces
+  `running` on line 1 when it ends.
 - **The SCRAM path ignored the connection's TLS state**: the policy was matched
   with `any`, so a `tls = require` rule never admitted a TLS connection and a
   `tls = none` rule never admitted plaintext. The engine now takes the state

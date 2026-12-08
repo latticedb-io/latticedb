@@ -594,6 +594,207 @@ fn the_host_binary_takes_the_config_verbs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The Host binary, through the evidence recorder (TASKS.md T-509).
+fn host(args: &[&str]) -> (i32, String, String) {
+    let mut argv = vec![env!("CARGO_BIN_EXE_latticedb").to_string()];
+    argv.extend(args.iter().map(|arg| (*arg).to_string()));
+    let out = latticedb_tests::evidence::output(&argv, |command| command.output())
+        .expect("the Host binary spawns");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn repo_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("repo root")
+}
+
+/// The `[observability]` table of a profile's file, complete.
+fn observability_of(profile: &str) -> String {
+    let start = profile
+        .find("[observability]")
+        .expect("a profile has the table");
+    profile[start..].to_string()
+}
+
+/// T-521 (the audit's F2, BACKLOG ED-74): `latticedb config show <profile>`
+/// prints a profile as the TOML of a `--config` file — every key, and
+/// reading back as the same configuration — for each of the four; a name
+/// that is no profile is refused with the four that are.
+#[test]
+fn config_show_prints_a_profile_as_a_file_that_reads_back() {
+    for name in ["dev", "laptop", "server", "analytics"] {
+        let (code, stdout, stderr) = host(&["config", "show", name]);
+        assert_eq!(code, 0, "{name}: {stderr}");
+        assert!(
+            stdout
+                .lines()
+                .next()
+                .is_some_and(|first| first.starts_with("# latticedb config show")),
+            "{name}: {stdout}"
+        );
+        let tables = |text: &str| text.lines().filter(|line| line.starts_with('[')).count();
+        assert_eq!(tables(&stdout), 8, "{name}: every table is in the file");
+        let shown = parse_config(&stdout).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(shown, load_profile(name).expect("the profile"), "{name}");
+        let keys = toml_keys(&shown);
+        assert_eq!(keys.len(), INVENTORY, "{name}: every key is in the file");
+    }
+    let (code, stdout, stderr) = host(&["config", "show", "production"]);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty());
+    assert!(
+        stderr.contains("unknown profile `production`")
+            && stderr.contains("dev, laptop, server, analytics"),
+        "{stderr}"
+    );
+    let (code, usage, _) = host(&[]);
+    assert_eq!(code, 0);
+    assert!(usage.contains("config show <profile>"), "{usage}");
+    let (code, stdout, _) = host(&["config", "show"]);
+    assert!(
+        code == 0 && stdout.contains("config show <profile>"),
+        "the usage: {stdout}"
+    );
+}
+
+/// T-521 (the audit's F2): an error names the place its key is in. A
+/// top-level table that is missing was reported in the section of whatever
+/// table opened the file (WPT-10.5: the key AND its section).
+#[test]
+fn an_error_names_the_place_of_its_key() {
+    let at_top = "missing field `network` (at the top level: the file has no `[network]` table)";
+    // The audit's file: complete tables, and not `network` — the table that
+    // opens the file is not the section a top-level key belongs to.
+    let observability = observability_of(DEV_TOML);
+    let auth = DEV_TOML
+        [DEV_TOML.find("[auth]").expect("auth")..DEV_TOML.find("[engine]").expect("engine")]
+        .to_string();
+    for text in [
+        observability.clone(),
+        format!("{auth}{observability}"),
+        String::new(),
+        String::from("# a comment, and nothing else\n"),
+        format!("\n\n{observability}"),
+    ] {
+        let err = parse_config(&text).expect_err("no network");
+        assert_eq!(err.message, at_top, "{text:?}");
+    }
+    // A key missing inside a table: that table — whichever it is.
+    for (key, section) in [
+        ("credit_frames", "network"),
+        ("verifier_path", "auth"),
+        ("purge_delay_ms", "resources.allocator"),
+    ] {
+        let line = DEV_TOML
+            .lines()
+            .find(|line| line.starts_with(&format!("{key} =")))
+            .expect("the key is in the profile");
+        let without = DEV_TOML
+            .lines()
+            .filter(|l| *l != line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let err = parse_config(&without).expect_err("a key is missing");
+        assert_eq!(
+            err.message,
+            format!("missing field `{key}` (in section `[{section}]`)"),
+            "{key}"
+        );
+    }
+    let err = parse_config(&DEV_TOML.replace("parts = 4\n", ""))
+        .expect_err("a key of a nested table is missing");
+    assert_eq!(
+        err.message,
+        "missing field `parts` (in section `[resources.memory_budget_shares]`)"
+    );
+    // A key that is not known, a value of the wrong type: the section they sit in.
+    let err = parse_config("[network]\nmax_frame_byte = 1\n").expect_err("typo");
+    assert!(
+        err.message.starts_with("unknown field `max_frame_byte`")
+            && err.message.ends_with("(in section `[network]`)"),
+        "{}",
+        err.message
+    );
+    let err = parse_config("[network]\nkeepalive_misses = \"3\"\n").expect_err("type");
+    assert!(
+        err.message.starts_with("invalid type: string \"3\"")
+            && err.message.ends_with("(in section `[network]`)"),
+        "{}",
+        err.message
+    );
+    let err = parse_config("foo = 1\n").expect_err("root key");
+    assert!(
+        err.message.starts_with("unknown field `foo`")
+            && err.message.ends_with("(at the top level)"),
+        "{}",
+        err.message
+    );
+    // A table that is not known is named as the table it claims to be.
+    let err = parse_config("[networ]\nmax_frame_bytes = 1\n").expect_err("typo'd table");
+    assert!(
+        err.message.starts_with("unknown field `networ`")
+            && err
+                .message
+                .ends_with("(the table header `[networ]`: not a top-level table)"),
+        "{}",
+        err.message
+    );
+    let err = parse_config("[[rules]]\nlistener = \"x\"\n").expect_err("an array of tables");
+    assert!(
+        err.message.starts_with("unknown field `rules`")
+            && err
+                .message
+                .ends_with("(the table header `[rules]`: not a top-level table)"),
+        "{}",
+        err.message
+    );
+    let err =
+        parse_config("[resources.allocatr]\nbackend = \"mimalloc\"\n").expect_err("typo'd table");
+    assert!(
+        err.message
+            .ends_with("(the table header `[resources.allocatr]`: not a table of `[resources]`)"),
+        "{}",
+        err.message
+    );
+}
+
+/// T-521: the example that ships is the `dev` profile with two lines changed
+/// — where the log goes, and its format — and the Host binary accepts it.
+#[test]
+fn the_shipped_example_is_the_dev_profile_with_a_file_log() {
+    let path = repo_root().join("examples").join("audit-log.toml");
+    let text = std::fs::read_to_string(&path).expect("examples/audit-log.toml ships");
+    let mut example = parse_config(&text).expect("the example is a valid host config");
+    assert_eq!(
+        (
+            example.observability.log_dest.as_str(),
+            example.observability.log_format
+        ),
+        ("/data/latticedb.log", LogFormat::Json)
+    );
+    example.observability.log_dest = "stderr".into();
+    example.observability.log_format = LogFormat::Text;
+    assert_eq!(
+        example,
+        load_profile("dev").expect("dev"),
+        "two lines differ, no more"
+    );
+    assert!(
+        text.contains("# Every key is required"),
+        "the example says a file has no defaults"
+    );
+
+    let (code, stdout, stderr) = host(&["config", "validate", path.to_str().expect("utf8")]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("config OK"), "{stdout}");
+}
+
 /// The listener's parameters (T-319; SPEC-02 §12.26): the UDS socket is
 /// required, the TCP listener is an address or absent, the session target is
 /// clamped — every refusal names its key; and the profiles carry §12.26's

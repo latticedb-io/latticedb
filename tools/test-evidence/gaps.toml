@@ -84,6 +84,12 @@ notes = [
   "The schema-file DSL is the CLI's own (SQ-70): nothing here says what an SDK user would type. That is **T-311**/**T-408**.",
 ]
 
+[set."latticedb-cli.audit_findings"]
+notes = [
+  "The first external audit's defects (BACKLOG ED-73…ED-79), each a test that failed before its fix. What it cannot show: the same through a served Host (T-516), and the kit built from these sources (T-523) — the guide's new section is run by the kit's quickstart, not here.",
+  "The file log is proved whole for the TOOL's one-shot commands (eight processes in `f2_the_shipped_example_…`). The Host's own file log after SIGTERM is `host_serve`'s text profile only; a binary-level test of `serve` logging to a file belongs with **T-522**'s release run.",
+]
+
 [set."latticedb-cli.export_import_cli"]
 notes = [
   "**SFT-6.3's retention half is not tested end-to-end.** The export carries the sealed segments and the restore verifies — but the kernel retiring segments at a checkpoint by `audit_retain` needs ED-16's horizon: **T-503** (M5).",
@@ -93,7 +99,7 @@ notes = [
 [set."latticedb-cli.audit_cli"]
 notes = [
   "The export reads JSON log files; it does not read a log a running Host is still writing, and the rotation and retention of exports are not scheduled (ED-31, post-v1; `audit export`'s completion is **T-503**).",
-  "Nothing here asserts that the log a served Host writes to a file (`observability.log_dest`) exports cleanly end-to-end: the socket sets and this one meet only through the CLI. A test that serves to a file and exports it is **T-510**'s to add with the subscriber.",
+  "Nothing here asserts that the log a served HOST writes to a file (`observability.log_dest`) exports cleanly end-to-end: the socket sets and this one meet only through the CLI. The tool's own file log does export (`audit_findings`, since T-521); a test that serves to a file and exports it is **T-510**'s to add with the subscriber.",
 ]
 
 [set."latticedb-cli.user_cli"]
@@ -114,7 +120,7 @@ notes = [
 
 [set."latticedb.config_wpt10"]
 notes = [
-  "The binary is driven for `config validate|autodetect` only; those verbs install no subscriber, so their pairs have empty logs. `serve`'s own config refusals are tested in-process (`host_serve`).",
+  "The binary is driven for `config validate|show|autodetect` only; those verbs install no subscriber, so their pairs have empty logs. `serve`'s own config refusals are tested in-process (`host_serve`).",
 ]
 
 [set."lattice-pooler.binary"]

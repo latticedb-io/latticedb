@@ -2557,7 +2557,7 @@ fn dec_11_a_deadline_fires_the_transition_s_spawn_as_engine_authored_vertices() 
         codes::CONTAINMENT,
         &[
             "type `subtask` requires parent type `task`",
-            "node has `project`",
+            "`subtask` is nested under a node of type `project`",
         ],
     );
     assert_eq!(kernel.logical_us(), 0, "a refused advance moves nothing");

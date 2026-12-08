@@ -170,16 +170,19 @@ fn attr_value(session: &Session<'_>, word: &str) -> Result<(Key, Value), CliErro
     Ok((key, value))
 }
 
-/// `--guard <sigma>,<tau>[,lag=<ms>][,predicate=<rule>]` — a GUARD edge's
+/// `--guard <sigma>,<tau>[,lag=<ms>][,predicate=<key>]` — a GUARD edge's
 /// params (SPEC-01 §19 DEC-13): σ first, τ second, then the named ones in
-/// any order.
+/// any order. `predicate` is the key of a rule declared in the schema —
+/// never a predicate call, which would be schema defined on a command line
+/// (P3); a call is refused with the way out (`rule create`).
 fn guard_params(spec: &str) -> Result<GuardParams, CliError> {
+    let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
     let mut sigma = None;
     let mut tau = None;
     let mut lag_ms = None;
     let mut predicate = None;
-    for part in spec.split(',') {
-        let part = part.trim();
+    let mut index = 0;
+    while let Some(part) = parts.get(index) {
         if let Some(value) = part.strip_prefix("lag=") {
             if !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()) {
                 lag_ms = Some(parse_u64(value, "a lag in ms")?);
@@ -187,6 +190,18 @@ fn guard_params(spec: &str) -> Result<GuardParams, CliError> {
                 return Err(usage(format!("`{part}` is not a lag: `lag=<ms>`")));
             }
         } else if let Some(value) = part.strip_prefix("predicate=") {
+            // A call — `attr_cmp(amount,gte,5)` — is cut by the very commas
+            // this grammar separates its parts with: gather it back whole.
+            if value.contains('(') {
+                let end = parts[index..]
+                    .iter()
+                    .position(|later| later.contains(')'))
+                    .map_or(parts.len() - 1, |at| index + at);
+                let call = parts[index..=end].join(",");
+                return Err(predicate_call(
+                    call.strip_prefix("predicate=").unwrap_or(&call),
+                ));
+            }
             predicate = Some(parse_key(value)?);
         } else if sigma.is_none() {
             sigma = Some(parse_key(part)?);
@@ -194,9 +209,10 @@ fn guard_params(spec: &str) -> Result<GuardParams, CliError> {
             tau = Some(parse_key(part)?);
         } else {
             return Err(usage(format!(
-                "`{part}` is neither `lag=<ms>` nor `predicate=<rule>` — --guard takes `<sigma>,<tau>[,lag=<ms>][,predicate=<rule>]`"
+                "`{part}` is neither `lag=<ms>` nor `predicate=<key>` — --guard takes `<sigma>,<tau>[,lag=<ms>][,predicate=<key>]`"
             )));
         }
+        index += 1;
     }
     match (sigma, tau) {
         (Some(sigma), Some(tau)) => Ok(GuardParams {
@@ -209,6 +225,18 @@ fn guard_params(spec: &str) -> Result<GuardParams, CliError> {
             "--guard takes `<sigma>,<tau>` — a state key and a transition key",
         )),
     }
+}
+
+/// The refusal of a predicate written where a rule's key goes: it names the
+/// call, says why it cannot be taken, and the way out.
+fn predicate_call(call: &str) -> CliError {
+    usage(format!(
+        "`--guard …,predicate=` takes a rule's key, not a predicate call: `{call}`. \
+         A predicate is declared once, in a schema file — `rule create <key> {call}` — \
+         applied with `schema apply`; the link then names it: \
+         `--guard <sigma>,<tau>[,lag=<ms>][,predicate=<key>]`. \
+         (`--guard` separates its parts with commas, and splits a call by them.)"
+    ))
 }
 
 fn link(session: &mut Session<'_>, words: &[String]) -> Result<Reply, CliError> {

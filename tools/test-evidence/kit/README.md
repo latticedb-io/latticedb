@@ -12,7 +12,7 @@ of the tests we ran against this build. Nothing here needs the source code.
 |---|---|
 | `latticedb-cli` | The tool, for Linux x86-64. It is the whole product in one file: a database is a directory, and the tool works on that directory directly — like `sqlite3`, not like `psql`. Nothing to install and no server to start. |
 | `docker/` | The same tool as an image, with the database kept on a Docker volume. |
-| `examples/` | The schema file and the command sequences used below, and `quickstart.out`: every command of this guide with the output it gave on this build. |
+| `examples/` | The schema file, an example configuration, the command sequences used below, and `quickstart.out`: every command of this guide with the output it gave on this build. |
 | `tests/` | The logs of the tests we ran against this build. |
 | `SHA256SUMS` | Check the tool before you use it: `sha256sum -c SHA256SUMS`. |
 
@@ -66,6 +66,8 @@ latticedb-cli --host <data directory> --profile <name> [--db <key>] [--format te
 - `--profile <name>` — a built-in set of size limits: `dev`, `laptop`,
   `server`, `analytics`. `dev` is right for a first look. One must be named;
   there is no default.
+- `--config <file.toml>` — the same settings from a file of your own,
+  instead of a profile (below, *Your own configuration*).
 - `--db <key>` — the database a command works on. A key is lowercase
   letters, digits and `_`, starting with a letter, up to 64 characters.
 - `--format json` — JSON Lines instead of aligned text (one object per record).
@@ -172,7 +174,7 @@ lsn  kind        detail                            author
 …   (one line per change to this node, oldest first)
 ```
 
-- `snapshot` — every node of a graph, or of one branch (`--subtree <id>`), with its attributes; `--at-epoch <n>` shows the database as it was at that point.
+- `snapshot` — every node of a graph, or of one branch (`--subtree <id>`), with its attributes. A list (an attribute with several values) shows its first value and says how many it holds: `read-node` shows the first and the last, `cursor --attr` shows all of them. `--at-epoch <n>` shows the database as it was at that point. It goes back only to the last checkpoint (the automatic one after enough writes counts): an older epoch is refused, and the message names the oldest readable epoch.
 - `read-node <id>` — one node: its type, its state, its attributes.
 - `cursor --attr <name>` — every value of one attribute, across nodes.
 - `history <id>` — what changed for a node, in order.
@@ -231,7 +233,37 @@ $ latticedb-cli --host <data> --profile dev --format json database list
 {"database_id":1,"key":"demo","path":"demo","present":true}
 ```
 
-### 7. Keep a copy, and restore it
+### 7. Your own configuration: `--config`
+
+Every command takes a host configuration. A built-in `--profile` is one way;
+a file of your own with `--config <file.toml>` is the other. A file holds
+every setting — nothing is defaulted inside a file, and a missing or
+misspelled one is refused by name.
+
+`examples/audit-log.toml` is a complete file: the `dev` profile with its log
+written, as JSON, to a file — the form `audit export` reads. Its `log_dest`
+is the one line to adapt to a place this user may write (in the Docker image,
+`/data` is the volume, and the file is right as it is):
+
+```
+$ latticedb-cli --host <data> --config examples/audit-log.toml --db demo status
+key                             demo
+version                         0.1.0-alpha.2
+database_id                     1
+…
+```
+
+Each day starts a new log file, named `<log_dest>.<date>`.
+
+To start from another profile, print it as a file with the `latticedb`
+binary of the same version, change what you need, and check it:
+
+```
+latticedb config show server > host.toml
+latticedb config validate host.toml
+```
+
+### 8. Keep a copy, and restore it
 
 ```
 $ latticedb-cli --host <data> --profile dev database export demo --to backup
@@ -270,7 +302,7 @@ verified     true
 always gives the same fingerprint. `verify` prints the fingerprint of a
 database on its own.
 
-### 8. A refused command
+### 9. A refused command
 
 A command that cannot be done changes nothing, prints one line on standard
 error and exits with status 1:
@@ -289,8 +321,8 @@ $ latticedb-cli --host <data> --profile dev --db demo link 0 1 --kind guard
 latticedb-cli: CYCLE: offending path: 1 → 0 — `link 0 1 --kind guard`: edge 0→1 closes a dependency cycle
 ```
 
-The word in capitals is the reason; the text after the colon says what was
-found instead. The last example needs a link from 1 to 0 first
+The word in capitals is the reason, named once; the text after the colon
+says what was found instead. The last example needs a link from 1 to 0 first
 (`link 1 0 --kind mirror`).
 
 ## Commands
@@ -336,6 +368,9 @@ lowercase letters, digits and `_`. Text in quotes.
 
 A rule's predicate is written as a call, for example
 `attr_present(title)` or `attr_cmp(amount,gte,10)` (`eq ne gt gte lt lte`).
+A rule is declared once, here — a guard then names it by its key:
+`link <src> <dst> --kind guard --guard <state>,<transition>[,lag=<ms>][,predicate=<key>]`.
+A predicate cannot be written on the command line.
 A `--lag <ms>` move happens by itself once the node has waited that long in
 `--from`, unless it moves first; `--on-deadline` names the move that fires
 then. Every state must be reachable from the first one — a state no move
@@ -389,6 +424,13 @@ string.
   destination; an import never replaces an existing database.
 - **There is no default profile and no default data directory.** Both are
   named on every command line.
+- **The tool does not ask who you are.** It works on the data directory's
+  files directly, with the rights of the user running it — as any program
+  does that opens a file you own. No password is asked and no grant is
+  checked: what that user may do to the directory, the tool does.
+  `--subject <name>` only labels the author of an action. `user create` and
+  `grant` define subjects and rights that act on the sessions of the server
+  (`latticedb serve`), not on this tool.
 - **Node ids start at 0.**
 
 ## The test logs

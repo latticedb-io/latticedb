@@ -14,18 +14,42 @@ pub const ANALYTICS_TOML: &str = include_str!("../../profiles/analytics.toml");
 
 /// Load and validate a profile by name (`dev` | `laptop` | `server` | `analytics`).
 pub fn load_profile(name: &str) -> Result<HostConfig, ConfigError> {
-    let text = match name {
-        "dev" => DEV_TOML,
-        "laptop" => LAPTOP_TOML,
-        "server" => SERVER_TOML,
-        "analytics" => ANALYTICS_TOML,
-        other => {
-            return Err(ConfigError {
-                message: format!(
-                    "unknown profile `{other}`; available: dev, laptop, server, analytics"
-                ),
-            });
-        }
-    };
-    parse_config(text)
+    parse_config(profile_toml(name)?)
+}
+
+fn profile_toml(name: &str) -> Result<&'static str, ConfigError> {
+    match name {
+        "dev" => Ok(DEV_TOML),
+        "laptop" => Ok(LAPTOP_TOML),
+        "server" => Ok(SERVER_TOML),
+        "analytics" => Ok(ANALYTICS_TOML),
+        other => Err(ConfigError {
+            message: format!(
+                "unknown profile `{other}`; available: dev, laptop, server, analytics"
+            ),
+        }),
+    }
+}
+
+/// A profile as the file of a `--config` flag: every key, no comments, the
+/// key order of the type — the starting point of a file of one's own
+/// (BACKLOG ED-74). The text is checked to read back as the same
+/// configuration before it is given out.
+pub fn show_profile(name: &str) -> Result<String, ConfigError> {
+    let config = load_profile(name)?;
+    let body = toml::to_string(&config).map_err(|e| ConfigError {
+        message: format!("profile `{name}` does not serialize: {e}"),
+    })?;
+    if parse_config(&body)? != config {
+        return Err(ConfigError {
+            message: format!("profile `{name}` does not read back as itself once serialized"),
+        });
+    }
+    Ok(format!(
+        "# latticedb config show {name} — the `{name}` profile as a file (profile set \
+         v{PROFILE_VERSION}).\n\
+         # Every key is required: a file has no defaults. Save this, change what you \
+         need, check it\n\
+         # with `latticedb config validate <file>`, then name it with `--config <file>`.\n\n{body}"
+    ))
 }

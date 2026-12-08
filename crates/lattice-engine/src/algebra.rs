@@ -119,11 +119,14 @@ pub enum ParamError {
     UnknownKind(u8),
 }
 
+/// What was found — and no wire code: the code is the kernel's, on the
+/// `KernelError` it answers (SPEC-02 §7 registry), and a Display that
+/// carried it too reached a client twice (BACKLOG ED-79).
 impl fmt::Display for ParamError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ParamError::InvalidKindParams { kind, reason } => {
-                write!(f, "INVALID_KIND_PARAMS: {kind}: {reason}")
+                write!(f, "{kind} edge: {reason}")
             }
             ParamError::WeightsNotNormalized {
                 target,
@@ -131,11 +134,11 @@ impl fmt::Display for ParamError {
             } => {
                 write!(
                     f,
-                    "INVALID_KIND_PARAMS: WEIGHTED edges into target {target} sum to {total_unscaled}/10000 — must be exactly 10000 (1.0000)"
+                    "WEIGHTED edges into target {target} sum to {total_unscaled}/10000 — must be exactly 10000 (1.0000)"
                 )
             }
             ParamError::UnresolvedReference { kind, reference } => {
-                write!(f, "SCHEMA: {kind} reference `{reference}` unresolved")
+                write!(f, "{kind} reference `{reference}` unresolved")
             }
             ParamError::UnknownKind(b) => write!(f, "unknown edge kind byte {b}"),
         }

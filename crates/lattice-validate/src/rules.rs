@@ -1,6 +1,9 @@
 //! The R1–R13 gate functions (see crate docs for the rule map). Each check
 //! returns `Ok(())` or a [`Violation`] carrying the rule id and a precise
-//! reason — machine-readable for agents (hint law, SPEC-02 §7).
+//! reason — machine-readable for agents (hint law, SPEC-02 §7). A reason
+//! states what was found and never names a wire code: the code is the
+//! kernel's, on the `KernelError` it answers (SPEC-02 §7 registry), and a
+//! reason that repeated it was printed twice (BACKLOG ED-79).
 
 use lattice_core::arrays::GraphArrays;
 use lattice_core::ids::NodeId;
@@ -265,12 +268,12 @@ impl Validators {
             // ord = cur.cmp(new): Greater ⇒ new < cur (a decrease).
             M::Increasing if ord == std::cmp::Ordering::Greater => Err(Violation::new(
                 "R7",
-                "NOT_MONOTONE: attribute declares increasing — lower value rejected",
+                "attribute declares increasing — lower value rejected",
             )),
             // Less ⇒ new > cur (an increase).
             M::Decreasing if ord == std::cmp::Ordering::Less => Err(Violation::new(
                 "R7",
-                "NOT_MONOTONE: attribute declares decreasing — higher value rejected",
+                "attribute declares decreasing — higher value rejected",
             )),
             _ => Ok(()),
         }
@@ -283,7 +286,7 @@ impl Validators {
             Some(max) if k < max => Err(Violation::new(
                 "R12",
                 format!(
-                    "NOT_APPENDABLE: k {k} is below current max {max}; corrections belong to a re-run instance"
+                    "k {k} is below current max {max}; corrections belong to a re-run instance"
                 ),
             )),
             _ => Ok(()),
@@ -298,7 +301,7 @@ impl Validators {
         } else {
             Err(Violation::new(
                 "R11",
-                format!("FORBIDDEN: subject lacks required scope `{required}`"),
+                format!("subject lacks required scope `{required}`"),
             ))
         }
     }
@@ -310,19 +313,13 @@ impl Validators {
         child_parent_type: Option<&Key>,
         parent_node_type: &Key,
     ) -> R {
+        // The reason is what was found; what the type requires is the hint
+        // the kernel writes beside it (`EngineState::containment`).
         match child_parent_type {
             Some(pt) if pt == parent_node_type => Ok(()),
-            Some(pt) => Err(Violation::new(
+            Some(_) | None => Err(Violation::new(
                 "R2",
-                format!(
-                    "CONTAINMENT: type `{child_type}` requires parent type `{pt}`, node has `{parent_node_type}`"
-                ),
-            )),
-            None => Err(Violation::new(
-                "R2",
-                format!(
-                    "CONTAINMENT: type `{child_type}` is a root type — cannot nest under `{parent_node_type}`"
-                ),
+                format!("`{child_type}` is nested under a node of type `{parent_node_type}`"),
             )),
         }
     }
@@ -343,9 +340,7 @@ impl Validators {
             if n == src {
                 return Err(Violation::new(
                     "R3",
-                    format!(
-                        "CYCLE: edge {src}→{dst} closes a dependency cycle through {dst}→…→{src}"
-                    ),
+                    format!("edge {src}→{dst} closes a dependency cycle through {dst}→…→{src}"),
                 ));
             }
             if !seen.insert(n) {

@@ -1,0 +1,104 @@
+# An example host configuration: the `dev` profile, with its log written as
+# JSON to a file — the form the audit export reads (`audit export --log`).
+#
+# Use it as it is, or as the start of your own:
+#
+#   latticedb config validate examples/audit-log.toml       check a file first
+#   latticedb-cli --host <data> --config examples/audit-log.toml --db <key> status
+#
+# Every key is required: a file has no defaults, and a missing or misspelled
+# key is refused by name. To start from another profile, print it as a file:
+#
+#   latticedb config show <profile> > host.toml             dev | laptop | server | analytics
+#
+# Units are in the key names (`_ms`, `_s`, `_bytes`, `_frames`); what each
+# key bounds is the profile's comment on it (`latticedb config show` keeps
+# none). Exactly two lines differ from `dev`, both at the end: where the log
+# goes, and its format.
+
+# The wire: frame and credit limits, keepalive, cursors, the listeners.
+[network]
+max_frame_bytes = 1048576
+credit_frames = 16
+credit_bytes = 4194304
+keepalive_interval_ms = 10000
+keepalive_misses = 3
+resume_ttl_s = 60
+cursor_idle_ttl_s = 30
+session_cap_per_subject = 8
+listen_backlog = 64
+cursor_window_rows = 65536
+cursor_window_bytes = 8388608
+listen_uds = "latticedb.sock"
+listen_tcp = ""
+listen_admin = ""
+kernel_queue_bound = 64
+proxy_protocol = false
+session_target = 64
+# Authentication: the policy table, the secrets file, the identity map, TLS.
+# The three paths are relative to the working directory unless absolute.
+[auth]
+policy_table_path = "policies.toml"
+verifier_path = "secrets.toml"
+failure_threshold = 5
+failure_cooldown_ms = 5000
+identity_map_path = "identity.toml"
+tls_cert_file = ""
+tls_key_file = ""
+tls_ca_file = ""
+# The semantics engine: propagation, the timer wheel's tick, the watch buffer.
+[engine]
+worklist_batch_depth = 256
+timer_wheel_tick_ms = 10
+stall_grace_ms = 1000
+propagation_queue_cap = 4096
+watch_buffer_events = 4096
+node_read_preview_cells = 16
+# The journal, snapshots and columnar parts: sync, sizes, merges, codecs.
+[storage]
+group_commit_window_ms = 5
+sync_method = "fdatasync"
+crc_block_bytes = 65536
+part_target_bytes = 16777216
+merge_max_parts = 8
+merge_staging_bytes = 134217728
+arena_structure_bytes = 33554432
+arena_parts_bytes = 134217728
+arena_sessions_bytes = 8388608
+journal_max_segment_bytes = 16777216
+journal_max_record_bytes = 67108864
+checkpoint_journal_bytes = 67108864
+reader_grace_s = 0
+zstd_level = 3
+zstd_min_part_bytes = 4096
+# Threads and memory.
+[resources]
+admin_threads = 1
+worker_threads = 2
+sequencer_queue_depth = 128
+merge_pool_threads = 1
+[resources.memory_budget_shares]
+structure = 1
+parts = 4
+sessions = 1
+[resources.allocator]
+backend = "mimalloc"
+purge_delay_ms = 1000
+allow_thp = "off"
+huge_pages_gib = 0
+eager_commit = false
+# Metrics and the log. The two lines that differ from the `dev` profile:
+# the log goes to a file, as JSON — what `audit export` reads (`audit export
+# --log <file> …`, a rotated log's files oldest first).
+#   log_dest      `stderr`, or a path this process may write — a relative
+#                 path is relative to the working directory; in the Docker
+#                 image /data is the volume.
+#   log_rotation  a new file each hour or day: the file of the day is
+#                 `<log_dest>.<date>`, as in /data/latticedb.log.2026-12-24
+[observability]
+metrics_interval_ms = 1000
+log_level = "info"
+slow_cursor_trace_ms = 100
+log_dest = "/data/latticedb.log"
+log_format = "json"
+log_rotation = "daily"

@@ -40,15 +40,15 @@ WRITES (SPEC-02 §7)                 READS (SPEC-02 §8)
              [--parent id] [attr=v …]               [--at-epoch lsn]
     delete-node <id> [--cascade]           read-node <id>
     link <src> <dst> --kind k               cursor --attr a [sel] [filter] [--kernel k]
-         [--aux n] [--guard s,t[,lag=ms][,predicate=r]]  [--max-rows n]
-    unlink <edge>                            cursor --key-type kt [--attrs a,b]
+          [--aux n] [--guard s,t[,lag=ms][,predicate=<key>]]  [--max-rows n]
+    unlink <edge>                            cursor --key-type kt[--attrs a,b]
     set-attr <id> <attr> <value>                   [--scope all|node:id|subtree:id]
     append-rows <id> --set s                       [--where a=min..max] …
              --rows \"a=1,b=2;skip=1,a=3\"   blockers <id>
     append-cells <id> <attr> [k=]v …       history <id> [--from lsn] [--to lsn]
     action <id> <transition>              watch [--since lsn] [--kinds state,attr,…]
-           [--actor human|agent]                 [--subtree id]
-           [--payload <record>]
+            [--actor human|agent]                 [--subtree id]
+            [--payload <record>]
     grant | revoke --role r --subject s --target graph:<key>|node:<id>
 
 SCHEMA (SPEC-01 §16–§17)           OPS
@@ -56,7 +56,7 @@ SCHEMA (SPEC-01 §16–§17)           OPS
     schema apply <file>                    reindex
     schema bundle install <name>           advance-time <to_us>
     schema bundle list                     status
-                                           verify
+                                            verify
     schema dump
 
 SCRIPT ONLY (one process = one session)
@@ -67,14 +67,34 @@ GLOBAL:
     --host <dir>        the Host directory (its registry: databases.toml)
     --db <key>          the database to act on
     --profile <name>    host config: dev | laptop | server | analytics
-    --config <file>     host config: a TOML file (--profile or --config)
+    --config <file>     host config: a TOML file of your own (--profile or --config)
     --format <f>        text (default) | json — JSON Lines, one object per record
-    --subject <name>    the author recorded in ACTION records (default: host)
+    --subject <name>    the author named in ACTION records (default: host): a label, not a login
     --secrets <file>    the secrets file (default: the config's auth.verifier_path)
     --help              this text
 
 Every command that creates or opens a database — and every `user` command,
-which is audited — needs a config. Database commands need --host too.
+which is audited — needs a host config.
+
+A `--config` file holds EVERY key of the host config: a missing one is
+refused by name, and nothing inside a file is defaulted. To write one:
+    latticedb config show <profile> > host.toml    a profile as a file: the start
+    latticedb config validate host.toml            check it before use
+An annotated example ships with the source: examples/audit-log.toml.
+
+This mode trusts the operating-system user. The tool works on the database's
+files directly, with the rights of the user running it: it asks for no password
+and checks no grant — what that user may do to the directory, the tool does.
+`--subject` only names the author of an action. `user` and `grant` define
+subjects and rights that act on network sessions (`latticedb serve`), not here.
+
+`--guard …,predicate=<key>` takes a rule's key: a rule declared once in a
+schema file (`rule create <key> <predicate>`), never a predicate call —
+`--guard` separates its parts with commas.
+
+`snapshot --at-epoch <lsn>` reads the past back to the last checkpoint; an
+older epoch is refused and names the oldest one still readable.
+
 A password is read from the tty, or from stdin with --password-stdin; never
 from an argument. Exit status: 0 ok · 1 refused · 2 usage · 3 i/o or internal.
 
@@ -238,7 +258,8 @@ impl Global {
             None => {
                 return Err(CliError::Usage(
                     "this command needs the host config: --profile \
-                     <dev|laptop|server|analytics> or --config <file.toml>"
+                     <dev|laptop|server|analytics> or --config <file.toml>; to write a \
+                     file of your own: `latticedb config show <profile> > host.toml`"
                         .into(),
                 ));
             }
@@ -257,7 +278,9 @@ impl Global {
     }
 }
 
-/// The whole CLI: parse, run, write stdout, report on stderr.
+/// The whole CLI: parse, run, write stdout, report on stderr — and write
+/// the log out before the process ends (ARCHITECTURE §12.1: the file writer
+/// is non-blocking, and a one-shot command would take its last lines with it).
 pub fn run(argv: Vec<String>) -> u8 {
     let mut out = String::new();
     let code = match dispatch(&argv, &mut out) {
@@ -268,6 +291,10 @@ pub fn run(argv: Vec<String>) -> u8 {
         }
     };
     print!("{out}");
+    if let Err(e) = latticedb::logging::flush() {
+        eprintln!("latticedb-cli: {e}");
+        return 3;
+    }
     code
 }
 

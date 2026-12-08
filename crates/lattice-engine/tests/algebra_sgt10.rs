@@ -254,3 +254,47 @@ fn kind_bytes_roundtrip() {
     assert!(Kind::from_byte(0).is_none());
     assert!(Kind::from_byte(9).is_none());
 }
+
+/// T-521 (the first audit's F7, BACKLOG ED-79): a `ParamError` says what was
+/// found and names no wire code — the kernel names the code on the
+/// `KernelError`, and `SCHEMA: SCHEMA: GUARD reference … unresolved` was what
+/// a client read.
+#[test]
+fn a_param_error_names_no_code() {
+    let (states, transitions, rules) = (
+        BTreeMap::from([(key("running"), ())]),
+        BTreeMap::from([(key("close"), ())]),
+        BTreeMap::<Key, ()>::new(),
+    );
+    let errors = [
+        validate_guard_params(
+            &key("running"),
+            &key("close"),
+            &Some(key("ghost_rule")),
+            &states,
+            &transitions,
+            &rules,
+        )
+        .expect_err("unknown predicate"),
+        validate_kofn(0).expect_err("k = 0"),
+        validate_weights_normalized(9, &[5000, 5001]).expect_err("1.0001"),
+    ];
+    let shown: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        shown[0], "GUARD reference `predicate=ghost_rule` unresolved",
+        "{}",
+        shown[0]
+    );
+    assert_eq!(shown[1], "KOFN edge: k must be ≥ 1");
+    assert!(
+        shown[2].starts_with("WEIGHTED edges into target 9 sum to 10001/10000"),
+        "{}",
+        shown[2]
+    );
+    for text in &shown {
+        assert!(
+            !text.contains("SCHEMA") && !text.contains("INVALID_KIND_PARAMS"),
+            "`{text}` names a code"
+        );
+    }
+}

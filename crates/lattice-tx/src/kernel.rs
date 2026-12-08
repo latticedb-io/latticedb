@@ -2030,6 +2030,8 @@ impl Kernel {
                     view.edges
                         .retain(|row| readable.contains(&row.src) && readable.contains(&row.dst));
                     view.scalars.retain(|row| readable.contains(&row.node));
+                    // The cell counts are the nodes' as much as their rows.
+                    view.vectors.retain(|(node, _), _| readable.contains(node));
                     let shown: BTreeSet<u16> = view.nodes.iter().map(|row| row.graph).collect();
                     view.graphs.retain(|id, _| shown.contains(id));
                 }

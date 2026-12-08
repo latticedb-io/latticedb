@@ -46,7 +46,7 @@ pub use read::{
     AlignedBatch, AlignedCell, AlignedFilter, AlignedRow, AlignedSchema, Batch, BlockerEntry,
     Budget, CellRow, ColumnSchema, CursorFilter, EdgeRow, GraphView, HistoryEvent, KeyScope,
     NodeRow, NodeView, Read, ReadReply, Selection, Selector, StreamPosition, StreamSpec,
-    VectorPreview, blockers_of, graph_view, node_view, select_nodes, select_nodes_from,
+    VectorPreview, VectorSpan, blockers_of, graph_view, node_view, select_nodes, select_nodes_from,
 };
 pub use records::{Record, RecordData, RecordError, Row};
 pub use state::{Cause, EngineState, Event, EventKind, Planned, References, StructKind, Subject};

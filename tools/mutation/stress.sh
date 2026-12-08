@@ -6,6 +6,16 @@
 set -uo pipefail
 runs="${1:-3}"
 status=/tmp/opencode/stress.status
+# This script's pid: wait_on.sh tells a run in flight by it, not by a name.
+pidfile=/tmp/opencode/stress.pid
+echo $$ > "$pidfile"
+trap 'rm -f "$pidfile"' EXIT
+# wait_on.sh reads the FIRST line for `finished` (as mutate2.py writes it):
+# the marker replaces `running` there, the progress lines stay below it.
+finish() {
+  { echo "$1"; tail -n +2 "$status"; } > "$status.tmp"
+  mv "$status.tmp" "$status"
+}
 echo "running" > "$status"
 start=$SECONDS
 for run in $(seq 1 "$runs"); do
@@ -23,6 +33,6 @@ import sys, re
 print(sum(int(m.group(1)) for l in sys.stdin if (m := re.search(r"(\d+) passed", l))))')
   failed=$(grep -c '^test result: FAILED' "$log")
   echo "run $run/$runs DONE: exit $code, $passed passed, $failed test binaries failed, $((SECONDS - start)) s elapsed" >> "$status"
-  if [ "$code" -ne 0 ]; then echo "finished (run $run failed: see $log)" >> "$status"; exit 1; fi
+  if [ "$code" -ne 0 ]; then finish "finished (run $run failed: see $log)"; exit 1; fi
 done
-echo "finished: $runs/$runs green" >> "$status"
+finish "finished: $runs/$runs green"

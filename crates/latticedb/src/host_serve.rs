@@ -521,5 +521,8 @@ pub fn run(args: &[String]) -> Result<(), HostServeError> {
     while !signaled() {
         std::thread::sleep(look);
     }
-    host.stop()
+    let stopped = host.stop();
+    // The last lines — every kernel's closing — are still in flight.
+    crate::logging::flush().map_err(|e| HostServeError::Host(format!("logging: {e}")))?;
+    stopped
 }

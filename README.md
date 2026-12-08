@@ -71,7 +71,8 @@ no ANN/BM25 in core, no multi-master distribution. Full list: `MANIFEST.md` §4.
 | [`docs/specs/SPEC-04-mcp-surface.md`](docs/specs/SPEC-04-mcp-surface.md) | MCP tool surface for AI agents (frozen v1.0) |
 | [`docs/SHARDING.md`](docs/SHARDING.md) | Sharding and replication (M6, planned): proposals, prior art, phases, readiness seams |
 | [`docs/MODEL.md`](docs/MODEL.md) | The one reading of the contract — every statement labelled stated / derived / open; required reading before any task |
-| [`docs/CLI.md`](docs/CLI.md) | `latticedb-cli`: addressing, every command, values, output, exit statuses, the textual grammar |
+| [`docs/CLI.md`](docs/CLI.md) | `latticedb-cli`: addressing, every command, the host config and a file of one's own, values, output, exit statuses, the textual grammar |
+| [`examples/audit-log.toml`](examples/audit-log.toml) | An annotated host configuration: the `dev` profile with its log as JSON in a file — the start of a `--config` file |
 | [`docs/VERSIONING.md`](docs/VERSIONING.md) | Versioning and releases: stages (alpha → beta → rc → 1.0), what each version axis promises, the 1.0 gates |
 | [`CHANGELOG.md`](CHANGELOG.md) | What changed, per release |
 | [`research/`](research/) | Supporting surveys: column stores, schema evolution, identity/auth |
@@ -96,7 +97,8 @@ no ANN/BM25 in core, no multi-master distribution. Full list: `MANIFEST.md` §4.
 Rust workspace per `ARCHITECTURE.md` §3: `crates/lattice-core` (pure in-memory
 kernel, zero I/O), `lattice-schema`, `lattice-storage`, `lattice-engine`,
 `lattice-validate`, `lattice-tx`, `lattice-wire`, `lattice-admin`,
-`lattice-pooler`, and the `latticedb` Host binary; `cli/`, `fuzz/`, `tests/`.
+`lattice-pooler`, and the `latticedb` Host binary; `cli/`, `fuzz/`, `tests/`,
+and `examples/` (an annotated host configuration to start a `--config` file from).
 Kotlin SDK and gateways live in separate repos, speaking the wire protocol only.
 
 ## Development process
