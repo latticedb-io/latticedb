@@ -166,7 +166,8 @@ def build(root):
     for (package, target, kinds), exe in sorted(found.items()):
         kinds = list(kinds)
         level = classify(package, target, kinds)
-        slug = f"{package}--{target}"
+        # A lib and its bin share a target name: the kind tells the sets apart.
+        slug = f"{package}--{target}" + ("-" + "+".join(kinds) if kinds != ["test"] else "")
         sets.append(
             {
                 "package": package,
@@ -636,8 +637,12 @@ def set_readme(item, gaps, status):
         + (" — in-process, over live sockets" if (item["package"], item["target"]) in LIVE_SOCKETS else "")
         + (" — drives a real product binary" if (item["package"], item["target"]) in E2E_FILES | E2E_PARTIAL else "")
         + (" — a seeded oracle (the specs' fuzz level)" if (item["package"], item["target"]) in ORACLE_FILES else ""),
-        f"- Tests: **{len(item['tests'])}** — {passed} passed, {len(item['tests']) - passed} not passed; "
-        f"{item['seconds']:.1f} s in this run (each test alone in its own process)",
+        f"- Tests: **{len(item['tests'])}**"
+        + (" — this test binary holds no test function (a library or a binary without unit tests); "
+           "it is built and listed, and that is all it can show."
+           if not item["tests"] else
+           f" — {passed} passed, {len(item['tests']) - passed} not passed; "
+           f"{item['seconds']:.1f} s in this run (each test alone in its own process)"),
         f"- Spec test IDs named in the source: {', '.join(spec_ids) if spec_ids else 'none by ID'}",
         "",
     ]
@@ -685,6 +690,7 @@ def set_readme(item, gaps, status):
             "",
             f"Event expectations unmet: **{len(expectations_unmet)}**. Ids checked: "
             f"**{len(checks)}**, of which mismatched: **{sum(1 for c in checks if not c['match'])}**.",
+            "",
         ]
     lines += ["", "## Secrets in this set's logs", ""]
     hits = item.get("secret_hits", [])
