@@ -268,7 +268,9 @@ and, where a contract decision is involved, its DEC.
   on its time window, its event sequence and its ids, scans the logs for
   secret shapes, and writes numbered, named report sets with their known
   gaps. First report: 737 tests, 321 pairs, 0 unpaired. Tests:
-  `latticedb-tests` lib, 4; 14 mutations killed.
+  `latticedb-tests` lib, 4; 14 mutations killed. The command
+  `latticedb-evidence` (`run`, `list`, `show`, `pair`, `gaps`, `check`) reads a
+  report from a shell — for an audit session.
 
 
 ### Changed

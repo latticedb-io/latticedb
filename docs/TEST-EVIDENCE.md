@@ -32,6 +32,23 @@ of a product binary is recorded. The run prints one progress line per set
 (done, elapsed, remaining); start it detached for a full run — it is a few
 minutes.
 
+## The command
+
+`latticedb-evidence` (`~/.local/bin`, which runs `tools/test-evidence/cli.py`)
+is the report from a shell — made for an audit session:
+
+```
+latticedb-evidence                        # the newest report and its totals
+latticedb-evidence run --name audit-session
+latticedb-evidence list --level e2e       # the sets on one table
+latticedb-evidence show 098               # a set's README: coverage, pairs, gaps
+latticedb-evidence show 098 --test sigterm
+latticedb-evidence pair 102 export_then_import 2
+                                          # one launch: the test's record beside the log
+latticedb-evidence gaps                   # every gap, deduplicated (--all: per set)
+latticedb-evidence check                  # whole? exit 1 when not
+```
+
 ## Reading a pair
 
 A test that launches `latticedb-cli`, `latticedb` or `lattice-pooler` goes

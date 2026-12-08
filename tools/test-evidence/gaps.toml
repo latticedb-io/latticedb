@@ -16,14 +16,14 @@
 notes = [
   "**Nothing here is signed.** Every test is in `review`: the Supervisor's gate has not run, so no spec test ID has a Supervisor sign-off yet — it closes with **T-505** (M5), the full acceptance run under the Supervisor.",
   "**One run, twice.** Each test ran alone in its own process, and the whole suite ran once as CI runs it (`logs/03-cargo-test-workspace.log`). A flake that needs contention would not necessarily show: the per-task habit is three runs under 3× load (STATE.md), which this report did not repeat — it belongs to **T-505**.",
-  "**The specs' fuzz level has no fuzz campaign.** `fuzz/` holds a README only; there is no cargo-fuzz target and no coverage-guided fuzzing. The two seeded oracles stand in for it (`kernel_oracle`, `determinism_oracle`). Not scheduled: a campaign is an M5 proposal, with no task ID yet.",
+  "**No fuzz campaign over the decoders.** The specs' level \"fuzz\" is carried by the two seeded oracles (`kernel_oracle`, `determinism_oracle`): valid logs from a seed, two runs compared. `fuzz/README.md` records that a determinism target \"adds little to a two-run comparison\" and that `fuzz_targets/` would be created at T-208 — it was not. What nothing tests is the law \"refuse, never guess\" on malformed input (SPEC-03 §8): no test hands a decoder damaged or hostile bytes. Fix: **T-511**, proposed with its plan on 2026-12-08 — the owner's call.",
   "**The JVM halves are not here.** WPT-2…5's acceptance mirrored from the JVM (**T-311**) and every MCT ID (**T-312**) are the Kotlin track (T-311 → T-312 → T-408 → T-403 → T-404), which has not started.",
-  "**In-process database tests keep no application log.** The kernel and the listener run inside the test process and emit their log events to no subscriber (three binaries carry an ad-hoc capture of their own). For those sets there is no application log to pair — see each set's first gap. **T-510** (proposed 2026-12-08) closes it.",
+  "**In-process database tests keep no application log.** The kernel and the listener run inside the test process and emit their log events to no subscriber (three binaries carry an ad-hoc capture of their own). For those sets there is no application log to pair — see each set's first gap. **T-510**, proposed with its plan on 2026-12-08, closes it.",
 ]
 
 [structural]
 in_process_no_subscriber = [
-  "**No application log to pair.** This set runs the database inside the test process; its `tracing` events reach no subscriber, so only the test's own log exists. Fix: **T-510** (proposed, not yet in TASKS.md as more than a proposal): one evidence subscriber per test process, writing JSON Lines named after the test (its thread), unified with the three ad-hoc capture subscribers in `lattice-tx` tests, `tls` and `admin`.",
+  "**No application log to pair.** This set runs the database inside the test process; its `tracing` events reach no subscriber, so only the test's own log exists. Fix: **T-510**, proposed with its plan on 2026-12-08 and not yet scheduled: one evidence subscriber per test process, writing JSON Lines named after the test (its thread), in place of the three ad-hoc capture subscribers in `lattice-tx` tests, `tls` and `admin`.",
 ]
 
 [level.unit]
@@ -39,7 +39,7 @@ notes = [
 
 [level.fuzz]
 notes = [
-  "A seeded oracle, not a fuzz campaign: the same seeds every run, the coverage asserted by the oracle itself (`LATTICEDB_ORACLE_LOGS` overrides the count; this run used the default). Coverage-guided fuzzing is an M5 proposal with no task ID yet.",
+  "A seeded oracle, not a fuzz campaign: the same seeds every run, the coverage asserted by the oracle itself (`LATTICEDB_ORACLE_LOGS` overrides the count; this run used the default). A campaign over the decoders is **T-511**, proposed with its plan on 2026-12-08 (the owner's call).",
 ]
 
 # ---- unit sets -------------------------------------------------------------

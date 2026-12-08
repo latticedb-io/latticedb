@@ -1,3 +1,5 @@
 /target
 fuzz/target
 fuzz/artifacts
+# Python's byte-code cache (tools/test-evidence).
+__pycache__/
