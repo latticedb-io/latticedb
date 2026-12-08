@@ -58,6 +58,13 @@ later releases).
 
 ## How every command is written
 
+> **Since SPEC-02 §12.49 (DEC-49) the tool also finds its configuration by a search
+> order** — `--config <file>`, `LATTICEDB_CONFIG`, `/etc/latticedb/config.toml`,
+> `~/.config/latticedb/config.toml` — and the data through it (`host.data_dir`);
+> `latticedb init --dir <dir>` writes a portable layout whose `--dir <dir>` then needs
+> no `--profile`. The commands below show the older `--host <data> --profile dev` pair,
+> which still works; the next kit is rewritten the new way.
+
 ```
 latticedb-cli --host <data directory> --profile <name> [--db <key>] [--format text|json] <command> …
 ```

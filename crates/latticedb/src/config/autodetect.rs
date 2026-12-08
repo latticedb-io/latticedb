@@ -49,6 +49,9 @@ pub fn autodetect(specs: &HostSpecs) -> Result<String, super::ConfigError> {
     };
 
     let cfg = HostConfig {
+        host: super::HostGroup {
+            data_dir: "/var/lib/latticedb".into(),
+        },
         network: NetworkConfig {
             max_frame_bytes: 16 * 1024 * 1024,
             credit_frames: 64,
@@ -61,7 +64,7 @@ pub fn autodetect(specs: &HostSpecs) -> Result<String, super::ConfigError> {
             listen_backlog: 4096,
             cursor_window_rows: 1_048_576,
             cursor_window_bytes: 8 * 1024 * 1024,
-            listen_uds: "latticedb.sock".into(),
+            listen_uds: "/run/latticedb/latticedb.sock".into(),
             listen_tcp: String::new(),
             listen_admin: String::new(),
             session_target: 2048,
@@ -69,11 +72,11 @@ pub fn autodetect(specs: &HostSpecs) -> Result<String, super::ConfigError> {
             proxy_protocol: false,
         },
         auth: AuthConfig {
-            policy_table_path: "policies.toml".into(),
-            verifier_path: "secrets.toml".into(),
+            policy_table_path: "/etc/latticedb/policies.toml".into(),
+            verifier_path: "/var/lib/latticedb/secrets.toml".into(),
             failure_cooldown_ms: 10_000,
             failure_threshold: 5,
-            identity_map_path: "identity.toml".into(),
+            identity_map_path: "/etc/latticedb/identity.toml".into(),
             tls_cert_file: String::new(),
             tls_key_file: String::new(),
             tls_ca_file: String::new(),

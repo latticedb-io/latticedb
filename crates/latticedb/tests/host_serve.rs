@@ -19,8 +19,8 @@ use lattice_wire::tlv::TlvMap;
 use latticedb::config::{HostConfig, profiles::load_profile};
 use latticedb::host::Host;
 use latticedb::host_serve::{
-    ConfigSource, HostServeError, SERVE_USAGE, ServeCommand, THREADS_SESSION_CEILING,
-    load_auth_engine, parse_args, start,
+    HostServeError, SERVE_USAGE, ServeCommand, THREADS_SESSION_CEILING, load_auth_engine,
+    parse_args, start,
 };
 use latticedb::kernel_options::{kernel_options, monotonic_clock};
 use std::io::{Read, Write};
@@ -230,12 +230,24 @@ fn two_databases(dir: &Path, options: &KernelOptions) {
     }
 }
 
+/// The Host directory's sibling `*.run/`: the socket's directory — runtime
+/// is not data, and never `/tmp` itself (SPEC-02 §12.49).
+fn run_dir(dir: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.run", dir.display()))
+}
+
+/// The command for a Host directory whose configuration is the profile
+/// with its paths placed for this test: the auth files beside the data (as
+/// `write_auth_files` writes them), the socket in the run directory.
 fn command_for(config: &HostConfig, dir: &Path, databases: &[&str]) -> ServeCommand {
+    let mut config = config.clone();
+    config.host.data_dir = ".".into();
+    config.network.listen_uds = run_dir(dir).join("latticedb.sock").display().to_string();
+    config.auth.policy_table_path = "policies.toml".into();
+    config.auth.verifier_path = "secrets.toml".into();
+    config.auth.identity_map_path = "identity.toml".into();
     ServeCommand {
-        host_dir: dir.to_path_buf(),
-        config: config.clone(),
-        config_source: ConfigSource::Profile("dev".into()),
-        overridden: None,
+        located: latticedb::locate::Located::from_parts(config, dir, dir),
         databases: databases.iter().map(|d| d.to_string()).collect(),
     }
 }
@@ -357,7 +369,7 @@ fn a_deadline_fires_under_the_served_host_clock() {
         vec!["alpha".to_string(), "beta".to_string()],
         "every registered database, in key order"
     );
-    assert_eq!(host.socket(), dir.join("latticedb.sock").as_path());
+    assert_eq!(host.socket(), run_dir(&dir).join("latticedb.sock"));
 
     let mut on_beta = Client::connect(host.socket(), "beta");
     assert_eq!(on_beta.create("pm", "project"), 0, "beta's first node");
@@ -447,8 +459,10 @@ fn the_command_line_is_strict() {
         Err(HostServeError::Usage(text)) => text,
         other => panic!("a usage error, got {other:?}"),
     };
-    assert!(usage(parse_args(&[])).contains("--host <dir> is required"));
-    assert!(usage(parse_args(&[a("--host"), a("/h")])).contains("--profile"));
+    // With no flag and no variable, the search order finds nothing here:
+    // every place tried is named, with the way out.
+    assert!(usage(parse_args(&[])).contains("no configuration found"));
+    assert!(usage(parse_args(&[a("--host"), a("/h")])).contains("latticedb init"));
     assert!(
         usage(parse_args(&[
             a("--host"),
@@ -483,9 +497,23 @@ fn the_command_line_is_strict() {
         a("two"),
     ])
     .expect("a command");
-    assert_eq!(ok.host_dir, PathBuf::from("/h"));
-    assert_eq!(ok.config, load_profile("laptop").expect("profile"));
+    assert_eq!(ok.located.data_dir, PathBuf::from("/h"));
+    assert_eq!(ok.located.data_source, latticedb::locate::DataSource::Flag);
+    assert_eq!(
+        *ok.located.config(),
+        load_profile("laptop").expect("profile")
+    );
     assert_eq!(ok.databases, vec!["one".to_string(), "two".to_string()]);
+    // `--dir` is the flag's name; `--host` its older one; both is one too many.
+    let both = usage(parse_args(&[
+        a("--host"),
+        a("/h"),
+        a("--dir"),
+        a("/other"),
+        a("--profile"),
+        a("dev"),
+    ]));
+    assert!(both.contains("names the data directory once"), "{both}");
     assert!(SERVE_USAGE.contains("--database <key>"));
     assert_eq!(THREADS_SESSION_CEILING, 4096);
 }
@@ -553,7 +581,14 @@ fn the_identity_map_and_the_secrets_file_reach_the_engine() {
     // The engine alone: the files are all it reads.
     let files = test_host("auth-files-engine");
     write_auth_files(&files);
-    let engine = load_auth_engine(&files, &config).expect("the engine from the files");
+    // The auth files this test wrote beside the data, as the configuration
+    // names them: relative, so relative to the file's directory (§12.49).
+    let mut config = config;
+    config.auth.policy_table_path = "policies.toml".into();
+    config.auth.verifier_path = "secrets.toml".into();
+    config.auth.identity_map_path = "identity.toml".into();
+    let located = latticedb::locate::Located::from_parts(config.clone(), &files, &files);
+    let engine = load_auth_engine(&located, &config).expect("the engine from the files");
     assert_eq!(
         engine
             .uds_map
@@ -574,7 +609,7 @@ fn the_identity_map_and_the_secrets_file_reach_the_engine() {
     assert_eq!(engine.failure_cooldown_ms, config.auth.failure_cooldown_ms);
     // A missing secrets file is a host without subjects, not an error.
     std::fs::remove_file(files.join("secrets.toml")).expect("no secrets");
-    let engine = load_auth_engine(&files, &config).expect("still an engine");
+    let engine = load_auth_engine(&located, &config).expect("still an engine");
     assert!(engine.scram_verifiers.is_empty());
 
     // Through the listener: the identity map names this user `alice`, whose
@@ -605,22 +640,29 @@ fn the_binary_serves_and_stops_on_sigterm() {
 
     // Through the evidence recorder (TASKS.md T-509): the binary's own log is
     // kept beside this test when a report run asks for it.
+    // The portable layout on the binary: `--dir` names the data and the
+    // configuration beside it is taken (SPEC-02 §12.49).
+    let config = command_for(&config, &dir, &[]).located;
+    std::fs::write(
+        dir.join("config.toml"),
+        config.config().to_toml().expect("the file"),
+    )
+    .expect("the configuration beside the data");
     let argv = [
         env!("CARGO_BIN_EXE_latticedb").to_string(),
         "serve".to_string(),
-        "--host".to_string(),
+        "--dir".to_string(),
         dir.to_string_lossy().into_owned(),
-        "--profile".to_string(),
-        "dev".to_string(),
     ];
     let child = latticedb_tests::evidence::start(&argv, |command| {
         command
+            .env("NO_COLOR", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
     })
     .expect("the binary");
-    let socket = dir.join("latticedb.sock");
+    let socket = run_dir(&dir).join("latticedb.sock");
     let by = Instant::now() + Duration::from_secs(30);
     let mut client = loop {
         if let Ok(conn) = UnixStream::connect(&socket) {
@@ -690,7 +732,10 @@ fn the_binary_serves_and_stops_on_sigterm() {
         .expect("the binary");
     assert!(!out.status.success(), "no arguments: a failure");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("--host <dir> is required"), "{stderr}");
+    assert!(
+        stderr.contains("no configuration found") && stderr.contains("latticedb init"),
+        "every place tried and the way out: {stderr}"
+    );
 }
 
 /// §12.41: `network.listen_admin` starts the admin plane over the data

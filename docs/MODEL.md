@@ -489,18 +489,27 @@ checkpoint makes a stream seek again.
 
 ## 8a. The wire session — the listener (T-319) [S]
 
-- **[S] The generated Host** (SPEC-02 §12.46 — DEC-46; T-517): `latticedb init --host
-  <dir>` writes into an absent or an empty directory what a Host needs to start —
-  `config.toml` (a profile as a file), the registry and the first database with the
-  role `owner` (every scope) granted to the first subject, the policy table (SCRAM on
-  the UDS listener; SCRAM under `tls = "require"` on a TCP listener that was asked
-  for), an empty identity map, the first subject's verifier, and for TCP a self-signed
-  development certificate under `tls/`. Nothing is written before everything is
-  checked, and a failure removes what was written and nothing else.
-  **[D] `serve --host <dir>` reads `<dir>/config.toml** when no flag names another
-  config; a flag overrides it explicitly and is logged. **[D] The tool still resolves a
-  config's relative paths against its working directory** — `serve` resolves them
-  against the Host directory; one rule is T-516's (ED-84).
+- **[S] The layout** (SPEC-02 §12.49 — DEC-49, the owner's D1–D8;
+  `docs/INSTALLATION.md`): a Host has three roots — **configuration** (`config.toml`,
+  the policy table, the identity map), **data** (the registry, the databases, the
+  secrets file, the TLS files) and **runtime** (the socket, the pid file). System:
+  `/etc/latticedb`, `/var/lib/latticedb`, `/run/latticedb`; a user's: the XDG
+  directories; portable: configuration beside the data, the socket in the user's
+  runtime directory. **[S] The configuration names the data** (`host.data_dir`);
+  **[S] one rule for relative paths** — relative to the directory of the
+  configuration file; **[S] the search order** — a flag, `LATTICEDB_CONFIG`, the
+  system file, the user's file, the first found; `--dir` (`--host`) overrides the data
+  explicitly and is logged. **[D] The socket is never inside the data directory and
+  never directly in `/tmp`**: anyone could create one there and be taken for the
+  server. **[S] `init` and `serve` never run as root.** **[S] The generated Host**
+  (SPEC-02 §12.46 — DEC-46, revised by DEC-49): `latticedb init` (system), `--user`,
+  `--dir <dir>` (portable) writes what a Host needs to start — the configuration, the
+  registry and the first database with the role `owner` (every scope) granted to the
+  first subject, the policy table (SCRAM on the UDS listener; SCRAM under
+  `tls = "require"` on a TCP listener that was asked for), an empty identity map, the
+  first subject's verifier, and for TCP a self-signed development certificate. Nothing
+  is written before everything is checked, and a failure removes what was written,
+  from both roots, and nothing else.
 - **[S] `trust` never crosses a wire** (SPEC-02 §4): the UDS method is `uds_peer`
   — the kernel's credentials for the peer (`SO_PEERCRED` on Linux: the
   `(pid, uid, gid)` the spec names as SCM_CREDENTIALS), mapped by the host's

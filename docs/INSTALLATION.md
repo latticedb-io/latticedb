@@ -1,8 +1,15 @@
 # Where LatticeDB lives on a file system — install, configure, run
 
-> **Status: a proposal (2026-12-08), on the owner's critique of BACKLOG ED-84.** It
-> is research and a recommendation: decisions **D1–D8** (§7) wait for the owner. Until
-> they are made nothing here is implemented. What they change once made: §8.
+> **Status: DECIDED 2026-12-08 — the owner approved D1–D8 as recommended ("Approved!
+> Go ahead!"), and they are implemented** (SPEC-02 §12.49 — DEC-49; the rework of
+> T-517). What the implementation added inside the decisions: `init`'s
+> `--config-dir`, `--data-dir` and `--socket` move a root of the system or user
+> layout; `--dir <dir>` alone takes the configuration beside the data when it is
+> there; the registry's verbs of the tool (`database list|status|drop`) need no
+> configuration when `--dir` names the data; the pid file sits beside the socket.
+> §8 lists what changed in the contract. The packaging (deb/rpm, the unit, sysusers,
+> tmpfiles) and the image (§5.4, §5.5) are tasks still: T-518 and a proposed
+> packaging task.
 >
 > **The owner's words.** An application should meet the FHS — executables in a standard
 > place, system configuration under `/etc/<app>`, living data under `/var/lib/…`, shared

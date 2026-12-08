@@ -8,24 +8,40 @@
 
 ## Addressing
 
-A **Host directory** holds one database directory per key and its registry
-`databases.toml` (ARCHITECTURE §4). Every command names the Host with
-`--host <dir>`; a command that acts on one database names it with `--db <key>`.
+A Host has three roots (SPEC-02 §12.49; `docs/INSTALLATION.md`): a **data
+directory** — one database directory per key and its registry `databases.toml`
+(ARCHITECTURE §4), the secrets file and the TLS files; a **configuration
+directory** — `config.toml`, which names the data directory (`host.data_dir`),
+the policy table and the identity map; and a **runtime directory** — the
+socket and the pid file. In the system layout they are `/var/lib/latticedb`,
+`/etc/latticedb` and `/run/latticedb`; in a user's, the XDG directories; in the
+portable layout the configuration sits beside the data.
 
 ```
-<host>/
-├── databases.toml        the registry: next_database_id, key → {database_id, path}
-├── HOST.lock             serializes registry mutations across processes
-├── pm/                   one database (SPEC-03 §1 layout)
-└── ops/
+/etc/latticedb/                  configuration — the administrator's
+├── config.toml                  names its data: [host] data_dir = "/var/lib/latticedb"
+├── policies.toml                the policy table
+└── identity.toml                the identity map
+/var/lib/latticedb/              data — the service user's, 0700
+├── databases.toml              the registry: next_database_id, key → {database_id, path}
+├── HOST.lock                   serializes registry mutations across processes
+├── secrets.toml                the SCRAM verifiers, 0600
+├── tls/                        the certificate and key, with TCP
+└── pm/                         one database (SPEC-03 §1 layout)
+/run/latticedb/                  runtime — gone at boot
+├── latticedb.sock
+└── latticedb.pid
 ```
+
+The tool finds the configuration by the search order and, through it, the
+data; `--dir <dir>` names the data directly (its older name: `--host`); a
+command that acts on one database names it with `--db <key>`.
 
 A database key is a key (SPEC-01 §2: `^[a-z][a-z0-9_]{0,63}$`). `database_id`
 values come from a counter that never reissues: a dropped database's id stays
-retired. A Host with content and no registry is not a Host — keep scripts and
-schema files beside it, never inside it. (`config.toml`, the file `latticedb
-init` writes, is the Host's own: alone in a directory it is no foreign
-content.)
+retired. A data directory with content and no registry is not a Host's — keep
+scripts and schema files beside it, never inside it. (`config.toml` alone in a
+directory — the portable layout before its registry — is no foreign content.)
 
 ## Invocation
 
@@ -38,40 +54,55 @@ Global flags come **before** the command.
 
 | Flag | Meaning |
 |---|---|
-| `--host <dir>` | the Host directory |
+| `--dir <dir>` | the Host's data directory, instead of the one the configuration names (`host.data_dir`); `--host` is its older name |
 | `--db <key>` | the database to act on |
-| `--profile <name>` | host config: `dev`, `laptop`, `server`, `analytics` |
-| `--config <file.toml>` | host config from a file of your own (`--profile` or `--config`): every key, nothing defaulted (below) |
+| `--profile <name>` | a shipped config profile: `dev`, `laptop`, `server`, `analytics` — the system layout's configuration, with its absolute paths |
+| `--config <file.toml>` | a host config file of your own (`--profile` or `--config`) |
 | `--format text\|json` | `text` (default) or `json` — JSON Lines, one object per record |
 | `--subject <name>` | the author named in `ACTION` records (default `host`) — a label, not a login (below); a subject's name is a key (SPEC-01 §2) |
 | `--secrets <file>` | the secrets file (default: the config's `auth.verifier_path`) |
 | `--help` | the usage text |
 
-The host config is **explicit** — there is no default profile. Every kernel
-tunable comes from it (SPEC-03 §9.13), and a default would be a silent one.
-Loading it also installs the log subscriber it fixes (`observability.log_*`,
-ARCHITECTURE §12.1): the kernel's and audit events go to **stderr** (text or
-JSON lines per the config), data to stdout.
+Global flags come **before** the command.
+
+**The search order.** With neither `--profile` nor `--config`, the
+configuration is the first found of: `--config <file>`; `LATTICEDB_CONFIG=<file>`;
+`/etc/latticedb/config.toml`; `$XDG_CONFIG_HOME/latticedb/config.toml`
+(`~/.config/latticedb/config.toml`). Nothing is merged; when nothing is
+found, every place tried is named, with `latticedb init`. With `--dir <dir>`
+alone, the configuration beside the data (`<dir>/config.toml`) is taken when
+it is there — the portable layout. The tool's log says which configuration it
+took and where the data is (`host.config`).
+
+**One rule for relative paths.** A relative path in a configuration file is
+relative to the directory of that file — for `latticedb serve` and for the
+tool, from any working directory. The files of the data directory are named
+absolutely, except in the portable layout, where the data is beside the file.
 
 **A file of your own.** A `--config` file holds **every key** of the host
-config (SPEC-02 §10): nothing is defaulted inside a file, and a missing or
-misspelled key is refused by name, with the section it belongs to — a
-top-level table that is missing is said to be so. To write one, print a
-profile as a file and change what you need:
+config (SPEC-02 §10), the `host` group with `data_dir` among them: nothing is
+defaulted inside a file, and a missing or misspelled key is refused by name,
+with the section it belongs to — a top-level table that is missing is said to
+be so. To write one, print a profile as a file and change what you need:
 
 ```
 latticedb config show dev > host.toml      # a profile as a file: dev | laptop | server | analytics
 latticedb config validate host.toml        # the strict check, before use
-latticedb-cli --host <dir> --config host.toml --db <key> status
+latticedb-cli --config host.toml --db <key> status
 ```
 
-`examples/audit-log.toml` ships as an annotated example: the `dev` profile
-with its log written as JSON to a file — the form `audit export` reads. The
-log file of a rotated destination is `<log_dest>.<date>`; a relative
-`log_dest`, like the `auth.*_path` files, is relative to the working
-directory of the process. Before the tool ends it writes its log out
-(`latticedb::logging::flush`): a one-shot command's last lines reach the
-file.
+`examples/audit-log.toml` ships as an annotated example: the system layout's
+`dev` profile with its log written as JSON to a file — the form `audit export`
+reads. The log file of a rotated destination is `<log_dest>.<date>`. Before
+the tool ends it writes its log out (`latticedb::logging::flush`): a one-shot
+command's last lines reach the file.
+
+The host config is **explicit** — there is no default profile. Every kernel
+tunable comes from it (SPEC-03 §9.13), and a default would be a silent one.
+Loading it also installs the log subscriber it fixes (`observability.log_*`,
+ARCHITECTURE §12.1): the kernel's and audit events go to the log's
+destination — **stderr** by default (text or JSON lines per the config), data
+to stdout.
 
 ## Commands
 
@@ -379,12 +410,12 @@ Aligned text for humans; `--format json` for machines. Both carry the same
 fields; JSON keys are sorted. Data goes to stdout, diagnostics to stderr.
 
 ```
-$ latticedb-cli --host /data/latticedb database list
+$ latticedb-cli --dir /data/latticedb database list
 key  database_id  path  present
 ops  2            ops   true
 pm   1            pm    true
 
-$ latticedb-cli --host /data/latticedb --format json database list
+$ latticedb-cli --dir /data/latticedb --format json database list
 {"database_id":2,"key":"ops","path":"ops","present":true}
 {"database_id":1,"key":"pm","path":"pm","present":true}
 ```
@@ -446,91 +477,120 @@ through, never written twice.
 ## Starting a Host: `latticedb init`
 
 ```
-latticedb init --host <dir> [--profile <name>] [--database <key>] [--subject <name>] [--tcp <ip:port>] [--password-stdin]
+latticedb init [--system | --user | --dir <dir>] [--profile <name>] [--database <key>] [--subject <name>] [--tcp <ip:port>] [--password-stdin]
 ```
 
-One command writes everything a Host needs to start (SPEC-02 §12.46), into an
-absent or an **empty** directory — anything else there is refused by name and
-touched by nothing:
+One command writes everything a Host needs to start (SPEC-02 §12.46, §12.49)
+— in the layout it is installed in:
+
+| Form | Configuration | Data | The socket |
+|---|---|---|---|
+| `latticedb init` (the system layout) | `/etc/latticedb/` | `/var/lib/latticedb/` | `/run/latticedb/latticedb.sock` |
+| `latticedb init --user` | `~/.config/latticedb/` | `~/.local/share/latticedb/` | `$XDG_RUNTIME_DIR/latticedb/latticedb.sock` |
+| `latticedb init --dir <dir>` (portable) | `<dir>/` | `<dir>/` | the user's runtime directory, named after `<dir>` |
+
+Each directory `init` writes into is absent or **empty** — anything else there
+is refused by name and touched by nothing. The system layout is not run as
+root: an administrator makes its directories and gives the data one to the
+service user, which runs `init` (as `initdb` is run as `postgres`); when a
+directory cannot be made, or is another user's, `init` says so with the
+commands:
+
+```
+sudo useradd --system --home-dir /var/lib/latticedb --shell /usr/sbin/nologin latticedb
+sudo mkdir -p /etc/latticedb /var/lib/latticedb /run/latticedb
+sudo chown latticedb:latticedb /etc/latticedb /var/lib/latticedb /run/latticedb
+sudo -u latticedb latticedb init
+```
+
+What it writes, and what it is:
 
 | What | Where | Says |
 |---|---|---|
-| the host config | `config.toml` | the `--profile` (default `dev`) as a file: every key, nothing defaulted |
-| the registry, the first database | `databases.toml`, `<key>/` | `--database`, default `demo` |
+| the host config | the configuration directory: `config.toml` | the `--profile` (default `dev`) as a file: every key; `[host] data_dir` names the data directory (`.` in the portable layout) |
+| the policy table, the identity map | beside `config.toml` | named relatively in the configuration |
+| the registry, the first database | the data directory: `databases.toml`, `<key>/` | `--database`, default `demo` |
 | the first grant | in that database | the role `owner` — every scope — granted to `--subject` (default `admin`) |
-| the policy table | `auth.policy_table_path` (`policies.toml`) | SCRAM on the Unix socket; with `--tcp`, SCRAM under `tls = "require"` |
-| the identity map | `auth.identity_map_path` (`identity.toml`) | empty |
-| the secrets file | `auth.verifier_path` (`secrets.toml`) | the first subject's SCRAM verifier, mode 0600 |
-| a certificate, with `--tcp` | `tls/server-cert.pem`, `tls/server-key.pem` | self-signed, for development |
+| the secrets file | the data directory: `secrets.toml`, 0600 | the first subject's SCRAM verifier |
+| a certificate, with `--tcp` | the data directory: `tls/` | self-signed, for development |
 
-The password is one line of stdin with `--password-stdin`, or typed twice on
-the tty (`password:`, `again:`); it is never an argument and never empty. The
-output lists what was written and says how to start and how to connect — the
-run of this build, under `/data`:
+The data directory is created at 0700 and owned by the user that runs `init`;
+the configuration directory at 0755 — it holds no secret. The password is one
+line of stdin with `--password-stdin`, or typed twice on the tty (`password:`,
+`again:`); it is never an argument and never empty. The output lists what was
+written and says how to start and how to connect — the run of this build:
 
 ```
-$ latticedb init --host /data/latticedb --password-stdin < password-file
-host          /data/latticedb
-config        /data/latticedb/config.toml   the `dev` profile, as a file
+$ sudo -u latticedb latticedb init --password-stdin < password-file
+config        /etc/latticedb/config.toml
+profile       dev   as config.toml, every key in the file
+data          /var/lib/latticedb
 database      demo   id 1
 subject       admin   the role `owner`: every scope, on `demo`
-socket        /data/latticedb/latticedb.sock
+socket        /run/latticedb/latticedb.sock
 
-to start:   latticedb serve --host /data/latticedb
-to connect: database `demo` as `admin`, by scram_sha_256 with its password, on the socket above — a client of the wire protocol. A second subject: `latticedb-cli --host /data/latticedb --config /data/latticedb/config.toml --secrets /data/latticedb/secrets.toml user create <name>`
+to start:   latticedb serve
+to connect: database `demo` as `admin`, by scram_sha_256 with its password, on the socket above
+a second subject: latticedb-cli user create <name>
 ```
 
-With `--tcp 127.0.0.1:5432` two lines more:
+For a portable Host the last three lines name `--dir <dir>`:
 
 ```
-tcp           127.0.0.1:5432   STARTTLS at origin
-certificate   /data/latticedb/tls/server-cert.pem   SELF-SIGNED, for development only — a Host on a network brings its own (auth.tls_cert_file, auth.tls_key_file)
+to start:   latticedb serve --dir /work/scratch
+to connect: database `demo` as `admin`, by scram_sha_256 with its password, on the socket above
+a second subject: latticedb-cli --dir /work/scratch user create <name>
 ```
 
-- `--tcp <ip:port>` asks for a TCP listener with STARTTLS: **no port is
-  invented**, and the address is one to listen on — `0.0.0.0` and `::` are
-  refused, as multicast and broadcast are. The certificate is self-signed,
-  for development: a client trusts `tls/server-cert.pem` or asks for
-  `tls = require`; a Host on a network brings its own certificate
-  (`auth.tls_cert_file`, `auth.tls_key_file`).
+- `--config-dir <dir>`, `--data-dir <dir>` and `--socket <path>` move a root
+  of the system or user layout (the data on another volume, the socket
+  elsewhere); they are refused with `--dir`. `--tcp <ip:port>` asks for a TCP
+  listener with STARTTLS: **no port is invented**, and the address is one to
+  listen on — `0.0.0.0` and `::` are refused, as multicast and broadcast are.
+  The certificate is self-signed, for development: a client trusts the file or
+  asks for `tls = require`; a Host on a network brings its own certificate
+  (`auth.tls_cert_file`, `auth.tls_key_file`). Without `XDG_RUNTIME_DIR` the
+  socket of a user's or portable Host goes to a replacement directory private
+  to the user, and the output says so.
 - The first subject owns the first database: a session of that subject may
-  change the schema and grant roles there. Every later subject starts with
-  no right at all (`grant` gives them). A second subject:
-  `latticedb-cli --host <dir> --config <dir>/config.toml --secrets <dir>/secrets.toml user create <name>`
-  — the tool resolves a config's relative paths against its working
-  directory, hence the explicit `--secrets`.
-- Nothing is written before everything is checked (the names by their
-  grammar, the address, the password); a failure after that removes what was
-  written, and nothing else.
+  change the schema and grant roles there. Every later subject starts with no
+  right at all (`grant` gives them).
+- Nothing is written — no directory is even made — before everything is
+  checked (the names by their grammar, the profile, the address, the password,
+  then the directories); a failure after that removes what was written, from
+  both directories, and nothing else.
 - The admin listener (below) is never generated: its subjects and its
   certificate are the operator's.
 
 ## The Host process: `latticedb serve`
 
 ```
-latticedb serve --host <dir> [--profile <name> | --config <file.toml>] [--database <key>]…
+latticedb serve [--dir <dir>] [--profile <name> | --config <file.toml>] [--database <key>]…
 ```
 
-The Host binary (not the CLI) serves a Host directory over the wire (SPEC-02
-§1–§6; ARCHITECTURE §4, §8): every registered database that is present opens
-on its own kernel thread, the listener serves them on the config's UDS socket
-— and TCP address, when `network.listen_tcp` is set — one clock loop per
-database advances journal time on `engine.timer_wheel_tick_ms` (SPEC-03
-§9.12), and SIGINT or SIGTERM stops it cleanly: every kernel closed, the
-socket removed. The CLI refuses a database a served Host holds (above).
+The Host binary (not the CLI) serves a Host over the wire (SPEC-02 §1–§6,
+§12.49; ARCHITECTURE §4, §8): it takes a configuration by the search order (a
+flag, `LATTICEDB_CONFIG`, `/etc/latticedb/config.toml`, the user's
+`config.toml`; with `--dir <dir>`, the one beside the data when it is there),
+finds the data directory through it (`host.data_dir`; `--dir` overrides it and
+the log says so), opens every registered database that is present on its own
+kernel thread, and serves them on the config's UDS socket — and TCP address,
+when `network.listen_tcp` is set. One clock loop per database advances journal
+time on `engine.timer_wheel_tick_ms` (SPEC-03 §9.12); SIGINT or SIGTERM stops
+it cleanly: every kernel closed, the socket and the pid file removed. The CLI
+refuses a database a served Host holds (above). **It does not run as root.**
 
-- The config is `<dir>/config.toml` — the file `latticedb init` writes — when
-  neither `--profile` nor `--config` is given. A flag overrides it,
-  explicitly: the log's `host.config` line names the source and what it
-  overrode. A directory that was never initialized names `latticedb init`.
-- The directory must already be a Host — `latticedb init --host <dir>`, or
-  `latticedb-cli --host <dir> database create <key>`: a directory with files
-  and no registry is refused, never adopted. The auth files follow:
+- The log's `host.config` line names the configuration's source, the data
+  directory and whether it came from `host.data_dir` or `--dir`.
+- The data directory must already be a Host's — `latticedb init`, or
+  `latticedb-cli --dir <dir> database create <key>`: a directory with files and
+  no registry is refused, never adopted. The auth files are
   `auth.policy_table_path`, `auth.verifier_path`, `auth.identity_map_path`
-  (SPEC-02 §12.29), each relative to the Host directory unless absolute.
-- `network.listen_uds` is relative to the Host directory; an empty
-  `network.listen_tcp` means no TCP listener (a plaintext TCP listener is
-  admitted only where the policy table says so).
+  (SPEC-02 §12.29), by the one rule for relative paths: relative to the
+  directory of the configuration file.
+- The socket (`network.listen_uds`) and the pid file beside it are runtime
+  files: the socket's directory is created when missing, and the socket is
+  refused inside the data directory or directly in `/tmp` or `/var/tmp`.
 - The admin plane (SPEC-02 §11, §12.41): `network.listen_admin` is the admin
   listener's `ip:port` — empty (every profile) means none. It is TLS at origin
   with a client certificate **mandatory**, over the data plane's own

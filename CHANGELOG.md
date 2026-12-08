@@ -313,6 +313,21 @@ and, where a contract decision is involved, its DEC.
   names every interface, an empty password are refused by name); a failure
   after that removes what was written and nothing else. `--tcp` invents no
   port. The admin listener is never generated.
+- **T-517 (reworked; SPEC-02 §12.49 — DEC-49, the owner's D1–D8): where
+  LatticeDB lives.** A Host has three roots, never one directory: configuration
+  (`config.toml`, `policies.toml`, `identity.toml`), data (the registry, the
+  databases, `secrets.toml`, the TLS files) and runtime (the socket, the pid
+  file). The system layout: `/etc/latticedb`, `/var/lib/latticedb`,
+  `/run/latticedb`. A user's: the XDG directories. Portable: configuration
+  beside the data, the socket in the user's runtime directory.
+  `latticedb init` takes three forms — `--system` (the default), `--user`,
+  `--dir <dir>` — and never runs as root; `--config-dir`, `--data-dir` and
+  `--socket` move a root. `config.toml` names its data directory (`host.data_dir`,
+  the sixty-fifth key), and `latticedb serve` and `latticedb-cli` find the
+  configuration by a search order — `--config`, `LATTICEDB_CONFIG`,
+  `/etc/latticedb/config.toml`, `~/.config/latticedb/config.toml` — the first
+  found. One rule for relative paths: relative to the directory of the
+  configuration file. `serve` writes a pid file beside the socket.
 
 ### Changed
 
@@ -364,6 +379,18 @@ and, where a contract decision is involved, its DEC.
   is refused by name. **BREAKING for an alpha secrets file** with a subject
   outside the grammar: the file is refused by name — create the subject
   again under a key, then grant it what it held.
+- **T-517 (reworked): `--dir` is the data flag; `--host` stays as its older
+  name.** `latticedb serve` needs no flag on an installed machine;
+  `latticedb-cli --db <key> …` likewise.
+- **T-517 (reworked): a profile is the system layout's configuration** (profile
+  set v2): it names `/var/lib/latticedb` for the data and the system's other
+  paths absolutely. `--profile <name>` read directly serves the data directory
+  named by `--dir`, or its own.
+- **T-517 (reworked): `serve` refuses the socket inside the data directory or
+  directly in `/tmp` or `/var/tmp`, and refuses to run as root** — as
+  PostgreSQL's `initdb` and `postgres` do.
+- **T-517 (reworked): the shipped example is the system layout's** `dev`
+  profile, its log at `/var/log/latticedb/latticedb.log`.
 
 ### Fixed
 

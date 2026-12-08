@@ -8,7 +8,7 @@ use latticedb::config::profiles::{
     ANALYTICS_TOML, DEV_TOML, LAPTOP_TOML, SERVER_TOML, load_profile,
 };
 use latticedb::config::{
-    AllocatorBackend, HostConfig, LogFormat, LogLevel, LogRotation, SyncMethod, ThpMode,
+    AllocatorBackend, HostConfig, HostGroup, LogFormat, LogLevel, LogRotation, SyncMethod, ThpMode,
     parse_config, reload::plan_reload,
 };
 use latticedb::logging::{LogDest, LogFormat as SinkFormat, Rotation};
@@ -43,12 +43,15 @@ fn toml_keys(config: &HostConfig) -> Vec<String> {
 /// The inventory: every scalar parameter of the tree, by section. The reload
 /// test asserts that hot ∪ restart covers exactly these — and that the count
 /// is the serialized tree's.
-const INVENTORY: usize = 64;
+const INVENTORY: usize = 65;
 
 /// Inventory: legal-extreme config, every field at its clamp minimum.
 /// MUST differ from [`extremes_max`] in every field (reload completeness).
 fn extremes_min() -> HostConfig {
     HostConfig {
+        host: HostGroup {
+            data_dir: "/var/lib/latticedb".into(),
+        },
         network: latticedb::config::NetworkConfig {
             max_frame_bytes: 1024,
             credit_frames: 1,
@@ -135,6 +138,9 @@ fn extremes_min() -> HostConfig {
 /// Inventory: legal-extreme config, every field at its clamp maximum.
 fn extremes_max() -> HostConfig {
     HostConfig {
+        host: HostGroup {
+            data_dir: "/srv/latticedb".into(),
+        },
         network: latticedb::config::NetworkConfig {
             max_frame_bytes: 64 * 1024 * 1024,
             credit_frames: 1_048_576,
@@ -238,6 +244,63 @@ fn profiles_load_and_differ() {
             assert_ne!(set[i], set[j], "profiles {i} and {j} must differ");
         }
     }
+}
+
+/// SPEC-02 §12.49 (DEC-49 D3): a profile IS the system layout's configuration —
+/// it names the FHS's places absolutely — and `host.data_dir` is required and
+/// non-empty like every key; `config autodetect` writes the same places.
+#[test]
+fn a_profile_is_the_system_layout_and_names_its_data() {
+    for name in ["dev", "laptop", "server", "analytics"] {
+        let cfg = load_profile(name).unwrap_or_else(|e| panic!("profile {name}: {e}"));
+        assert_eq!(
+            cfg.host.data_dir, "/var/lib/latticedb",
+            "{name}: the data directory"
+        );
+        assert_eq!(
+            cfg.network.listen_uds, "/run/latticedb/latticedb.sock",
+            "{name}"
+        );
+        assert_eq!(
+            cfg.auth.policy_table_path, "/etc/latticedb/policies.toml",
+            "{name}"
+        );
+        assert_eq!(
+            cfg.auth.identity_map_path, "/etc/latticedb/identity.toml",
+            "{name}"
+        );
+        assert_eq!(
+            cfg.auth.verifier_path, "/var/lib/latticedb/secrets.toml",
+            "{name}"
+        );
+        assert_eq!(
+            cfg.observability.log_dest, "stderr",
+            "{name}: no file by default"
+        );
+    }
+    let generated = autodetect(&HostSpecs {
+        cpu_cores: 8,
+        ram_gib: 16,
+        disk_class: DiskClass::Nvme,
+    })
+    .expect("autodetect");
+    let cfg = parse_config(&generated).expect("the generated set parses");
+    assert_eq!(cfg.host.data_dir, "/var/lib/latticedb");
+    assert_eq!(cfg.network.listen_uds, "/run/latticedb/latticedb.sock");
+    let empty = DEV_TOML.replace("data_dir = \"/var/lib/latticedb\"", "data_dir = \"\"");
+    let e = parse_config(&empty).expect_err("an empty data directory is no path");
+    assert!(
+        e.message.contains("host.data_dir") && e.message.contains("non-empty"),
+        "{}",
+        e.message
+    );
+    let gone = DEV_TOML.replace("data_dir = \"/var/lib/latticedb\"\n", "");
+    let e = parse_config(&gone).expect_err("the key is required");
+    assert!(
+        e.message.contains("missing field `data_dir`"),
+        "{}",
+        e.message
+    );
 }
 
 /// WPT-10.5: typo'd key / unknown section / missing section / out-of-clamp
@@ -639,7 +702,7 @@ fn config_show_prints_a_profile_as_a_file_that_reads_back() {
             "{name}: {stdout}"
         );
         let tables = |text: &str| text.lines().filter(|line| line.starts_with('[')).count();
-        assert_eq!(tables(&stdout), 8, "{name}: every table is in the file");
+        assert_eq!(tables(&stdout), 9, "{name}: every table is in the file");
         let shown = parse_config(&stdout).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(shown, load_profile(name).expect("the profile"), "{name}");
         let keys = toml_keys(&shown);
@@ -668,7 +731,7 @@ fn config_show_prints_a_profile_as_a_file_that_reads_back() {
 /// table opened the file (WPT-10.5: the key AND its section).
 #[test]
 fn an_error_names_the_place_of_its_key() {
-    let at_top = "missing field `network` (at the top level: the file has no `[network]` table)";
+    let at_top = "missing field `host` (at the top level: the file has no `[host]` table)";
     // The audit's file: complete tables, and not `network` — the table that
     // opens the file is not the section a top-level key belongs to.
     let observability = observability_of(DEV_TOML);
@@ -776,7 +839,8 @@ fn the_shipped_example_is_the_dev_profile_with_a_file_log() {
             example.observability.log_dest.as_str(),
             example.observability.log_format
         ),
-        ("/data/latticedb.log", LogFormat::Json)
+        ("/var/log/latticedb/latticedb.log", LogFormat::Json),
+        "the log is a file in the FHS's place, as JSON"
     );
     example.observability.log_dest = "stderr".into();
     example.observability.log_format = LogFormat::Text;
@@ -808,7 +872,7 @@ fn listener_parameters_are_strict_and_the_profiles_carry_the_targets() {
             "network.listen_tcp",
         ),
         (
-            "listen_uds = \"latticedb.sock\"",
+            "listen_uds = \"/run/latticedb/latticedb.sock\"",
             "listen_uds = \"\"",
             "network.listen_uds",
         ),

@@ -182,15 +182,29 @@ directory first and registers it second, so a crash can leave an unregistered di
 (garbage, visible to the operator) but never a registered database that does not exist;
 `DROP DATABASE` unregisters first and removes the directory second.
 
-**The Host's own files (SPEC-02 §12.46, DEC-46).** Beside the registry a Host directory
-holds what the Host needs to serve: `config.toml` (a profile as a file — the config
-`serve` reads when no flag names another), `policies.toml` (the policy table),
-`identity.toml`, `secrets.toml` (the SCRAM verifiers, mode 0600) and, for TCP, `tls/`.
-`latticedb init --host <dir>` writes all of them, the first database and the first
-subject's grant into an empty directory — the registry discipline above is kept by the
-same `CREATE DATABASE` code. `config.toml` alone in a directory is no foreign content: it
-is the Host's own file, and the first `CREATE DATABASE` completes the registry.
+**The Host's three roots (SPEC-02 §12.49, DEC-49; `docs/INSTALLATION.md`).** A Host is
+not one directory: its **configuration** (`config.toml` — a profile as a file, naming its
+data directory, `policies.toml`, `identity.toml`), its **data** (the registry above,
+every `<key>/`, `secrets.toml` — the SCRAM verifiers, mode 0600 — and, for TCP, the
+certificate and key under `tls/`) and its **runtime files** (the socket, the pid file)
+live apart, by the FHS:
 
+| | system layout | a user's layout | portable |
+|---|---|---|---|
+| configuration | `/etc/latticedb/` | `$XDG_CONFIG_HOME/latticedb/` | `<dir>/` |
+| data | `/var/lib/latticedb/` | `$XDG_DATA_HOME/latticedb/` | `<dir>/` |
+| runtime | `/run/latticedb/` | `$XDG_RUNTIME_DIR/latticedb/` | the user's runtime directory |
+
+`latticedb init` writes all of it and the first database with the first subject's grant —
+the system layout (not as root: an administrator makes the directories and the service
+user runs it), `--user`, or `--dir <dir>` for a portable one. The configuration finds
+the data (`host.data_dir`) and every command finds the configuration by the search order
+(a flag, `LATTICEDB_CONFIG`, `/etc/latticedb/config.toml`, the user's `config.toml`); a
+relative path in a configuration file is relative to the directory of that file. The
+registry discipline above is kept by the same `CREATE DATABASE` code.
+`config.toml` alone in a directory is no foreign content: it is the Host's own file, and
+the first `CREATE DATABASE` completes the registry. The socket is never inside the data
+directory and never directly in `/tmp`.
 **One writer per
 database:** the kernel holds an exclusive advisory lock on `<db_dir>/LOCK` from open to
 close — two writers on one journal would interleave frames with duplicate LSNs, which
@@ -341,6 +355,21 @@ journal facts; re-derivable at replay; wall-clock never enters predicates.
   listener peeks the first bytes and closes on the signature.
 
 ## 10. Deployment topologies
+
+**The lifecycle (SPEC-02 §12.49, DEC-49; `docs/INSTALLATION.md`).** *Install* puts the
+commands where a shell finds them (`/usr/bin/` for a system package, `~/.local/bin/` for
+a user) and the architecture-independent resources under `/usr/share/latticedb/`
+(the profiles as files, the examples, the documentation; pristine defaults under
+`/usr/share/factory/etc/latticedb/`). *Configure* is `latticedb init`: it writes the
+configuration (a profile as a file) beside the policy table and the identity map, names
+the data directory in it, and makes the first database and its owner. *Run* is
+`latticedb serve`: it finds the configuration by the search order, the data through it,
+puts the socket and the pid file in the runtime directory, and runs as the service user
+that owns the data — never as root. Three ways to install, one set of binaries: the
+system layout (`/etc/latticedb`, `/var/lib/latticedb`, `/run/latticedb`), a user's (the
+XDG directories), and a portable one (configuration beside the data, for development and
+tests). A container keeps the layout: the data at `/var/lib/latticedb` on a volume, the
+configuration in `/etc/latticedb`, running as `latticedb`.
 
 1. **Embedded/library** — in-process, no network surface; host app = trusted subject.
 2. **Single host** — binary + UDS for local agents; TCP optional.

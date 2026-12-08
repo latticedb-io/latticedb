@@ -1,8 +1,21 @@
-# Profile `laptop` — developer workstation with local agents. v1.
+# Profile `laptop` — a developer's machine. v2 (PROFILE_VERSION in code).
+#
+# A profile is the SYSTEM layout's configuration (SPEC-02 §12.49, DEC-49;
+# docs/INSTALLATION.md): it names the FHS's places absolutely —
+# /var/lib/latticedb for the data, /etc/latticedb for the policy table and
+# the identity map, /run/latticedb for the socket. `latticedb init` writes
+# a configuration file for the layout it made; a profile read directly
+# (`--profile <name>`) serves the data directory named by --dir, or its own.
 # Read by the kernel (T-316): network.cursor_*, engine.watch_buffer_events,
 # engine.node_read_preview_cells, storage.journal_*, checkpoint_journal_bytes,
 # reader_grace_s, zstd_*, observability.log_*. The other keys take effect with the
 # listener (T-319) and the background assembler (T-501) - BACKLOG ED-36.
+
+[host]
+# The Host's data directory: the registry, the databases, the secrets file,
+# the TLS files. --dir <dir> overrides it.
+data_dir = "/var/lib/latticedb"
+
 [network]
 max_frame_bytes = 8388608
 credit_frames = 64
@@ -15,7 +28,7 @@ session_cap_per_subject = 32
 listen_backlog = 256
 cursor_window_rows = 262144
 cursor_window_bytes = 8388608
-listen_uds = "latticedb.sock"   # relative to the Host directory
+listen_uds = "/run/latticedb/latticedb.sock"
 listen_tcp = ""                    # empty = no TCP listener
 listen_admin = ""                  # empty = no admin listener (SPEC-02 §11; mTLS, `ip:port`)
 kernel_queue_bound = 128        # requests waiting for one database's kernel thread
@@ -23,12 +36,12 @@ proxy_protocol = false        # SPEC-02 §12.20: the TCP listener is behind a PR
 session_target = 256              # SPEC-02 §12.26: above 4096 a runtime is needed
 
 [auth]
-policy_table_path = "policies.toml"
-verifier_path = "secrets.toml"
+policy_table_path = "/etc/latticedb/policies.toml"
+verifier_path = "/var/lib/latticedb/secrets.toml"
 failure_threshold = 5               # SPEC-02 §4
 failure_cooldown_ms = 10000
-identity_map_path = "identity.toml"
-tls_cert_file = ""               # SPEC-02 §12.25: PEM, relative to the Host directory; empty = no TLS
+identity_map_path = "/etc/latticedb/identity.toml"
+tls_cert_file = ""               # SPEC-02 §12.25: PEM, absolute or relative to the configuration file; empty = no TLS
 tls_key_file = ""
 tls_ca_file = ""                  # client CAs; a rule under verify_ca/verify_full requires it
 

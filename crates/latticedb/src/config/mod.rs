@@ -44,6 +44,103 @@ pub fn parse_config(text: &str) -> Result<HostConfig, ConfigError> {
     Ok(cfg)
 }
 
+/// Where a configuration was taken from (SPEC-02 §12.49, DEC-49 D5): a
+/// flag, the environment, the system layout, the user's layout — in that
+/// order, the first found — or a profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigSource {
+    Flag(PathBuf),
+    Environment(PathBuf),
+    System(PathBuf),
+    User(PathBuf),
+    /// The portable layout: the configuration beside the data that `--dir`
+    /// named.
+    Beside(PathBuf),
+    Profile(String),
+}
+
+impl fmt::Display for ConfigSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Flag(path) => write!(f, "--config {}", path.display()),
+            Self::Environment(path) => write!(f, "LATTICEDB_CONFIG={}", path.display()),
+            Self::System(path) => write!(f, "{} (the system layout)", path.display()),
+            Self::User(path) => write!(f, "{} (the user's layout)", path.display()),
+            Self::Beside(path) => write!(f, "{} (beside the data: --dir)", path.display()),
+            Self::Profile(name) => write!(f, "--profile {name}"),
+        }
+    }
+}
+
+/// A configuration as it was taken (SPEC-02 §12.49, DEC-49 D4): the
+/// configuration, the file it came from, and the directory every relative
+/// path in it is relative to — the directory of the file. One rule, for
+/// `serve` and for the tool, from any working directory; a profile, which
+/// is no file, has the system configuration directory for its base.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigFile {
+    pub config: HostConfig,
+    /// The file; empty for a profile.
+    pub path: PathBuf,
+    pub source: ConfigSource,
+}
+
+impl ConfigFile {
+    /// A profile: no file, the system configuration directory for its base.
+    pub fn profile(config: HostConfig, name: &str) -> Self {
+        Self {
+            config,
+            path: PathBuf::new(),
+            source: ConfigSource::Profile(name.to_string()),
+        }
+    }
+
+    /// The directory relative paths resolve against.
+    pub fn base(&self) -> PathBuf {
+        if self.path.as_os_str().is_empty() {
+            return PathBuf::from(crate::layout::SYSTEM_CONFIG_DIR);
+        }
+        match self.path.file_name() {
+            Some(_) => self
+                .path
+                .parent()
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+            None => self
+                .path
+                .parent()
+                .map_or_else(|| PathBuf::from("."), |parent| parent.to_path_buf()),
+        }
+    }
+
+    /// One rule for relative paths (DEC-49 D4): a relative path in a
+    /// configuration file is relative to the directory of that file; an
+    /// absolute one is taken as it is. An empty path is returned empty.
+    pub fn resolve(&self, path: &str) -> PathBuf {
+        let path = Path::new(path);
+        if path.as_os_str().is_empty() || path.is_absolute() {
+            return path.to_path_buf();
+        }
+        self.base().join(path)
+    }
+
+    /// The Host's data directory: `host.data_dir`, by the same rule.
+    pub fn data_dir(&self) -> PathBuf {
+        self.resolve(&self.config.host.data_dir)
+    }
+}
+
+/// Read and validate a configuration file, from where it was taken.
+pub fn parse_config_file(path: &Path, source: ConfigSource) -> Result<ConfigFile, ConfigError> {
+    let text = std::fs::read_to_string(path).map_err(|e| ConfigError {
+        message: format!("{}: {e}", path.display()),
+    })?;
+    Ok(ConfigFile {
+        config: parse_config(&text)?,
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
 /// Parse/validate error. Message is user-facing: names key and section.
 #[derive(Debug)]
 pub struct ConfigError {
@@ -159,12 +256,25 @@ fn section_above(text: &str, offset: usize) -> Option<&str> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostConfig {
+    pub host: HostGroup,
     pub network: NetworkConfig,
     pub auth: AuthConfig,
     pub engine: EngineConfig,
     pub storage: StorageConfig,
     pub resources: ResourcesConfig,
     pub observability: ObservabilityConfig,
+}
+
+/// Where the Host lives (SPEC-02 §12.49, DEC-49; `docs/INSTALLATION.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostGroup {
+    /// The directory of the Host's DATA: the registry, the databases, the
+    /// secrets file, the TLS files. Every command finds the data through
+    /// the configuration. A relative path is relative to the directory of
+    /// the configuration file — the portable layout writes `.`; a profile
+    /// names the system layout's directory.
+    pub data_dir: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -473,6 +583,7 @@ impl HostConfig {
 
     /// Strict semantic validation (clamps, powers of two, non-empty paths).
     pub fn validate(&self) -> Result<(), ConfigError> {
+        non_empty("host", "data_dir", &self.host.data_dir)?;
         let n = &self.network;
         clamp_u64(
             "network",

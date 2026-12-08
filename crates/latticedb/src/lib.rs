@@ -17,6 +17,10 @@ pub mod host_serve;
 pub mod init;
 /// `HostConfig` → `KernelOptions` (SPEC-03 §9.13).
 pub mod kernel_options;
+/// Where LatticeDB lives: the three roots of a Host (SPEC-02 §12.49, DEC-49).
+pub mod layout;
+/// Finding the configuration by the search order, and the data through it (DEC-49).
+pub mod locate;
 /// Process logging (ARCHITECTURE §12.1) — the Host owns the subscriber.
 pub mod logging;
 /// A password's input (SPEC-02 §12.15, §12.46): stdin or the tty, never an argument.

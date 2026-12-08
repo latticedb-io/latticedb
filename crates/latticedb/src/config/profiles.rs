@@ -5,7 +5,7 @@
 use super::{ConfigError, HostConfig, parse_config};
 
 /// Profile-set version; bump on any semantic change to the shipped sets.
-pub const PROFILE_VERSION: u32 = 1;
+pub const PROFILE_VERSION: u32 = 2;
 
 pub const DEV_TOML: &str = include_str!("../../profiles/dev.toml");
 pub const LAPTOP_TOML: &str = include_str!("../../profiles/laptop.toml");

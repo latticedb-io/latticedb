@@ -100,10 +100,12 @@ fn main() -> ExitCode {
         },
         _ => {
             println!(
-                "latticedb {} — usage:\n  latticedb config validate <path.toml>   validate a host config (strict)\n  latticedb config show <profile>         print a profile as a TOML file: dev | laptop | server | analytics\n  latticedb config autodetect              print a tuned config for this host\n  latticedb init --host <dir>               what a Host needs to start, from an empty directory: config.toml,
-                                            the first database and subject, the auth files (run with --help for its flags)
-  latticedb --smoke <dir>                   run the M1 exit-criteria workload twice and verify\n  latticedb --verify <dir>                  re-open a smoke database and verify consistency\n  latticedb serve --host <dir>               the Host: every registered database, the listeners, the journal clock;
-                                            reads <dir>/config.toml (or --profile <name> | --config <file.toml>)\n  latticedb release [--cut [--push]]        the release check (docs/VERSIONING.md §9): derive the next version, refuse anything else\n      [--stage alpha|beta|rc|stable] [--gates-confirmed] [--verify-tag <v…>]",
+                "latticedb {} — usage:\n  latticedb config validate <path.toml>   validate a host config (strict)\n  latticedb config show <profile>         print a profile as a TOML file: dev | laptop | server | analytics\n  latticedb config autodetect              print a tuned config for this host\n  latticedb init [--system | --user | --dir <dir>]
+                                            what a Host needs to start: the configuration (/etc/latticedb), the data
+                                            (/var/lib/latticedb), the first database and subject (run `init --help`)
+  latticedb --smoke <dir>                   run the M1 exit-criteria workload twice and verify\n  latticedb --verify <dir>                  re-open a smoke database and verify consistency\n  latticedb serve [--dir <dir>] [--profile <name> | --config <file.toml>]
+                                            the Host: every registered database, the listeners, the journal clock;
+                                            the configuration is found by the search order (`serve --help`)\n  latticedb release [--cut [--push]]        the release check (docs/VERSIONING.md §9): derive the next version, refuse anything else\n      [--stage alpha|beta|rc|stable] [--gates-confirmed] [--verify-tag <v…>]",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS

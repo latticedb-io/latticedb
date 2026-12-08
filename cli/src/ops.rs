@@ -114,7 +114,7 @@ pub fn verify(global: &Global, out: &mut Out) -> Result<(), CliError> {
     let Some(key) = global.database() else {
         return Err(usage("verify acts on a database and needs --db <key>"));
     };
-    let host = latticedb::host::Host::open(global.host()?)?;
+    let host = latticedb::host::Host::open(global.data_dir()?)?;
     let (_, path) = host.resolve(key)?;
     let config = global.config()?;
     let base = std::env::temp_dir().join(format!(

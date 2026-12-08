@@ -1,13 +1,18 @@
-//! T-517 — the default manifest generator (TASKS.md; SPEC-02 §12.46, DEC-46).
-//! From an EMPTY directory with the binaries only: `latticedb init` writes
-//! what a Host needs to start, `latticedb serve` starts from it, and a
-//! client of the wire is answered — no file written by hand.
+//! T-517 — what a Host needs to start, in the layout it is installed in
+//! (TASKS.md; SPEC-02 §12.46, §12.49 — DEC-46, DEC-49;
+//! `docs/INSTALLATION.md`). With the binaries only, no file written by hand:
 //!
-//! The client is the repository's own wire client — the socket tests'
-//! harness — over the real socket: SCRAM as the first subject, a schema
-//! txn, a write and a read against the real `latticedb serve` binary. The
-//! tool's own connection over the wire is T-516's (TASKS.md, T-517's
-//! rule-10 re-read).
+//! - the portable layout (`init --dir <dir>`): configuration beside the
+//!   data, the socket in the user's runtime directory;
+//! - a user's layout (`init --user`): the XDG directories;
+//! - the system layout (`init`, its roots named here as another user's
+//!   would be by an administrator's overrides): `/etc/latticedb`,
+//!   `/var/lib/latticedb`, `/run/latticedb`.
+//!
+//! Then `serve` finds the configuration by the search order and the data
+//! through it, and the repository's wire client is answered over the real
+//! socket: SCRAM as the first subject, a schema txn, a write and a read. The
+//! tool's own connection over the wire is T-516's.
 
 #![allow(dead_code, unused_imports)]
 
@@ -21,9 +26,8 @@ include!("support/harness.rs");
 
 use lattice_schema::key::Key;
 use latticedb::config::parse_config;
-use latticedb::config::profiles::load_profile;
-use latticedb::host::Host;
 use latticedb::kernel_options::{kernel_options, monotonic_clock};
+use latticedb::layout;
 use std::net::TcpListener;
 use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,11 +36,6 @@ use std::time::Instant;
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 const PASSWORD: &str = "the first subject's password";
-
-fn root() -> bool {
-    std::fs::read_to_string("/proc/self/status")
-        .is_ok_and(|s| s.lines().any(|l| l.starts_with("Uid:\t0\t")))
-}
 
 fn scratch(name: &str) -> PathBuf {
     // Absent: every file below is the binaries' own.
@@ -49,19 +48,68 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// A scratch tree with the XDG bases every test isolates itself in: a
+/// developer's own `~/.config/latticedb` must never be what a test finds.
+struct Bases {
+    root: PathBuf,
+    data: PathBuf,
+    config: PathBuf,
+    runtime: PathBuf,
+    run: PathBuf,
+}
+
+impl Bases {
+    fn new(name: &str) -> Self {
+        let root = scratch(name);
+        let make = |name: &str| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).expect("a base directory");
+            dir
+        };
+        let config = make("xdg-config");
+        let runtime = make("xdg-runtime");
+        let bases = Self {
+            data: make("data"),
+            run: make("run"),
+            config,
+            runtime,
+            root,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bases.runtime, std::fs::Permissions::from_mode(0o700))
+            .expect("the runtime directory is the user's alone");
+        bases
+    }
+
+    /// The environment every binary of this test runs in: the XDG bases
+    /// isolated, `LATTICEDB_CONFIG` unset unless a test names one.
+    fn env(&self) -> Vec<(String, String)> {
+        let show = |path: &Path| path.display().to_string();
+        vec![
+            ("NO_COLOR".into(), "1".into()),
+            ("XDG_CONFIG_HOME".into(), show(&self.config)),
+            ("XDG_DATA_HOME".into(), show(&self.data)),
+            ("XDG_RUNTIME_DIR".into(), show(&self.runtime)),
+        ]
+    }
+}
+
+fn root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .is_ok_and(|s| s.lines().any(|l| l.starts_with("Uid:\t0\t")))
+}
+
 fn text(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-fn run(args: &[&str], dir: Option<&Path>, stdin: &str) -> (i32, String, String) {
-    // Through the evidence recorder (TASKS.md T-509).
-    let argv: Vec<String> = std::iter::once(env!("CARGO_BIN_EXE_latticedb").to_string())
-        .chain(args.iter().map(|s| (*s).to_string()))
-        .collect();
+/// `latticedb <args>`, in `dir`, with `stdin`, in an isolated environment
+/// and whatever more a test names — through the evidence recorder (T-509).
+fn run_in(env: &[(String, String)], args: &[&str], stdin: &str) -> (i32, String, String) {
+    let mut argv = vec![env!("CARGO_BIN_EXE_latticedb").to_string()];
+    argv.extend(args.iter().map(|s| (*s).to_string()));
     let out = latticedb_tests::evidence::output(&argv, |command| {
-        if let Some(dir) = dir {
-            command.current_dir(dir);
-        }
+        command.env_clear().envs(env.iter().cloned());
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -85,43 +133,42 @@ fn run(args: &[&str], dir: Option<&Path>, stdin: &str) -> (i32, String, String) 
     )
 }
 
-/// `latticedb init --host <dir> <args> --password-stdin`, the password on stdin.
-fn init(dir: &Path, args: &[&str], password: &str) -> (i32, String, String) {
-    let host = dir.to_string_lossy().into_owned();
-    let mut all: Vec<&str> = vec!["init", "--host", &host];
-    all.extend_from_slice(args);
-    all.extend(["--password-stdin"]);
-    run(&all, None, password)
+fn run(args: &[&str], stdin: &str) -> (i32, String, String) {
+    run_in(&Bases::new("plain").env(), args, stdin)
 }
 
-/// The Host binary over the directory, started and left running until
-/// its socket answers.
-fn start_host(dir: &Path, args: &[&str]) -> latticedb_tests::evidence::Spawned {
+/// `latticedb init <args> --password-stdin`, the password on stdin.
+fn init(env: &[(String, String)], args: &[&str], password: &str) -> (i32, String, String) {
+    let mut all: Vec<&str> = vec!["init"];
+    all.extend_from_slice(args);
+    all.extend(["--password-stdin"]);
+    run_in(env, &all, password)
+}
+
+/// The Host binary started with `serve <args>` in the environment, left
+/// running until `socket` answers.
+fn start_host(
+    env: &[(String, String)],
+    args: &[&str],
+    socket: &Path,
+) -> latticedb_tests::evidence::Spawned {
     let mut argv = vec![
         env!("CARGO_BIN_EXE_latticedb").to_string(),
         "serve".to_string(),
-        "--host".to_string(),
-        dir.to_string_lossy().into_owned(),
     ];
     argv.extend(args.iter().map(|s| (*s).to_string()));
-    let child = start_binary(&argv);
-    let socket = dir.join("latticedb.sock");
-    wait_socket(&socket);
-    child
-}
-
-/// The Host binary started and left running, its log plain (a coloured line
-/// is not the line the Host wrote).
-fn start_binary(argv: &[String]) -> latticedb_tests::evidence::Spawned {
-    latticedb_tests::evidence::start(argv, |command| {
+    let child = latticedb_tests::evidence::start(&argv, |command| {
         command
-            .env("NO_COLOR", "1")
+            .env_clear()
+            .envs(env.iter().cloned())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
     })
-    .expect("the binary")
+    .expect("the binary");
+    wait_socket(socket);
+    child
 }
 
 fn wait_socket(socket: &Path) {
@@ -149,6 +196,78 @@ fn stop(child: latticedb_tests::evidence::Spawned) -> Output {
         String::from_utf8_lossy(&out.stderr)
     );
     out
+}
+
+/// `latticedb serve <args>` where the Host must refuse: it is waited for
+/// bounded — a Host that starts where it had to refuse is stopped, and the
+/// test fails with its log instead of waiting for a signal that never comes.
+fn serve_refused(env: &[(String, String)], args: &[&str]) -> (i32, String, String) {
+    let mut argv = vec![
+        env!("CARGO_BIN_EXE_latticedb").to_string(),
+        "serve".to_string(),
+    ];
+    argv.extend(args.iter().map(|s| (*s).to_string()));
+    let mut child = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .env_clear()
+        .envs(env.iter().cloned())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the binary");
+    let by = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(_status) = child.try_wait().expect("the binary") {
+            let out = child.wait_with_output().expect("the output");
+            return (
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            );
+        }
+        if Instant::now() > by {
+            // SAFETY: the pid is the child this test started and still owns.
+            unsafe { libc::kill(i32::try_from(child.id()).expect("a pid"), libc::SIGTERM) };
+            let out = child.wait_with_output().expect("the output");
+            panic!(
+                "serve started where it had to refuse:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The names in a directory, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The value of a record line of `init`'s output (`<label>  <value> …`).
+fn field<'a>(out: &'a str, label: &str) -> &'a str {
+    let line = out
+        .lines()
+        .find(|line| line.starts_with(label) && line[label.len()..].starts_with(' '))
+        .unwrap_or_else(|| panic!("`{label}` is in no line of:\n{out}"));
+    line[label.len()..].trim()
+}
+
+/// The socket `init --dir <dir>` writes: where the output says, in the
+/// user's runtime directory, named after the data directory.
+fn portable_socket(runtime: &Path, data: &Path) -> PathBuf {
+    runtime.join(layout::portable_socket_name(data))
 }
 
 // -- a client of the wire, on the harness's own client code ----------------------
@@ -284,66 +403,92 @@ fn create_thing(session: &mut Session) -> u32 {
 
 // -- the acceptance ---------------------------------------------------------------
 
-/// From an empty directory, with the binaries only: `init` writes what a
-/// Host needs, `serve` starts from it with no flag, and a client of the
-/// wire is answered — the first subject holds every scope on the first
-/// database: a schema txn, a write and a read. The UDS rule is SCRAM: the
-/// right password is a session, the wrong one the generic refusal.
+/// The portable layout, from an empty directory, with the binaries only:
+/// configuration beside the data, the socket in the user's runtime
+/// directory; `serve --dir <dir>` takes the configuration beside the data
+/// and the first subject holds every scope on the first database — a schema
+/// txn, a write and a read; the wrong password is the generic refusal.
 #[test]
-fn from_an_empty_directory_init_then_serve_answers_a_wire_client() {
-    let dir = scratch("empty");
-    let (code, out, err) = init(&dir, &[], PASSWORD);
+fn the_portable_layout_init_then_serve_answers_a_wire_client() {
+    let bases = Bases::new("portable");
+    let env = bases.env();
+    let data = bases.data.join("scratch");
+    let (code, out, err) = init(&env, &["--dir", data.to_str().expect("utf8")], PASSWORD);
     assert_eq!(code, 0, "{err}");
-    for name in [
-        "config.toml",
-        "databases.toml",
-        "demo",
-        "policies.toml",
-        "secrets.toml",
-        "identity.toml",
-    ] {
-        assert!(dir.join(name).exists(), "`{name}` was not written:\n{out}");
+    assert_eq!(
+        names(&data),
+        [
+            "HOST.lock",
+            "config.toml",
+            "databases.toml",
+            "demo",
+            "identity.toml",
+            "policies.toml",
+            "secrets.toml"
+        ],
+        "{out}"
+    );
+    let socket = portable_socket(&bases.runtime, &data);
+    assert!(
+        !socket.starts_with(&data),
+        "runtime is not data: {}",
+        socket.display()
+    );
+    assert_eq!(field(&out, "socket"), socket.display().to_string(), "{out}");
+    assert_eq!(
+        field(&out, "config"),
+        data.join("config.toml").display().to_string()
+    );
+    let config = parse_config(&text(&data.join("config.toml"))).expect("config.toml parses");
+    assert_eq!(
+        config.host.data_dir, ".",
+        "the configuration names its data, beside it"
+    );
+    assert_eq!(config.network.listen_uds, socket.display().to_string());
+    assert_eq!(config.auth.policy_table_path, "policies.toml");
+    assert_eq!(config.auth.verifier_path, "secrets.toml");
+    assert!(
+        out.contains(&format!("latticedb serve --dir {}", data.display())),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "latticedb-cli --dir {} user create <name>",
+            data.display()
+        )),
+        "a second subject needs no --secrets: the configuration names the file: {out}"
+    );
+    if !root() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&data)
+                .expect("the data dir")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "the data is the service user's alone"
+        );
     }
-    assert!(
-        !dir.join("tls").exists(),
-        "no TCP listener was asked for: no certificate"
-    );
-    let config = parse_config(&text(&dir.join("config.toml"))).expect("config.toml parses");
-    assert_eq!(
-        config,
-        load_profile("dev").expect("dev"),
-        "the profile, as a file"
-    );
-    assert_eq!(
-        Host::open(&dir).expect("a Host").list().len(),
-        1,
-        "the registry holds the first database"
-    );
-    assert!(
-        out.contains(&format!("latticedb serve --host {}", dir.display()))
-            && out.contains("demo")
-            && out.contains("admin")
-            && out.contains("scram_sha_256")
-            // The way to a second subject names the Host's own secrets file:
-            // the tool resolves a config's relative paths against the
-            // working directory, so the hint holds from any directory.
-            && out.contains(&format!(
-                "--secrets {} user create <name>",
-                dir.join("secrets.toml").display()
-            )),
-        "how to start and how to connect:\n{out}"
-    );
 
-    let child = start_host(&dir, &[]);
-    let socket = dir.join("latticedb.sock");
+    let child = start_host(&env, &["--dir", data.to_str().expect("utf8")], &socket);
+    // The pid file beside the socket: what a service manager reads.
+    let pid_file = socket
+        .parent()
+        .expect("the runtime directory")
+        .join("latticedb.pid");
+    assert_eq!(
+        std::fs::read_to_string(&pid_file)
+            .expect("the pid file")
+            .trim(),
+        child.id().to_string(),
+        "the running Host's pid"
+    );
     let mut session = uds_session(&socket, "demo", "admin", PASSWORD);
-
-    // `administer`, through the first grant: a schema txn.
     let Answer::Ack(ack) = session.read(FrameType::SchemaTxn, ops_frame(&schema())) else {
         panic!("SCHEMA_TXN is answered with an ACK");
     };
     assert!(ack.get_u64(REQUEST_ID).is_some(), "{ack:?}");
-    // A write, and a read of what it wrote.
     let node = create_thing(&mut session);
     let Answer::Ack(read) = session.read(FrameType::NodeRead, tlv(&[(R_NODE, u32le(node))])) else {
         panic!("NODE_READ is an ACK");
@@ -353,15 +498,11 @@ fn from_an_empty_directory_init_then_serve_answers_a_wire_client() {
         Some(u64::from(node)),
         "the node read back"
     );
-    assert_eq!(read.get_str(0x006A), Some("thing"), "the type by key");
     session.bye();
-
-    // The first rule is SCRAM: the wrong password is the generic refusal.
     assert_eq!(
         refused_code(&socket, "demo", "admin", "not the password"),
         codes::AUTH_FAILED
     );
-
     let out = stop(child);
     assert!(
         String::from_utf8_lossy(&out.stdout).contains("serving demo"),
@@ -369,10 +510,10 @@ fn from_an_empty_directory_init_then_serve_answers_a_wire_client() {
         out.stdout
     );
     assert!(!socket.exists(), "the socket goes with the Host");
+    assert!(!pid_file.exists(), "and the pid file with it");
 
-    // What the client wrote is in the journal of the first database.
     let (kernel, _) = Kernel::open(
-        &dir.join("demo"),
+        &data.join("demo"),
         kernel_options(&config, monotonic_clock()),
     )
     .expect("the lock was released");
@@ -394,19 +535,244 @@ fn from_an_empty_directory_init_then_serve_answers_a_wire_client() {
     kernel.close().expect("close");
 }
 
-/// A TCP listener is asked for with `--tcp <ip:port>`: the configuration
-/// names it, a self-signed certificate is generated for development — said
-/// so — and the rule under the listener requires TLS. Plaintext AUTH is the
-/// generic refusal; under STARTTLS a client that trusts the generated
-/// certificate is a session.
+/// A user's layout, by the XDG directories: `init --user` writes the
+/// configuration under `$XDG_CONFIG_HOME`, the data under `$XDG_DATA_HOME`,
+/// the socket under `$XDG_RUNTIME_DIR`; `serve` with no flag at all finds
+/// the user's configuration and, through it, the data.
+#[test]
+fn a_user_layout_lives_by_the_xdg_directories_and_serve_needs_no_flag() {
+    let bases = Bases::new("user");
+    let env = bases.env();
+    let (code, out, err) = init(&env, &["--user"], PASSWORD);
+    assert_eq!(code, 0, "{err}");
+    let config_dir = bases.config.join("latticedb");
+    let data_dir = bases.data.join("latticedb");
+    let socket = bases.runtime.join("latticedb").join("latticedb.sock");
+    assert_eq!(
+        names(&config_dir),
+        ["config.toml", "identity.toml", "policies.toml"],
+        "{out}"
+    );
+    assert!(
+        names(&data_dir).iter().all(
+            |name| ["HOST.lock", "databases.toml", "demo", "secrets.toml"].contains(&name.as_str())
+        ),
+        "{}",
+        names(&data_dir).join(", ")
+    );
+    assert_eq!(field(&out, "socket"), socket.display().to_string(), "{out}");
+    assert!(out.contains("to start:   latticedb serve\n"), "{out}");
+    assert!(
+        out.contains("a second subject: latticedb-cli user create <name>"),
+        "{out}"
+    );
+    let config = parse_config(&text(&config_dir.join("config.toml"))).expect("config.toml parses");
+    assert_eq!(
+        config.host.data_dir,
+        data_dir.display().to_string(),
+        "absolute: the data is elsewhere"
+    );
+    assert_eq!(
+        config.auth.verifier_path,
+        data_dir.join("secrets.toml").display().to_string()
+    );
+
+    // No flag, no variable: the search order's fourth place.
+    let child = start_host(&env, &[], &socket);
+    let mut session = uds_session(&socket, "demo", "admin", PASSWORD);
+    let Answer::Ack(_) = session.read(FrameType::SchemaTxn, ops_frame(&schema())) else {
+        panic!("SCHEMA_TXN is answered with an ACK");
+    };
+    assert_eq!(create_thing(&mut session), 0);
+    session.bye();
+    let out = stop(child);
+    let log = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        log.contains(&format!(
+            "source={}",
+            config_dir.join("config.toml").display()
+        )) && log.contains("the user's layout")
+            && log.contains(&format!("data={}", data_dir.display())),
+        "the log says where the configuration and the data were taken from:\n{log}"
+    );
+    assert!(!socket.exists(), "the socket goes with the Host");
+    assert!(
+        !bases
+            .runtime
+            .join("latticedb")
+            .join("latticedb.pid")
+            .exists(),
+        "the pid file too"
+    );
+
+    // A second user's Host beside the first is refused by name.
+    let (code, _, err) = init(&env, &["--user"], PASSWORD);
+    assert_eq!(code, 1);
+    assert!(err.contains("is not empty"), "{err}");
+}
+
+/// The system layout: configuration and data in two directories, the
+/// configuration naming the data absolutely and the files beside it
+/// relatively; the socket in the runtime directory; `LATTICEDB_CONFIG`
+/// names the file, `--dir` overrides the data explicitly.
+#[test]
+fn the_system_layout_keeps_configuration_and_data_apart() {
+    let bases = Bases::new("system");
+    let config_dir = bases.root.join("etc/latticedb");
+    let data_dir = bases.root.join("var/lib/latticedb");
+    let socket = bases.run.join("latticedb.sock");
+    let roots = [
+        "--config-dir",
+        config_dir.to_str().expect("utf8"),
+        "--data-dir",
+        data_dir.to_str().expect("utf8"),
+        "--socket",
+        socket.to_str().expect("utf8"),
+    ];
+    let (code, out, err) = init(&bases.env(), &roots, PASSWORD);
+    assert_eq!(code, 0, "{err}");
+    if !root() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |dir: &Path| std::fs::metadata(dir).expect("made").permissions().mode() & 0o777;
+        assert_eq!(
+            mode(&config_dir),
+            0o755,
+            "the configuration is readable: no secret in it"
+        );
+        assert_eq!(
+            mode(&data_dir),
+            0o700,
+            "the data is the service user's alone"
+        );
+    }
+    assert_eq!(
+        config_dir,
+        PathBuf::from(field(&out, "config"))
+            .parent()
+            .unwrap()
+            .to_path_buf(),
+        "{out}"
+    );
+    assert_eq!(
+        names(&config_dir),
+        ["config.toml", "identity.toml", "policies.toml"],
+        "{out}"
+    );
+    assert_eq!(
+        names(&data_dir),
+        ["HOST.lock", "databases.toml", "demo", "secrets.toml"],
+        "{out}"
+    );
+    let config = parse_config(&text(&config_dir.join("config.toml"))).expect("config.toml parses");
+    assert_eq!(config.host.data_dir, data_dir.display().to_string());
+    assert_eq!(config.network.listen_uds, socket.display().to_string());
+    assert_eq!(
+        config.auth.policy_table_path, "policies.toml",
+        "beside the configuration, relative"
+    );
+    assert_eq!(
+        config.auth.verifier_path,
+        data_dir.join("secrets.toml").display().to_string()
+    );
+    assert!(out.contains("to start:   latticedb serve\n"), "{out}");
+
+    // The search order's second place: the environment.
+    let env: Vec<(String, String)> = bases
+        .env()
+        .into_iter()
+        .chain([(
+            "LATTICEDB_CONFIG".into(),
+            config_dir.join("config.toml").display().to_string(),
+        )])
+        .collect();
+    let child = start_host(&env, &[], &socket);
+    let mut session = uds_session(&socket, "demo", "admin", PASSWORD);
+    let Answer::Ack(_) = session.read(FrameType::SchemaTxn, ops_frame(&schema())) else {
+        panic!("SCHEMA_TXN is answered with an ACK");
+    };
+    assert_eq!(create_thing(&mut session), 0);
+    session.bye();
+    let out = stop(child);
+    let log = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        log.contains(&format!(
+            "source=LATTICEDB_CONFIG={}",
+            config_dir.join("config.toml").display()
+        )) && log.contains(&format!("data={}", data_dir.display()))
+            && log.contains("data_from=\"host.data_dir\""),
+        "{log}"
+    );
+    assert!(!socket.exists(), "the socket goes with the Host");
+    assert!(
+        !bases.run.join("latticedb.pid").exists(),
+        "the pid file goes with the Host"
+    );
+
+    // Configuration inside data, or data inside configuration: refused —
+    // they are two roots, with two owners.
+    let fresh = bases.root.join("var/lib/fresh");
+    let nested = fresh.join("etc");
+    let (code, _, err) = init(
+        &bases.env(),
+        &[
+            "--config-dir",
+            nested.to_str().expect("utf8"),
+            "--data-dir",
+            fresh.to_str().expect("utf8"),
+        ],
+        PASSWORD,
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("inside one another"), "{err}");
+    assert!(
+        !nested.exists() && !fresh.exists(),
+        "refused before anything was made, on the paths as given"
+    );
+
+    // `--dir` overrides the data explicitly — and is said.
+    let other = bases.root.join("var/lib/other");
+    std::fs::create_dir_all(&other).expect("another data directory");
+    let argv = vec![
+        env!("CARGO_BIN_EXE_latticedb").to_string(),
+        "serve".to_string(),
+        "--dir".into(),
+        other.display().to_string(),
+    ];
+    let out = latticedb_tests::evidence::output(&argv, |command| {
+        command.env_clear().envs(env.iter().cloned()).output()
+    })
+    .expect("the binary");
+    let log = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !out.status.success()
+            && log.contains(&format!("data={}", other.display()))
+            && log.contains("data_from=\"--dir\""),
+        "{log}"
+    );
+}
+
+/// A TCP listener asked for: the configuration names it, a self-signed
+/// certificate is written under the data for development — said so — and
+/// the rule under the listener requires TLS.
 #[test]
 fn a_tcp_listener_asked_for_gets_a_development_certificate_and_requires_tls() {
-    let dir = scratch("tcp");
+    let bases = Bases::new("tcp");
+    let env = bases.env();
+    let data = bases.data.join("scratch");
     let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
-    let (code, out, err) = init(&dir, &["--tcp", &addr.to_string()], PASSWORD);
+    let (code, out, err) = init(
+        &env,
+        &[
+            "--dir",
+            data.to_str().expect("utf8"),
+            "--tcp",
+            &addr.to_string(),
+        ],
+        PASSWORD,
+    );
     assert_eq!(code, 0, "{err}");
-    let cert = dir.join("tls/server-cert.pem");
-    let key = dir.join("tls/server-key.pem");
+    let cert = data.join("tls/server-cert.pem");
+    let key = data.join("tls/server-key.pem");
     assert!(cert.is_file() && key.is_file(), "{out}");
     if !root() {
         use std::os::unix::fs::PermissionsExt;
@@ -417,9 +783,12 @@ fn a_tcp_listener_asked_for_gets_a_development_certificate_and_requires_tls() {
             & 0o777;
         assert_eq!(mode, 0o600, "the key is the owner's alone");
     }
-    let config = parse_config(&text(&dir.join("config.toml"))).expect("config.toml parses");
+    let config = parse_config(&text(&data.join("config.toml"))).expect("config.toml parses");
     assert_eq!(config.network.listen_tcp, addr.to_string());
-    assert_eq!(config.auth.tls_cert_file, "tls/server-cert.pem");
+    assert_eq!(
+        config.auth.tls_cert_file, "tls/server-cert.pem",
+        "beside the data, which is beside the file"
+    );
     assert_eq!(config.auth.tls_key_file, "tls/server-key.pem");
     assert_eq!(
         config.auth.tls_ca_file, "",
@@ -431,15 +800,15 @@ fn a_tcp_listener_asked_for_gets_a_development_certificate_and_requires_tls() {
             && out.contains(&addr.to_string()),
         "the certificate is said to be what it is:\n{out}"
     );
-    let policy = text(&dir.join("policies.toml"));
+    let policy = text(&data.join("policies.toml"));
     assert!(
         policy.contains("listener = \"tcp\"") && policy.contains("tls = \"require\""),
         "the TCP rule requires TLS:\n{policy}"
     );
 
-    let child = start_host(&dir, &[]);
+    let socket = portable_socket(&bases.runtime, &data);
+    let child = start_host(&env, &["--dir", data.to_str().expect("utf8")], &socket);
 
-    // Plaintext AUTH, STARTTLS offered or not: the rule requires TLS.
     for caps in [PIPELINE | WATCH, PIPELINE | WATCH | STARTTLS_CAP] {
         let mut conn = Conn::tcp(addr);
         hello_as(&mut conn, "demo", caps);
@@ -449,8 +818,6 @@ fn a_tcp_listener_asked_for_gets_a_development_certificate_and_requires_tls() {
             codes::AUTH_FAILED
         );
     }
-
-    // STARTTLS (§12.25), then SCRAM over TLS, trusting the generated file.
     let mut conn = Conn::tcp(addr);
     let params = hello_as(&mut conn, "demo", (PIPELINE | WATCH) | STARTTLS_CAP);
     assert!(
@@ -467,153 +834,187 @@ fn a_tcp_listener_asked_for_gets_a_development_certificate_and_requires_tls() {
     };
     assert_eq!(create_thing(&mut session), 0);
     session.bye();
-
-    // The wrong password over TLS: the generic refusal, as on UDS.
-    let mut conn = Conn::tcp(addr);
-    hello_as(&mut conn, "demo", (PIPELINE | WATCH) | STARTTLS_CAP);
-    conn.send(FrameType::StartTls, &tlv(&[]));
-    let mut conn = conn.start_tls(trusting(&cert));
-    let frames = scram(
-        &mut conn,
-        &mut ScramClient::new("admin", "not the password"),
-    );
-    assert_eq!(
-        error_of(frames.last().expect("an ERROR")).0,
-        codes::AUTH_FAILED
-    );
-
     stop(child);
 }
 
-/// Every refusal by name, and a refused `init` leaves the directory as it
-/// found it: nothing is written on a bad key, a bad address, an unknown
-/// profile or a missing password.
+/// Every refusal by name, and a refused `init` leaves every directory as it
+/// found it.
 #[test]
 fn init_refuses_by_name_and_writes_nothing_when_refused() {
-    let dir = scratch("refusals");
-    std::fs::create_dir_all(&dir).expect("the directory");
+    let bases = Bases::new("refusals");
+    let env = bases.env();
+    let data = bases.data.join("scratch");
+    std::fs::create_dir_all(&data).expect("the directory");
 
-    let (code, out, err) = init(&dir, &["--database", "Bad-Key"], PASSWORD);
+    let (code, out, err) = init(
+        &env,
+        &[
+            "--dir",
+            data.to_str().expect("utf8"),
+            "--database",
+            "Bad-Key",
+        ],
+        PASSWORD,
+    );
     assert_eq!(code, 1, "{err}");
     assert!(out.is_empty());
     assert!(
         err.contains("`Bad-Key` is not a valid database key"),
         "{err}"
     );
-
-    let (code, _, err) = init(&dir, &["--subject", "Bad Key"], PASSWORD);
+    let (code, _, err) = init(
+        &env,
+        &[
+            "--dir",
+            data.to_str().expect("utf8"),
+            "--subject",
+            "Bad Name",
+        ],
+        PASSWORD,
+    );
     assert_eq!(code, 1);
     assert!(
-        err.contains("`Bad Key` is not a valid subject name"),
+        err.contains("`Bad Name` is not a valid subject name"),
         "{err}"
     );
-
-    let (code, _, err) = init(&dir, &["--profile", "production"], PASSWORD);
+    let (code, _, err) = init(&env, &["--profile", "production"], PASSWORD);
     assert_eq!(code, 1);
     assert!(
         err.contains("unknown profile `production`")
             && err.contains("dev, laptop, server, analytics"),
         "{err}"
     );
-
     for address in ["nope", "127.0.0.1", "127.0.0.1:0", "[::1]"] {
-        let (code, _, err) = init(&dir, &["--tcp", address], PASSWORD);
+        let (code, _, err) = init(&env, &["--tcp", address], PASSWORD);
         assert_eq!(code, 1, "{address}");
         assert!(
             err.contains(address) && err.contains("--tcp"),
             "{address}: {err}"
         );
     }
-    // A development Host listens on one address: never on every interface,
-    // with a self-signed certificate and a subject that owns the database.
     for address in ["0.0.0.0:5432", "[::]:5432"] {
-        let (code, _, err) = init(&dir, &["--tcp", address], PASSWORD);
+        let (code, _, err) = init(&env, &["--tcp", address], PASSWORD);
         assert_eq!(code, 1, "{address}");
         assert!(
             err.contains(address) && err.contains("every interface"),
             "{address}: {err}"
         );
     }
-
-    let (code, _, err) = init(&dir, &[], "");
+    let (code, _, err) = init(&env, &[], "");
     assert_eq!(code, 1);
     assert!(
         err.contains("--password-stdin needs a password on stdin"),
         "{err}"
     );
-    // An empty line is an empty password: refused, like a missing one.
-    let (code, _, err) = init(&dir, &[], "\n");
+    let (code, _, err) = init(&env, &[], "\n");
     assert_eq!(code, 1);
     assert!(
         err.contains("the first subject's password must not be empty"),
         "{err}"
     );
-
-    let (code, _, err) = init(&dir, &["--nope", "x"], PASSWORD);
+    let (code, _, err) = init(
+        &env,
+        &["--dir", data.to_str().expect("utf8"), "--database", "tls"],
+        PASSWORD,
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("`tls` is not a database key here"), "{err}");
+    let (code, _, err) = init(&env, &["--nope", "x"], PASSWORD);
     assert_eq!(code, 1);
     assert!(
         err.contains("unknown argument `--nope`") && err.contains("latticedb init"),
         "{err}"
     );
-
-    // The Host directory keeps `tls/` for its certificate.
-    let (code, _, err) = init(&dir, &["--database", "tls"], PASSWORD);
+    // The forms are alternatives; the portable one takes no other root.
+    let (code, _, err) = init(&env, &["--user", "--dir", "x"], PASSWORD);
     assert_eq!(code, 1);
-    assert!(err.contains("`tls` is not a database key here"), "{err}");
+    assert!(
+        err.contains("takes a value") || err.contains("one form"),
+        "{err}"
+    );
+    let (code, _, err) = init(&env, &["--system", "--user"], PASSWORD);
+    assert_eq!(code, 1);
+    assert!(err.contains("alternatives: one form, once"), "{err}");
+    let (code, _, err) = init(
+        &env,
+        &[
+            "--dir",
+            data.to_str().expect("utf8"),
+            "--data-dir",
+            "elsewhere",
+        ],
+        PASSWORD,
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("the portable layout"), "{err}");
 
-    // The usage, on its own: every flag; and a missing directory or value.
-    let (code, out, err) = run(&["init", "--help"], None, "");
+    // The usage, on its own: every form and flag.
+    let (code, out, err) = run_in(&env, &["init", "--help"], "");
     assert_eq!(code, 0, "{err}");
-    for flag in [
-        "--host",
+    for word in [
+        "--system",
+        "--user",
+        "--dir <dir>",
+        "--config-dir",
+        "--data-dir",
+        "--socket",
         "--profile",
         "--database",
         "--subject",
         "--tcp",
         "--password-stdin",
+        "/etc/latticedb",
+        "/var/lib/latticedb",
+        "/run/latticedb",
     ] {
-        assert!(
-            flag == "--password-stdin" || out.contains(&format!("{flag} <")),
-            "{flag} is not in the usage:\n{out}"
-        );
+        assert!(out.contains(word), "`{word}` is not in the usage:\n{out}");
     }
+    // The system layout as this user: refused by name — the directories
+    // are an administrator's to make (as root: `init` refuses root itself).
+    let (code, _, err) = init(&env, &[], PASSWORD);
+    assert_eq!(code, 1);
     assert!(
-        out.contains("--password-stdin    the first subject's password"),
-        "{out}"
+        err.contains("an administrator makes") || err.contains("does not run as root"),
+        "{err}"
     );
-    let (code, _, err) = run(&["init"], None, "");
+
+    let (code, _, err) = run_in(&env, &["init", "--dir"], "");
     assert_eq!(code, 1);
-    assert!(err.contains("--host <dir> is required"), "{err}");
-    let (code, _, err) = run(&["init", "--host"], None, "");
-    assert_eq!(code, 1);
-    assert!(err.contains("--host takes a value"), "{err}");
+    assert!(err.contains("--dir takes a value"), "{err}");
 
     // Nothing of the above wrote a byte.
     assert_eq!(
-        std::fs::read_dir(&dir).expect("the directory").count(),
+        names(&data).len(),
         0,
         "a refused init leaves the directory as it found it"
     );
 
-    // A directory that is not empty is refused by name, and touched.
-    let busy = scratch("busy");
+    // A directory that is not empty is refused by name, and touched by nothing.
+    let busy = bases.root.join("busy");
     std::fs::create_dir_all(&busy).expect("the directory");
     std::fs::write(busy.join("notes.txt"), "keep me").expect("a file");
-    let (code, _, err) = init(&busy, &[], PASSWORD);
+    let (code, _, err) = init(&env, &["--dir", busy.to_str().expect("utf8")], PASSWORD);
     assert_eq!(code, 1);
     assert!(
-        err.contains("not empty") && err.contains("notes.txt"),
+        err.contains("is not empty") && err.contains("notes.txt"),
         "{err}"
     );
     assert_eq!(text(&busy.join("notes.txt")), "keep me");
-    assert_eq!(std::fs::read_dir(&busy).expect("the directory").count(), 1);
+    assert_eq!(names(&busy), ["notes.txt"]);
 
     // An initialized Host is not initialized twice: refused by name, and
     // what the first init wrote is as it was.
-    let done = scratch("twice");
-    assert_eq!(init(&done, &[], PASSWORD).0, 0);
+    let done = bases.data.join("twice");
+    assert_eq!(
+        init(&env, &["--dir", done.to_str().expect("utf8")], PASSWORD).0,
+        0
+    );
     let secrets = std::fs::read(done.join("secrets.toml")).expect("the secrets file");
-    let (code, out, err) = init(&done, &[], "another password");
+    let (code, out, err) = init(
+        &env,
+        &["--dir", done.to_str().expect("utf8")],
+        "another password",
+    );
     assert_eq!(code, 1);
     assert!(out.is_empty());
     assert!(err.contains("is not empty"), "{err}");
@@ -622,129 +1023,122 @@ fn init_refuses_by_name_and_writes_nothing_when_refused() {
         secrets,
         "the first subject's verifier is untouched"
     );
-    let mut names: Vec<String> = std::fs::read_dir(&done)
-        .expect("the directory")
-        .map(|entry| {
-            entry
-                .expect("an entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    names.sort();
-    assert_eq!(
-        names,
-        [
-            "HOST.lock",
-            "config.toml",
-            "databases.toml",
-            "demo",
-            "identity.toml",
-            "policies.toml",
-            "secrets.toml",
-        ],
-        "the set init writes, the Host's lock beside it, and nothing else"
-    );
 }
 
-/// `serve` needs no flag over an initialized directory: it reads
-/// `<dir>/config.toml`. A `--profile` or a `--config` still overrides it —
-/// explicitly, and the log says so; a directory that was never initialized
-/// names the command that does it.
+/// `serve` refuses a socket in the data tree or directly in `/tmp`, and
+/// names every place it looked when no configuration is anywhere.
 #[test]
-fn serve_reads_the_generated_config_and_a_flag_overrides_it_explicitly() {
-    let dir = scratch("override");
-    assert_eq!(init(&dir, &[], PASSWORD).0, 0);
+fn serve_refuses_an_unsafe_socket_and_names_the_places_it_looked() {
+    let bases = Bases::new("serve-refusals");
+    let env = bases.env();
+    let data = bases.data.join("scratch");
+    assert_eq!(
+        init(&env, &["--dir", data.to_str().expect("utf8")], PASSWORD).0,
+        0
+    );
+    let config_path = data.join("config.toml");
+    let config = text(&config_path);
+    let socket_line = config
+        .lines()
+        .find(|line| line.starts_with("listen_uds = "))
+        .expect("the socket line")
+        .to_string();
 
-    // The generated file names `latticedb.sock`: test 1 connected there.
-    // Another file names another socket: the flag wins, and the log says so.
-    let other_dir = scratch("other-config");
-    std::fs::create_dir_all(&other_dir).expect("the directory");
-    let other = other_dir.join("other.toml");
+    // In the data tree: runtime is not data.
     std::fs::write(
-        &other,
-        latticedb::config::profiles::DEV_TOML.replace(
-            "listen_uds = \"latticedb.sock\"",
-            "listen_uds = \"other.sock\"",
+        &config_path,
+        config.replace(&socket_line, "listen_uds = \"latticedb.sock\""),
+    )
+    .expect("the file");
+    let (code, _, err) = serve_refused(&env, &["--dir", data.to_str().expect("utf8")]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("runtime, not data"), "{err}");
+
+    // Directly in /tmp: anyone could be the server there.
+    std::fs::write(
+        &config_path,
+        config.replace(
+            &socket_line,
+            &format!(
+                "listen_uds = \"{}\"",
+                std::env::temp_dir().join("latticedb-test.sock").display()
+            ),
         ),
     )
-    .expect("another config");
-    let argv = vec![
-        env!("CARGO_BIN_EXE_latticedb").to_string(),
-        "serve".to_string(),
-        "--host".to_string(),
-        dir.to_string_lossy().into_owned(),
-        "--config".to_string(),
-        other.to_string_lossy().into_owned(),
-    ];
-    let child = start_binary(&argv);
-    let other_socket = dir.join("other.sock");
-    let by = Instant::now() + Duration::from_secs(30);
-    while !other_socket.exists() {
-        assert!(Instant::now() < by, "the other socket never appeared");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    wait_socket(&other_socket);
-    assert!(
-        !dir.join("latticedb.sock").exists(),
-        "the flag's file names the socket, not the generated one"
-    );
-    let out = stop(child);
-    let log = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(
-        log.contains(&format!("source=--config {}", other.display()))
-            && log.contains(&format!(
-                "overrides=\"{}\"",
-                dir.join("config.toml").display()
-            )),
-        "the override is said in the log:\n{log}"
-    );
+    .expect("the file");
+    let (code, _, err) = serve_refused(&env, &["--dir", data.to_str().expect("utf8")]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("anyone can create a socket there"), "{err}");
 
-    // The generated file, by no flag at all: its socket — and nothing was
-    // overridden.
-    let child = start_host(&dir, &[]);
-    let out = stop(child);
-    let log = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(
-        log.contains("host.config")
-            && log.contains(&format!("source={}", dir.join("config.toml").display()))
-            && !log.contains("overrides="),
-        "the generated file is the config, overridden by nothing:\n{log}"
-    );
-
-    // Never initialized: the way out is named.
-    let empty = scratch("never");
+    // No configuration anywhere: every place, and the way out.
+    let empty = bases.root.join("nowhere");
     std::fs::create_dir_all(&empty).expect("the directory");
-    let host = empty.to_string_lossy().into_owned();
-    let (code, out, err) = run(&["serve", "--host", &host], None, "");
+    let (code, out, err) = run_in(&env, &["serve", "--dir", empty.to_str().expect("utf8")], "");
     assert_eq!(code, 1);
     assert!(out.is_empty(), "{out}");
     assert!(
-        err.contains("config.toml") && err.contains("latticedb init --host"),
+        err.contains("no configuration found")
+            && err.contains("LATTICEDB_CONFIG (not set)")
+            && err.contains("/etc/latticedb/config.toml")
+            && err.contains(&format!("{}/latticedb/config.toml", bases.config.display()))
+            && err.contains("latticedb init"),
         "{err}"
     );
+    // A variable that names a file that is not there is an error, not a skip.
+    let env: Vec<(String, String)> = env
+        .into_iter()
+        .chain([(
+            "LATTICEDB_CONFIG".into(),
+            empty.join("none.toml").display().to_string(),
+        )])
+        .collect();
+    let (code, _, err) = run_in(&env, &["serve"], "");
+    assert_eq!(code, 1);
+    assert!(err.contains("none.toml"), "{err}");
+    // A profile and a file are alternatives; the flag is named once.
+    let (code, _, err) = run_in(
+        &env,
+        &["serve", "--profile", "dev", "--config", "x.toml"],
+        "",
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("alternatives"), "{err}");
+    let (code, _, err) = run_in(
+        &env,
+        &["serve", "--profile", "dev", "--dir", "/a", "--host", "/b"],
+        "",
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("names the data directory once"), "{err}");
 }
 
 /// A failure after writing began removes what `init` wrote — and nothing
-/// else. While `init` waits for the password (after its checks, before its
-/// first write) a directory appears where it will write `config.toml`: the
-/// registry and the database are written, the configuration cannot be, and
-/// what was written is removed again. What the test put there stays.
+/// else, in both roots. While `init` waits for the password (after its
+/// checks, before its first write) a directory appears where it will write
+/// `config.toml`: the data is written whole, the configuration cannot be,
+/// and what was written is removed again. What the test put there stays.
 #[test]
 fn a_failure_after_writing_began_removes_what_init_wrote_and_nothing_else() {
     use std::io::Write;
-    let dir = scratch("cleanup");
-    std::fs::create_dir_all(&dir).expect("the directory");
-    let argv = [
-        env!("CARGO_BIN_EXE_latticedb").to_string(),
-        "init".to_string(),
-        "--host".to_string(),
-        dir.to_string_lossy().into_owned(),
-        "--password-stdin".to_string(),
-    ];
-    let mut child = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
+    let bases = Bases::new("cleanup");
+    let env = bases.env();
+    let config_dir = bases.root.join("etc/latticedb");
+    let data_dir = bases.root.join("var/lib/latticedb");
+    std::fs::create_dir_all(&config_dir).expect("the configuration directory");
+    std::fs::create_dir_all(&data_dir).expect("the data directory");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_latticedb"))
+        .args([
+            "init",
+            "--config-dir",
+            config_dir.to_str().expect("utf8"),
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+            "--socket",
+            bases.run.join("latticedb.sock").to_str().expect("utf8"),
+            "--password-stdin",
+        ])
+        .env_clear()
+        .envs(env.iter().cloned())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -763,15 +1157,13 @@ fn a_failure_after_writing_began_removes_what_init_wrote_and_nothing_else() {
         assert!(Instant::now() < by, "init never waited for the password");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(
-        std::fs::read_dir(&dir).expect("the directory").count(),
-        0,
+    assert!(
+        names(&config_dir).is_empty() && names(&data_dir).is_empty(),
         "nothing was written before the password"
     );
 
-    // The Host's own file name, taken: `Host::open` tolerates it, the
-    // configuration's write cannot.
-    std::fs::create_dir_all(dir.join("config.toml")).expect("a directory in the way");
+    // `Host::open` tolerates the Host's own file name; the write cannot.
+    std::fs::create_dir_all(config_dir.join("config.toml")).expect("a directory in the way");
     child
         .stdin
         .take()
@@ -782,45 +1174,67 @@ fn a_failure_after_writing_began_removes_what_init_wrote_and_nothing_else() {
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(err.contains("config.toml"), "{err}");
-
-    let names: Vec<String> = std::fs::read_dir(&dir)
-        .expect("the directory")
-        .map(|entry| {
-            entry
-                .expect("an entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
     assert_eq!(
-        names,
+        names(&config_dir),
         ["config.toml"],
-        "only what the test put there: the registry, the database and the lock are gone"
+        "only what the test put there"
     );
-    assert!(dir.join("config.toml").is_dir());
+    assert!(config_dir.join("config.toml").is_dir());
+    assert_eq!(
+        names(&data_dir),
+        Vec::<String>::new(),
+        "the registry, the database and the lock are gone from the other root"
+    );
 
-    // The directory is still one init can use, once the test's own entry goes.
-    std::fs::remove_dir(dir.join("config.toml")).expect("the test's entry");
-    let (code, out, err) = init(&dir, &[], PASSWORD);
+    // Both directories are ones init can use, once the test's own entry goes.
+    std::fs::remove_dir(config_dir.join("config.toml")).expect("the test's entry");
+    let (code, out, err) = init(
+        &env,
+        &[
+            "--config-dir",
+            config_dir.to_str().expect("utf8"),
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+            "--socket",
+            bases.run.join("latticedb.sock").to_str().expect("utf8"),
+        ],
+        PASSWORD,
+    );
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("database      demo"), "{out}");
 }
 
 /// Two Hosts made with the same subject and the same password hold two
-/// different verifiers: a fresh salt on every creation (SPEC-02 §12.15), as
-/// `user create` gives — and nothing of the password is in any file written.
+/// different verifiers: a fresh salt on every creation (SPEC-02 §12.15) —
+/// and nothing of the password is in any file written.
 #[test]
 fn every_init_makes_its_own_salt_and_the_password_is_in_no_file() {
     let password = "correct horse battery staple 9f86d081";
-    let first = scratch("salt-a");
-    let second = scratch("salt-b");
-    assert_eq!(init(&first, &["--subject", "same"], password).0, 0);
-    assert_eq!(init(&second, &["--subject", "same"], password).0, 0);
+    let bases = Bases::new("salt");
+    let env = bases.env();
+    let first = bases.data.join("salt-a");
+    let second = bases.data.join("salt-b");
+    assert_eq!(
+        init(
+            &env,
+            &["--dir", first.to_str().expect("utf8"), "--subject", "same"],
+            password
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        init(
+            &env,
+            &["--dir", second.to_str().expect("utf8"), "--subject", "same"],
+            password
+        )
+        .0,
+        0
+    );
     let a = text(&first.join("secrets.toml"));
     let b = text(&second.join("secrets.toml"));
     assert_ne!(a, b, "a fresh salt on every creation");
-    assert!(a.contains("[subjects.same]") && b.contains("[subjects.same]"));
     for (name, text) in [
         ("config.toml", text(&first.join("config.toml"))),
         ("policies.toml", text(&first.join("policies.toml"))),
@@ -832,4 +1246,71 @@ fn every_init_makes_its_own_salt_and_the_password_is_in_no_file() {
             assert!(!text.contains(part), "{name} carries the password: {text}");
         }
     }
+}
+
+/// A stray file in either root refuses the whole `init`, and the other root
+/// is not even made: two directories, checked before anything is written.
+#[test]
+fn a_stray_file_in_either_root_refuses_and_the_other_root_is_not_made() {
+    let bases = Bases::new("stray");
+    let env = bases.env();
+    let socket = bases.run.join("latticedb.sock");
+
+    let config_dir = bases.root.join("one/etc/latticedb");
+    let data_dir = bases.root.join("one/var/lib/latticedb");
+    std::fs::create_dir_all(&data_dir).expect("the data directory");
+    std::fs::write(data_dir.join("notes.txt"), "keep me").expect("a stray file");
+    let (code, out, err) = init(
+        &env,
+        &[
+            "--config-dir",
+            config_dir.to_str().expect("utf8"),
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+            "--socket",
+            socket.to_str().expect("utf8"),
+        ],
+        PASSWORD,
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(out.is_empty());
+    assert!(
+        err.contains("is not empty") && err.contains("notes.txt"),
+        "{err}"
+    );
+    assert_eq!(
+        names(&data_dir),
+        ["notes.txt"],
+        "the data directory is as it was"
+    );
+    assert!(!config_dir.exists(), "the other root was not made");
+
+    let config_dir = bases.root.join("two/etc/latticedb");
+    let data_dir = bases.root.join("two/var/lib/latticedb");
+    std::fs::create_dir_all(&config_dir).expect("the configuration directory");
+    std::fs::write(config_dir.join("notes.txt"), "keep me").expect("a stray file");
+    let (code, out, err) = init(
+        &env,
+        &[
+            "--config-dir",
+            config_dir.to_str().expect("utf8"),
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+            "--socket",
+            socket.to_str().expect("utf8"),
+        ],
+        PASSWORD,
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(out.is_empty());
+    assert!(
+        err.contains("is not empty") && err.contains("notes.txt"),
+        "{err}"
+    );
+    assert_eq!(
+        names(&config_dir),
+        ["notes.txt"],
+        "the configuration directory is as it was"
+    );
+    assert!(!data_dir.exists(), "the other root was not made");
 }

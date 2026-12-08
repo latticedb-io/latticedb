@@ -439,9 +439,23 @@ fn f2_the_shipped_example_configuration_loads_and_reaches_the_audit_channel() {
         "audit-log.toml",
         &text.replace(line, &format!("log_dest = \"{}\"", log.display())),
     );
+    // The example is the SYSTEM layout's configuration (DEC-49): its
+    // `auth.verifier_path` names /var/lib/latticedb, which this user cannot
+    // write — so the secrets file is named here, as a user of the example
+    // would name it on a machine that is not the server's.
+    let secrets = lab.work.join("secrets.toml");
+    // `args[0]` is the configuration; the rest is the command line, the
+    // global flags first.
     let own = |args: Vec<String>| -> Vec<String> {
-        let mut all: Vec<String> = vec!["--host".into(), lab.h().into(), "--config".into()];
-        all.extend(args);
+        let mut all: Vec<String> = vec![
+            "--host".into(),
+            lab.h().into(),
+            "--config".into(),
+            args[0].clone(),
+            "--secrets".into(),
+            secrets.display().to_string(),
+        ];
+        all.extend_from_slice(&args[1..]);
         all
     };
     // `log_rotation = "daily"`: the file of the day is `<log_dest>.<date>`.
@@ -462,7 +476,7 @@ fn f2_the_shipped_example_configuration_loads_and_reaches_the_audit_channel() {
         json_lines(&std::fs::read_to_string(path).expect("the log file"))
     };
 
-    // The example's own relative paths: the secrets file lands beside it.
+    // Eight short processes against one log file: each whole on disk.
     for i in 0..8 {
         let (code, _, stderr) = run_in(
             lab.w(),
@@ -488,8 +502,8 @@ fn f2_the_shipped_example_configuration_loads_and_reaches_the_audit_channel() {
         );
     }
     assert!(
-        lab.work.join("secrets.toml").is_file(),
-        "auth.verifier_path is relative to the working directory"
+        secrets.is_file(),
+        "the secrets file is where --secrets names it"
     );
     let lines = std::fs::read_to_string(rotated()).expect("the log file");
     assert!(!lines.contains("s3cret"), "the no-secrets law: {lines}");
@@ -591,8 +605,8 @@ fn f2_the_help_names_the_way_to_a_config_file() {
     assert_eq!(code, 2, "{stderr}");
     assert!(stdout.is_empty());
     assert!(
-        stderr.contains("needs the host config") && stderr.contains("config show <profile>"),
-        "{stderr}"
+        stderr.contains("no configuration found") && stderr.contains("latticedb init"),
+        "every place tried, and the way out: {stderr}"
     );
 }
 

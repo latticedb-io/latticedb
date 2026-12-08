@@ -879,6 +879,13 @@ fn the_host_serves_tls_from_its_files_and_refuses_what_the_policy_needs() {
     let config = |cert: &str, key: &str, ca: &str| {
         let mut config = latticedb::config::profiles::load_profile("dev").expect("the dev profile");
         config.network.listen_tcp = "127.0.0.1:0".into();
+        // The auth files this test wrote beside the data, and the socket in
+        // a run directory of its own: runtime is not data (SPEC-02 §12.49).
+        config.host.data_dir = ".".into();
+        config.network.listen_uds = format!("{}.run/latticedb.sock", host_dir.display());
+        config.auth.policy_table_path = "policies.toml".into();
+        config.auth.verifier_path = "secrets.toml".into();
+        config.auth.identity_map_path = "identity.toml".into();
         config.auth.tls_cert_file = cert.into();
         config.auth.tls_key_file = key.into();
         config.auth.tls_ca_file = ca.into();
@@ -886,10 +893,7 @@ fn the_host_serves_tls_from_its_files_and_refuses_what_the_policy_needs() {
     };
     let serve = |config: &latticedb::config::HostConfig| {
         latticedb::host_serve::start(&latticedb::host_serve::ServeCommand {
-            host_dir: host_dir.clone(),
-            config: config.clone(),
-            config_source: latticedb::host_serve::ConfigSource::Profile("dev".into()),
-            overridden: None,
+            located: latticedb::locate::Located::from_parts(config.clone(), &host_dir, &host_dir),
             databases: vec!["db".into()],
         })
     };

@@ -68,7 +68,7 @@ fn arg(e: latticedb_cli::args::ArgError) -> CliError {
 fn secrets_path(global: &Global) -> Result<PathBuf, CliError> {
     match global.secrets() {
         Some(path) => Ok(path),
-        None => Ok(PathBuf::from(global.config()?.auth.verifier_path)),
+        None => global.resolve(&global.config()?.auth.verifier_path),
     }
 }
 
@@ -152,7 +152,7 @@ fn drop(global: &Global, name: &str, out: &mut Out) -> Result<(), CliError> {
     };
     let path = secrets_path(global)?;
     let config = global.config()?;
-    let host = Host::open(global.host()?)?;
+    let host = Host::open(global.data_dir()?)?;
     let (kernel, _) = host.open_database(database, kernel_options(&config, monotonic_clock()))?;
     let grants: Vec<String> = kernel
         .state()

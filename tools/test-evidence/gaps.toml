@@ -92,9 +92,15 @@ notes = [
 
 [set."latticedb.init_serve"]
 notes = [
-  "The client is the repository's own wire client (the socket tests' harness), not `latticedb-cli`: the tool has no client mode until **T-516**. What the set shows is that the real `latticedb serve`, started from what the real `latticedb init` wrote, answers a SCRAM session of the first subject — a schema txn, a write and a read — over UDS and, with `--tcp`, over STARTTLS.",
+  "The client is the repository's own wire client (the socket tests' harness), not `latticedb-cli`: the tool has no client mode until **T-516**. What the set shows is that the real `latticedb serve`, started from what the real `latticedb init` wrote in each of the three layouts, answers a SCRAM session of the first subject — a schema txn, a write and a read — over UDS and, with `--tcp`, over STARTTLS.",
+  "The system layout's DEFAULT roots (`/etc/latticedb`, `/var/lib/latticedb`, `/run/latticedb`) are not written by any test: the suite runs unprivileged, so the system form is driven with `--config-dir`, `--data-dir` and `--socket` under the temp directory, and the default names are pinned by the unit tests of `latticedb::layout` and the search order. A run as root (a container) is where `init` and `serve` refuse root — refused in code, exercised by no test that is root.",
   "The tty password prompt (`password:`, `again:`, echo off) is exercised by no test — the harness has no pty, as for `user_cli`. Every launch uses `--password-stdin`.",
   "The admin listener is never generated, so nothing here starts it; `admin` does, from files written by hand.",
+]
+
+[set."latticedb-cli.layout"]
+notes = [
+  "The tool's side of DEC-49 on the real binary: the data found through the configuration (`--config`, `LATTICEDB_CONFIG`, the file beside the data), one rule for relative paths from another working directory, the refusals. The layouts are built by the test's own code (`Host::create_database` and a written `config.toml`), not by `latticedb init` — this package cannot run the Host binary; `latticedb` init_serve makes them with the real `init`.",
 ]
 
 [set."latticedb-cli.export_import_cli"]

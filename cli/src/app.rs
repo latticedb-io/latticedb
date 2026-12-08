@@ -7,7 +7,7 @@
 
 use lattice_storage::manifest::{self, ManifestError};
 use lattice_tx::KernelError;
-use latticedb::config::{HostConfig, parse_config, profiles::load_profile};
+use latticedb::config::HostConfig;
 use latticedb::host::Host;
 use latticedb::kernel_options::{kernel_options, monotonic_clock};
 use latticedb_cli::args::Args;
@@ -64,23 +64,28 @@ SCRIPT ONLY (one process = one session)
     cursor open <flags> · cursor fetch <id> [--rows n] [--bytes n] · cursor close <id>
 
 GLOBAL:
-    --host <dir>        the Host directory (its registry: databases.toml)
+    --dir <dir>         the Host's data directory, instead of the one the configuration
+                        names (host.data_dir); --host is its older name
     --db <key>          the database to act on
-    --profile <name>    host config: dev | laptop | server | analytics
-    --config <file>     host config: a TOML file of your own (--profile or --config)
+    --profile <name>    a shipped config profile: dev | laptop | server | analytics
+    --config <file>     a host config file
     --format <f>        text (default) | json — JSON Lines, one object per record
     --subject <name>    the author named in ACTION records (default: host): a label, not a login
     --secrets <file>    the secrets file (default: the config's auth.verifier_path)
     --help              this text
 
-Every command that creates or opens a database — and every `user` command,
-which is audited — needs a host config.
-
-A `--config` file holds EVERY key of the host config: a missing one is
-refused by name, and nothing inside a file is defaulted. To write one:
-    latticedb config show <profile> > host.toml    a profile as a file: the start
-    latticedb config validate host.toml            check it before use
-An annotated example ships with the source: examples/audit-log.toml.
+THE CONFIGURATION AND THE DATA. Every command that creates or opens a database —
+and every `user` command, which is audited — needs a host config; the config
+names the data directory (host.data_dir), and --dir overrides it. The config is
+found by the search order, the first found taken: --config <file>, then
+LATTICEDB_CONFIG, then /etc/latticedb/config.toml, then
+~/.config/latticedb/config.toml. A relative path in a config file is relative
+to the directory of that file. `latticedb init` writes a config and everything
+a Host needs: `latticedb init` (system: /etc/latticedb, /var/lib/latticedb,
+/run/latticedb), `--user` (under ~/.config, ~/.local/share), or `--dir <dir>`
+(a portable one, configuration beside data). A file of your own starts from
+`latticedb config show <profile>`; an annotated example ships with the source:
+examples/audit-log.toml.
 
 This mode trusts the operating-system user. The tool works on the database's
 files directly, with the rights of the user running it: it asks for no password
@@ -210,28 +215,48 @@ fn usage_text() -> String {
     )
 }
 
-/// Where the host config comes from.
-#[derive(Debug, Clone)]
-enum ConfigSource {
-    Profile(String),
-    File(PathBuf),
-}
-
-/// The global flags, resolved.
+/// The global flags, resolved. The configuration and the data directory
+/// are found together, once, by the search order (SPEC-02 §12.49 — DEC-49
+/// D3–D5; `latticedb::locate`): a command that needs neither (`audit`)
+/// never looks.
 #[derive(Debug, Clone)]
 pub struct Global {
-    host: Option<PathBuf>,
     db: Option<String>,
     subject: Option<String>,
-    config: Option<ConfigSource>,
     secrets: Option<PathBuf>,
+    /// Whether `host.config` was logged: once per process.
+    said: std::cell::Cell<bool>,
+    request: latticedb::locate::Request,
+    /// Taken once: the configuration and the data directory it names.
+    located: std::cell::OnceCell<Result<latticedb::locate::Located, String>>,
 }
 
 impl Global {
-    pub fn host(&self) -> Result<&Path, CliError> {
-        self.host.as_deref().ok_or_else(|| {
-            CliError::Usage("this command needs --host <dir> (the Host directory)".into())
-        })
+    /// The configuration taken by the search order, and the data directory
+    /// it names (`--dir` overrides it).
+    pub fn located(&self) -> Result<&latticedb::locate::Located, CliError> {
+        let taken = self
+            .located
+            .get_or_init(|| latticedb::locate::locate(&self.request).map_err(|e| e.to_string()));
+        match taken {
+            Ok(located) => Ok(located),
+            Err(message) => Err(CliError::Usage(message.clone())),
+        }
+    }
+
+    /// The Host's data directory: `--dir <dir>` when it was given — the
+    /// registry's commands then need no configuration — else the one the
+    /// configuration names.
+    pub fn data_dir(&self) -> Result<&Path, CliError> {
+        match &self.request.dir {
+            Some(dir) => Ok(dir.as_path()),
+            None => Ok(&self.located()?.data_dir),
+        }
+    }
+
+    /// A path from the configuration, by the one rule (DEC-49 D4).
+    pub fn resolve(&self, path: &str) -> Result<PathBuf, CliError> {
+        Ok(self.located()?.resolve(path))
     }
 
     /// `--db <key>`, when given.
@@ -252,27 +277,27 @@ impl Global {
 
     /// The host config — and, the first time it is asked for in this
     /// process, the log subscriber it fixes (ARCHITECTURE §12.1), so the
-    /// kernel and audit events of the command go somewhere.
+    /// kernel and audit events of the command go somewhere, and the line
+    /// that says which configuration was taken and where the data is.
     pub fn config(&self) -> Result<HostConfig, CliError> {
-        let config = match &self.config {
-            None => {
-                return Err(CliError::Usage(
-                    "this command needs the host config: --profile \
-                     <dev|laptop|server|analytics> or --config <file.toml>; to write a \
-                     file of your own: `latticedb config show <profile> > host.toml`"
-                        .into(),
-                ));
-            }
-            Some(ConfigSource::Profile(name)) => load_profile(name)?,
-            Some(ConfigSource::File(path)) => {
-                let text = std::fs::read_to_string(path)?;
-                parse_config(&text)?
-            }
-        };
+        let located = self.located()?;
+        let config = located.config().clone();
         match latticedb::logging::init(&config.logging_config()?) {
-            Ok(()) => {}
-            Err(latticedb::logging::LoggingError::AlreadyInitialized) => {}
+            Ok(()) | Err(latticedb::logging::LoggingError::AlreadyInitialized) => {}
             Err(e) => return Err(CliError::Internal(format!("logging: {e}"))),
+        }
+        if !self.said.get() {
+            self.said.set(true);
+            tracing::info!(
+                target: "latticedb::host",
+                event = "host.config",
+                source = %located.source(),
+                data = %located.data_dir.display(),
+                data_from = match located.data_source {
+                    latticedb::locate::DataSource::Config => "host.data_dir",
+                    latticedb::locate::DataSource::Flag => "--dir",
+                }
+            );
         }
         Ok(config)
     }
@@ -314,22 +339,31 @@ fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
         Some(text) => Format::parse(text)
             .ok_or_else(|| CliError::Usage(FormatError(text.into()).to_string()))?,
     };
+    if leading.has("dir") && leading.has("host") {
+        return Err(CliError::Usage(
+            "--dir and --host are one flag: name the data directory once".into(),
+        ));
+    }
     if leading.flag("profile").is_some() && leading.flag("config").is_some() {
         return Err(CliError::Usage(
             "--profile and --config are alternatives, not a pair".into(),
         ));
     }
-    let config = match (leading.flag("profile"), leading.flag("config")) {
-        (Some(name), None) => Some(ConfigSource::Profile(name.to_string())),
-        (None, Some(path)) => Some(ConfigSource::File(PathBuf::from(path))),
-        _ => None,
-    };
+    let dir = leading
+        .flag("dir")
+        .or(leading.flag("host"))
+        .map(PathBuf::from);
     let global = Global {
-        host: leading.flag("host").map(PathBuf::from),
         db: leading.flag("db").map(str::to_string),
         subject: leading.flag("subject").map(str::to_string),
-        config,
         secrets: leading.flag("secrets").map(PathBuf::from),
+        said: std::cell::Cell::new(false),
+        located: std::cell::OnceCell::new(),
+        request: latticedb::locate::Request {
+            config: leading.flag("config").map(PathBuf::from),
+            profile: leading.flag("profile").map(str::to_string),
+            dir,
+        },
     };
     if let Some(subject) = leading.flag("subject") {
         // `--subject` names a subject, and a subject's name is a key.
@@ -371,8 +405,8 @@ fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
 }
 
 /// The global flags that take a value.
-const GLOBAL_VALUES: [&str; 7] = [
-    "host", "db", "profile", "config", "format", "subject", "secrets",
+const GLOBAL_VALUES: [&str; 8] = [
+    "dir", "host", "db", "profile", "config", "format", "subject", "secrets",
 ];
 
 /// How many leading words of `argv` are global flags (with their values).
@@ -443,7 +477,7 @@ fn database(global: &Global, words: &[String], o: &mut Out) -> Result<(), CliErr
                 .one_positional("database key")
                 .map_err(|e| CliError::Usage(e.to_string()))?;
             let config = global.config()?;
-            let mut host = Host::open(global.host()?)?;
+            let mut host = Host::open(global.data_dir()?)?;
             let created = host.create_database(key, &kernel_options(&config, monotonic_clock()))?;
             o.record(&[
                 ("key", s(created.key)),
@@ -453,7 +487,7 @@ fn database(global: &Global, words: &[String], o: &mut Out) -> Result<(), CliErr
         }
         "list" => {
             Args::parse(rest, &[], &[]).map_err(|e| CliError::Usage(e.to_string()))?;
-            let host = Host::open(global.host()?)?;
+            let host = Host::open(global.data_dir()?)?;
             let rows: Vec<Vec<Dual>> = host
                 .list()
                 .into_iter()
@@ -473,7 +507,7 @@ fn database(global: &Global, words: &[String], o: &mut Out) -> Result<(), CliErr
             let key = args
                 .one_positional("database key")
                 .map_err(|e| CliError::Usage(e.to_string()))?;
-            let mut host = Host::open(global.host()?)?;
+            let mut host = Host::open(global.data_dir()?)?;
             let dropped = host.drop_database(key)?;
             o.record(&[
                 ("key", s(dropped.key)),
@@ -497,7 +531,7 @@ fn database(global: &Global, words: &[String], o: &mut Out) -> Result<(), CliErr
                 ));
             }
             let config = global.config()?;
-            let host = Host::open(global.host()?)?;
+            let host = Host::open(global.data_dir()?)?;
             let (database_id, path) = host.resolve(key)?;
             let (kernel, report) = lattice_tx::Kernel::open_rebuild_from_snapshot(
                 &path,
@@ -534,7 +568,7 @@ fn database(global: &Global, words: &[String], o: &mut Out) -> Result<(), CliErr
                 ));
             };
             let config = global.config()?;
-            let host = Host::open(global.host()?)?;
+            let host = Host::open(global.data_dir()?)?;
             let (mut kernel, _) =
                 host.open_database(key, kernel_options(&config, monotonic_clock()))?;
             let report = kernel.export(Path::new(to))?;
@@ -562,7 +596,7 @@ fn database(global: &Global, words: &[String], o: &mut Out) -> Result<(), CliErr
                 ));
             };
             let config = global.config()?;
-            let mut host = Host::open(global.host()?)?;
+            let mut host = Host::open(global.data_dir()?)?;
             let imported = host.import_database(
                 key,
                 Path::new(from),
@@ -601,7 +635,7 @@ fn database(global: &Global, words: &[String], o: &mut Out) -> Result<(), CliErr
             let key = args
                 .one_positional("database key")
                 .map_err(|e| CliError::Usage(e.to_string()))?;
-            let host = Host::open(global.host()?)?;
+            let host = Host::open(global.data_dir()?)?;
             let (database_id, path) = host.resolve(key)?;
             let mut fields = vec![
                 ("key", s(key)),

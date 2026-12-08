@@ -56,6 +56,9 @@ pub fn plan_reload(live: &mut HostConfig, next: &HostConfig) -> ReloadOutcome {
         };
     }
 
+    // The data directory is the Host's: it cannot move under a running Host.
+    f!("host", "data_dir", live.host.data_dir, next.host.data_dir);
+
     let (ln, nn) = (&mut live.network, &next.network);
     f!(
         "network",

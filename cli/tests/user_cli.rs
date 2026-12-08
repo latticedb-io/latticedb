@@ -184,7 +184,10 @@ fn create_list_passwd_drop_through_the_binary() {
     assert_eq!(ok(&with(&["user", "list"]), ""), "subject\nbob\n");
 
     let stderr = fails(2, &argv(&["--secrets", s, "user", "list"]), "");
-    assert!(stderr.contains("needs the host config"), "{stderr}");
+    assert!(
+        stderr.contains("no configuration found") && stderr.contains("latticedb init"),
+        "{stderr}"
+    );
 }
 
 /// T-316 / SPEC-02 §12.15: `drop` is refused `HAS_DEPENDENTS` while the

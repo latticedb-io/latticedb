@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-08 (after SQ-78; SQ-79 waits for the owner) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-08 (after T-517's rework — DEC-49) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,19 +10,40 @@
 
 ## Where we are
 
-- **START HERE: SQ-79 WAITS FOR THE OWNER — nothing is implemented until D1–D8 are
-  decided.** `docs/INSTALLATION.md` is the research and the proposal (the file system
-  layout: install → configure → run, by FHS 3.0 / UAPI.9 / XDG, against PostgreSQL,
-  MariaDB, ClickHouse, Redis); its §7 holds decisions D1–D8, all recommended yes. The
-  owner's word on ED-84 (2026-12-08): an application meets the FHS and has a lifecycle;
-  we were redefining it ad hoc — "we are working on the model software". **Once decided:
-  T-517 is REWORKED first** (the system layout `/etc/latticedb`, `/var/lib/latticedb`,
-  `/run/latticedb`, the user layout, the portable one; `config.toml` names its data
-  directory; one rule for relative paths; the search order), then T-513 (the connection
-  string, R6 → DEC-43, taking D8's default socket). The plan is TASKS.md §"The
-  client/server plan (2026-12-08)": **T-521 → T-517 → [SQ-79: T-517 reworked] → T-513 →
-  T-514 → T-515 → T-516 → T-520 → T-519 → T-518 → T-522 → T-523**; of it T-521 and T-517
-  (first form) are implemented.
+- **START HERE: the next task is T-513** (the connection string, R6 → DEC-43,
+  taking D8's default socket), after the rule-10 re-read its row asks for. The plan is
+  TASKS.md §"The client/server plan (2026-12-08)": T-521 ✓ → T-517 ✓ (first form, then
+  **reworked under DEC-49**) → **T-513** → T-514 → T-515 → T-516 → T-520 → T-519 → T-518 →
+  T-522 → T-523. Nothing of T-513… is implemented.
+- **2026-12-08 — T-517 reworked: where LatticeDB lives (SQ-79 → DEC-49, the owner's
+  "Approved! Go ahead!" on D1–D8): `review`.** SPEC-02 §12.49 is the record; DEC-46 and
+  DEC-47 (4) carry "revised by DEC-49". Code: `latticedb::layout` (the three roots, the
+  XDG bases, the runtime directory, the socket's name and its two refusals, the root
+  refusal), `latticedb::locate` (the search order: a flag, `LATTICEDB_CONFIG`,
+  `/etc/latticedb/config.toml`, the user's file; `--dir` alone takes the file beside the
+  data; the data from `host.data_dir` or `--dir`), `HostConfig.host.data_dir` (the 65th
+  key; profiles v2 carry the system layout's absolute paths — a profile IS the system
+  layout's configuration), `ConfigFile::resolve` (one rule: relative to the file),
+  `latticedb init [--system | --user | --dir]` (+ `--config-dir`, `--data-dir`,
+  `--socket`; never root; two roots checked before made; a stray file in either refuses
+  and the other is not made; cleanup across both), `serve` (the socket's directory
+  made, a pid file beside the socket, root refused, `host.config` logged), the tool
+  (`--dir`, `--host` as the older name, the search order, `--dir` alone enough for the
+  registry's verbs). Tests: init_serve 9 (each layout on the real binaries), lib 13,
+  host_serve/tls/config_wpt10/host_registry updated, `latticedb-cli` layout 4; **786
+  green, fmt and clippy clean; 31 mutants, 31 killed.**
+  **Tell the owner — an accident outside the repository:** while checking a refusal by
+  hand I ran `latticedb init --system --user` in my own shell; the forms then overrode
+  each other (fixed: alternatives, one form once) and it created `~/.config/latticedb`
+  and `~/.local/share/latticedb` on this machine. Both held only that run's files
+  (timestamps 19:09:49–50) and I removed both at once; nothing else was touched.
+  **Lessons.** (1) A test that expects a refusal from a server must wait BOUNDED —
+  under a mutant the server started and the test hung until the runner's cap
+  (`serve_refused`). (2) Unit tests must not mutate the environment: two tests raced on
+  `XDG_RUNTIME_DIR` — the helpers take their inputs as parameters now. (3) A mutant can
+  be a no-op by `PathBuf`'s own semantics (`join` with an absolute path): retire it as
+  equivalent, say why. (4) Two predicates for one law (`root_refusal`, `running_as_root`)
+  let a mutant survive: one function.
 - **2026-12-08 — SQ-78 → DEC-48 (a subject's name is a key): done.** The owner's decision
   ("of course we need it for each subject … based on already defined common rules and
   principals"): the SPEC-01 §2 key grammar for every subject, no new rule. SPEC-02

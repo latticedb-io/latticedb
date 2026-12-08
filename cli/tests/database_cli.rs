@@ -299,8 +299,8 @@ fn usage_and_config_errors_exit_2_and_write_nothing() {
 
     let stderr = fails(2, &["--host", host, "database", "create", "pm"]);
     assert!(
-        stderr.contains("needs the host config: --profile"),
-        "{stderr}"
+        stderr.contains("no configuration found") && stderr.contains("latticedb init"),
+        "a command that needs a tunable names every place tried, and the way out: {stderr}"
     );
 
     let stderr = fails(

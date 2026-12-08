@@ -27,7 +27,7 @@ impl<'a> Session<'a> {
             ));
         };
         let config = global.config()?;
-        let host = latticedb::host::Host::open(global.host()?)?;
+        let host = latticedb::host::Host::open(global.data_dir()?)?;
         let (kernel, _) = host.open_database(key, kernel_options(&config, monotonic_clock()))?;
         let network = &config.network;
         let window = Budget {
