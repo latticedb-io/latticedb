@@ -207,6 +207,9 @@ pub enum HostError {
     InUse {
         key: String,
         path: PathBuf,
+        /// The process `LOCK` names as the last that took it (SPEC-03 §8,
+        /// DEC-50); `None` when it names none.
+        held_by: Option<u32>,
     },
     /// `databases.toml` is not a well-formed registry.
     Registry {
@@ -258,11 +261,18 @@ impl fmt::Display for HostError {
                  put there by hand; remove it, then create again",
                 path.display()
             ),
-            Self::InUse { key, path } => write!(
-                f,
-                "database `{key}` is open in another writer ({}); close it first",
-                path.display()
-            ),
+            Self::InUse { key, path, held_by } => match held_by {
+                Some(pid) => write!(
+                    f,
+                    "database `{key}` is open in another writer ({}; last taken by process {pid}); close it first",
+                    path.display()
+                ),
+                None => write!(
+                    f,
+                    "database `{key}` is open in another writer ({}); close it first",
+                    path.display()
+                ),
+            },
             Self::Registry { reason } => {
                 write!(f, "host registry {REGISTRY_FILE} is invalid: {reason}")
             }
@@ -511,9 +521,10 @@ impl Host {
         let path = self.database_path(key)?;
         match Kernel::open(&path, options) {
             Ok(opened) => Ok(opened),
-            Err(TxError::DatabaseLocked { .. }) => Err(HostError::InUse {
+            Err(TxError::DatabaseLocked { held_by, .. }) => Err(HostError::InUse {
                 key: key.into(),
                 path,
+                held_by,
             }),
             Err(e) => Err(HostError::Kernel {
                 key: key.into(),
@@ -611,9 +622,11 @@ impl Host {
                 Ok(file) => match file.try_lock() {
                     Ok(()) => file,
                     Err(std::fs::TryLockError::WouldBlock) => {
+                        let held_by = lattice_tx::holder_of(&path);
                         return Err(HostError::InUse {
                             key: key.into(),
                             path,
+                            held_by,
                         });
                     }
                     Err(std::fs::TryLockError::Error(e)) => {

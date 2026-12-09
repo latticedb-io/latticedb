@@ -10,10 +10,10 @@
 
 ## Where we are
 
-- **START HERE: the next task is T-514** (the client library; its step 0 is
-  DEC-50: the Kernel's process check and the holder's pid in `LOCK`, with a test
-  that forks for real — the decision is recorded, nothing of it is
-  implemented), then **T-514**,
+- **START HERE: T-514 is in progress — step 0 (DEC-50) is done; steps 1–5
+  remain** (the crate's fences, the harness's client half moved into
+  `lattice-client`, what is missing written, the harness using the crate,
+  WPT-1.1 in its full form), then **T-514**,
   then **T-525** (test scratch: names that cannot repeat, removed on success, kept on
   failure — the leftover of ED-87, the owner's "3- approved" 2026-12-09) (the client library: the client half
   **Its first step is DEC-50** (the owner's "B + D - approved!" on ED-85, 2026-12-09 —
@@ -27,6 +27,18 @@
   read first: ED-85 (a writer lock outlives its owner in a process that forks —
   fixed for the tests, open for the product) and ED-86 (a protocol-error close
   can reset the peer before it reads the ERROR — open, a DEC under rule 14).
+- **2026-12-09 — T-514 step 0, DEC-50: the kernel's process check and the
+  holder in `LOCK`.** `lattice_tx::process::Process` (pid + `/proc/self/stat`
+  field 22, read without the heap); `Kernel::check_owner` / `owner_or_internal`
+  first at every entry that can reach the journal or the lock (nine + `close`);
+  `TxError::ForeignProcess`, `TxError::Process`, `DatabaseLocked { dir,
+  held_by }`, `HostError::InUse { key, path, held_by }`, `lattice_tx::holder_of`.
+  `read` delegates to `read_as` (checked once). Tests: `forked_child` — ONE
+  test in its own binary (a forked child of a process whose other threads sit
+  in an allocator can wait for a lock never released); everything the child
+  needs is made before the fork; nine probes + `close`. 811 green ×3; 15/15
+  mutants (`mutants_t514a.py`). Next: T-514 steps 1–5 (read the row and the
+  plan's list first).
 - **2026-12-09 — T-524, a fault close is graceful (DEC-51): `review`.** The
   connection thread closes gracefully when the last frame it sent was an ERROR
   (`send` marks it in a thread-local; the mark is the trigger): half-close —

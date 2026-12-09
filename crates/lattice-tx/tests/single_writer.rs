@@ -111,11 +111,21 @@ fn a_second_writer_is_refused_and_the_first_keeps_writing() {
     project(&mut first, "before");
     let before = inventory(&dir);
 
-    let refused = Kernel::open(&dir, options());
+    let refused = Kernel::open(&dir, options()).err();
     assert_eq!(
-        refused.err(),
-        Some(TxError::DatabaseLocked { dir: dir.clone() }),
-        "a second writer is refused, naming the directory"
+        refused,
+        Some(TxError::DatabaseLocked {
+            dir: dir.clone(),
+            held_by: Some(std::process::id()),
+        }),
+        "a second writer is refused, naming the directory and the process that last took the lock (DEC-50)"
+    );
+    assert!(
+        refused.as_ref().is_some_and(|e| e
+            .to_string()
+            .contains(&format!("last taken by process {}", std::process::id()))),
+        "{}",
+        refused.unwrap()
     );
     assert_eq!(
         inventory(&dir),
@@ -128,7 +138,10 @@ fn a_second_writer_is_refused_and_the_first_keeps_writing() {
     assert!(lsn > 0);
     assert_eq!(
         Kernel::open(&dir, options()).err(),
-        Some(TxError::DatabaseLocked { dir: dir.clone() }),
+        Some(TxError::DatabaseLocked {
+            dir: dir.clone(),
+            held_by: Some(std::process::id()),
+        }),
         "still locked while the first writer lives"
     );
     first.close().expect("close");
@@ -224,4 +237,52 @@ fn create_on_a_live_database_is_refused() {
     );
     project(&mut live, "still live");
     assert_eq!(titles(&mut live), ["live", "still live"]);
+}
+
+/// SPEC-03 §8, DEC-50 (D): the holder names itself in `LOCK` when it takes
+/// the lock, and the name stays as "last taken by" once it has let go.
+#[test]
+fn the_lock_names_the_process_that_took_it() {
+    let dir = test_dir("single-writer-holder");
+    assert_eq!(lattice_tx::holder_of(&dir), None, "no lock file yet");
+    let kernel = fresh(&dir);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("LOCK")).expect("LOCK"),
+        format!("{}\n", std::process::id()),
+        "the holder's pid, and nothing else"
+    );
+    assert_eq!(lattice_tx::holder_of(&dir), Some(std::process::id()));
+    kernel.close().expect("close");
+    assert_eq!(
+        lattice_tx::holder_of(&dir),
+        Some(std::process::id()),
+        "last taken by: the name outlives the lock"
+    );
+    let (again, _) = Kernel::open(&dir, options()).expect("open again");
+    again.close().expect("close");
+}
+
+/// DEC-50: a `LOCK` that says nothing a pid can be read from is reported as
+/// that — never a guessed holder.
+#[test]
+fn a_lock_that_names_nothing_is_said_to_name_nothing() {
+    let dir = test_dir("single-writer-unnamed");
+    let kernel = fresh(&dir);
+    std::fs::write(dir.join("LOCK"), b"not a pid\n").expect("an unnamed LOCK");
+    let refused = Kernel::open(&dir, options()).err();
+    assert_eq!(
+        refused,
+        Some(TxError::DatabaseLocked {
+            dir: dir.clone(),
+            held_by: None,
+        })
+    );
+    assert!(
+        refused
+            .unwrap()
+            .to_string()
+            .contains("its last holder is not named"),
+        "said by name"
+    );
+    kernel.close().expect("close");
 }

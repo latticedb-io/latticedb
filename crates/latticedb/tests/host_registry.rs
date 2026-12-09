@@ -379,7 +379,8 @@ fn drop_refuses_an_open_database_and_keeps_it_registered() {
         err,
         HostError::InUse {
             key: "pm".into(),
-            path: pm.path.clone()
+            path: pm.path.clone(),
+            held_by: Some(std::process::id()),
         }
     );
     let keys: Vec<String> = host.list().into_iter().map(|d| d.key).collect();

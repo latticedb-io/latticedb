@@ -354,6 +354,9 @@ pub struct Kernel {
     /// The single-writer lock (ARCHITECTURE §4): an exclusive advisory lock
     /// on `<dir>/LOCK`, held as long as this kernel lives.
     writer_lock: File,
+    /// The process that opened this database (SPEC-03 §8, DEC-50): every
+    /// other — a forked child with a copy of this kernel — is refused.
+    owner: crate::process::Process,
     /// Journal bytes appended since the last checkpoint — the automatic
     /// checkpoint's measure (SPEC-03 §9.13).
     journal_since_checkpoint: u64,
@@ -393,9 +396,9 @@ fn part_path(dir: &Path, id: u64) -> PathBuf {
 /// frames with duplicate LSNs — damage recovery refuses rather than heals
 /// (SPEC-03 §8) — so a second open fails here instead (BACKLOG ED-37). A
 /// crashed writer's lock dies with its file descriptor.
-fn lock_writer(dir: &Path) -> Result<File, TxError> {
+fn lock_writer(dir: &Path) -> Result<(File, crate::process::Process), TxError> {
     let path = dir.join("LOCK");
-    let file = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
@@ -408,12 +411,38 @@ fn lock_writer(dir: &Path) -> Result<File, TxError> {
             ))
         })?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => {
+            // DEC-50: the holder names itself, so that a refused open can
+            // say which process last took the lock.
+            let holder = format!("{}\n", std::process::id());
+            let recorded = file
+                .set_len(0)
+                .and_then(|()| std::io::Seek::rewind(&mut file))
+                .and_then(|()| std::io::Write::write_all(&mut file, holder.as_bytes()));
+            if let Err(e) = recorded {
+                return Err(storage(format!(
+                    "cannot name the holder in {}: {e}",
+                    path.display()
+                )));
+            }
+            let owner =
+                crate::process::Process::current().map_err(|reason| TxError::Process { reason })?;
+            Ok((file, owner))
+        }
         Err(TryLockError::WouldBlock) => Err(TxError::DatabaseLocked {
             dir: dir.to_path_buf(),
+            held_by: holder_of(dir),
         }),
         Err(TryLockError::Error(e)) => Err(storage(format!("cannot lock {}: {e}", path.display()))),
     }
+}
+
+/// Which process `LOCK` names as the last that took it (DEC-50) — "last
+/// taken by": after a crash the pid may be another process's by now.
+/// `None` when the file is not there, or says nothing a pid can be read from.
+pub fn holder_of(dir: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(dir.join("LOCK")).ok()?;
+    text.trim().parse::<u32>().ok()
 }
 
 fn storage(reason: impl std::fmt::Display) -> TxError {
@@ -749,7 +778,7 @@ impl Kernel {
         // The writer lock comes first: nothing in this directory is touched
         // before this process owns it.
         std::fs::create_dir_all(dir).map_err(storage)?;
-        let writer_lock = lock_writer(dir)?;
+        let (writer_lock, owner) = lock_writer(dir)?;
         std::fs::create_dir_all(parts_dir(dir)).map_err(storage)?;
         let state = EngineState::fresh(SchemaState::new(Catalog::fresh()))?;
         let max_record = options.limits.journal_max_record_bytes;
@@ -776,6 +805,7 @@ impl Kernel {
             reader_seeks: 0,
             reader_resumes: 0,
             writer_lock,
+            owner,
             journal_since_checkpoint: 0,
             auto_checkpoints: 0,
             checkpoint_failures: 0,
@@ -799,7 +829,7 @@ impl Kernel {
     pub fn open(dir: &Path, options: KernelOptions) -> Result<(Self, OpenReport), TxError> {
         // Before anything is read for writing or truncated: the writer lock
         // (a torn tail is cut by the one process that owns the journal).
-        let writer_lock = lock_writer(dir)?;
+        let (writer_lock, owner) = lock_writer(dir)?;
         let mut loaded = load(dir, None)?;
         // SPEC-03 §8: a part is derived and the journal is the authority — a
         // part whose bytes did not verify is rebuilt from the journal,
@@ -879,6 +909,7 @@ impl Kernel {
             reader_seeks: 0,
             reader_resumes: 0,
             writer_lock,
+            owner,
             journal_since_checkpoint: 0,
             auto_checkpoints: 0,
             checkpoint_failures: 0,
@@ -940,7 +971,7 @@ impl Kernel {
         options: KernelOptions,
     ) -> Result<(Self, RebuildReport), TxError> {
         // Before anything is read or moved: the writer lock.
-        let writer_lock = lock_writer(dir)?;
+        let (writer_lock, _owner) = lock_writer(dir)?;
         let (manifest, manifest_source) = manifest::read_manifest_from(dir)?;
         if let Some(source) =
             (manifest_source != manifest::ManifestSource::Current).then_some(manifest_source)
@@ -1007,10 +1038,34 @@ impl Kernel {
         Ok((kernel, report))
     }
 
+    /// The database belongs to the process that opened it (SPEC-03 §8,
+    /// DEC-50): any other process — a forked child holding a copy of this
+    /// kernel — is refused, by name. Checked first, before a lock, the
+    /// journal or a file is touched.
+    fn check_owner(&self) -> Result<(), TxError> {
+        let now =
+            crate::process::Process::current().map_err(|reason| TxError::Process { reason })?;
+        if now == self.owner {
+            Ok(())
+        } else {
+            Err(TxError::ForeignProcess {
+                owner: self.owner.pid,
+                current: now.pid,
+            })
+        }
+    }
+
+    /// The same at a command: `INTERNAL`, with both processes named.
+    fn owner_or_internal(&self) -> Result<(), KernelError> {
+        self.check_owner()
+            .map_err(|e| KernelError::new(codes::INTERNAL, "", e.to_string()))
+    }
+
     /// Sync the journal and release the database. An open explicit txn is
     /// rolled back (nothing of it was ever journaled). The writer lock is
     /// released AFTER the last sync: another writer never sees an unsynced tail.
     pub fn close(mut self) -> Result<(), TxError> {
+        self.check_owner()?;
         self.txn = None;
         self.journal.sync()?;
         drop(self.writer_lock);
@@ -1022,6 +1077,7 @@ impl Kernel {
     /// every live cell; the snapshot carries structure + catalog. This is the
     /// explicit one; the automatic one is [`Kernel::checkpoint_if_due`].
     pub fn checkpoint(&mut self) -> Result<CheckpointReport, TxError> {
+        self.check_owner()?;
         let report = self.run_checkpoint("explicit")?;
         self.journal_since_checkpoint = 0;
         Ok(report)
@@ -1046,6 +1102,7 @@ impl Kernel {
     /// refused before the checkpoint — a refused export changes nothing —
     /// and never overwritten.
     pub fn export(&mut self, to: &Path) -> Result<ExportReport, TxError> {
+        self.check_owner()?;
         backup::check_destination(to)
             .map_err(|e| storage(format!("export to {}: {e}", to.display())))?;
         self.run_checkpoint("export")?;
@@ -1345,6 +1402,7 @@ impl Kernel {
         subject: &Subject,
         ops: &[SchemaOp],
     ) -> Result<(Vec<OpResult>, u64), KernelError> {
+        self.owner_or_internal()?;
         use crate::state::Verdict;
         self.check_healthy()?;
         if let Verdict::Deny(err, record) = self
@@ -1392,6 +1450,7 @@ impl Kernel {
         subject: &Subject,
         cmd: &Command,
     ) -> Result<Reply, KernelError> {
+        self.owner_or_internal()?;
         let kind = OpKind::of(cmd);
         let reply = self.execute_inner(session, subject, cmd);
         match &reply {
@@ -1504,6 +1563,7 @@ impl Kernel {
     }
 
     pub fn begin_txn(&mut self, session: u64) -> Result<(), KernelError> {
+        self.owner_or_internal()?;
         let begun = self.begin_txn_inner(session);
         if begun.is_err() {
             self.metrics.count(OpKind::TxnBegin, Outcome::Refused);
@@ -1541,6 +1601,7 @@ impl Kernel {
 
     /// Commit the explicit txn: one journal txn, one LSN range (SPEC-02 §5).
     pub fn commit_txn(&mut self, session: u64) -> Result<TxnLsns, KernelError> {
+        self.owner_or_internal()?;
         let committed = self.commit_txn_inner(session);
         self.metrics.count(
             OpKind::TxnCommit,
@@ -1580,6 +1641,7 @@ impl Kernel {
     /// Roll back: drop the scratch. Nothing was journaled, nothing applied —
     /// and what joined the txn is counted as rolled back.
     pub fn rollback_txn(&mut self, session: u64) -> Result<(), KernelError> {
+        self.owner_or_internal()?;
         self.check_healthy()?;
         match self.take_txn(session).map(|open| open.joined) {
             Ok(joined) => {
@@ -1827,6 +1889,7 @@ impl Kernel {
         subject: &Subject,
         read: &Read,
     ) -> Result<ReadReply, KernelError> {
+        self.owner_or_internal()?;
         let kind = match read {
             Read::Snapshot { .. } => ReadKind::Snapshot,
             Read::NodeRead { .. } => ReadKind::NodeRead,
@@ -1996,6 +2059,7 @@ impl Kernel {
     /// A root no grant covers is `FORBIDDEN`, naming the node and the
     /// scope — never an empty answer.
     pub fn authorize_watch(&mut self, subject: &Subject, root: NodeId) -> Result<(), KernelError> {
+        self.owner_or_internal()?;
         self.check_healthy()?;
         self.require_readable(subject, "WATCH_SUB", &crate::authz::Resource::Node(root))
     }
@@ -2675,6 +2739,7 @@ impl Kernel {
     /// re-index. No selector's answer changes: a view is only ever a
     /// materialization of the scan.
     pub fn rebuild_indices(&mut self) -> Result<(), KernelError> {
+        self.owner_or_internal()?;
         self.check_healthy()?;
         match self.state.rebuild_indices() {
             Ok(()) => {

@@ -202,3 +202,9 @@ notes = [
   "**The drain's bound is read through timing, once.** A peer that never closes is shown released by two writes: one pair inside the keepalive budget (taken) and one after it (refused), with a 600 ms budget and margins of 50 ms and 2.5 s. What the test does not show is the exact moment of the release.",
   "**The admin plane's listener closes on the same code and is not driven separately** (SPEC-02 §11): the fault close lives in the connection thread, below the planes. No task owns an admin-plane fault close before M5.",
 ]
+
+[set."lattice-tx.forked_child"]
+notes = [
+  "**DEC-50's process check is shown at nine entries and at `close`; `authorize_watch` is not probed** (it carries the same one-line check; a `NodeId` is not at hand without a write). The check costs one read of `/proc/self/stat` a call — not measured against a workload (**T-514**'s WPT-1.1 is the first place it shows).",
+  "**A pid reused by another process is not demonstrated**: the start time that tells the instances apart is pinned by one unit test (field 22 of `/proc/self/stat`); no test opens a database, exits, and meets its pid again.",
+]

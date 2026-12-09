@@ -26,6 +26,7 @@ pub mod index;
 pub mod kernel;
 pub mod lock;
 pub mod metrics;
+pub mod process;
 pub mod read;
 pub mod records;
 pub mod state;
@@ -34,6 +35,7 @@ pub use command::{Command, Reply};
 pub use error::{KernelError, TxError, codes};
 pub use handle::{KernelHandle, WriterPool, conflict_domain, shutdown_shared};
 pub use index::{IndexStats, IndexStore, IndexView};
+pub use kernel::holder_of;
 pub use kernel::{
     CheckpointReport, Clock, Kernel, KernelLimits, KernelOptions, OpenReport, Standing,
     StandingCheckpoint, WatchEvent,

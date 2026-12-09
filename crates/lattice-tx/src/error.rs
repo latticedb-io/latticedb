@@ -162,7 +162,18 @@ pub enum TxError {
     Schema { reason: String },
     /// Another writer holds this database (ARCHITECTURE §4: one writer per
     /// database — two writers on one journal are unrecoverable by design).
-    DatabaseLocked { dir: PathBuf },
+    DatabaseLocked {
+        dir: PathBuf,
+        /// The process `LOCK` names as the last that took it (DEC-50):
+        /// `None` when nothing a pid can be read from is there.
+        held_by: Option<u32>,
+    },
+    /// This kernel belongs to another process (SPEC-03 §8, DEC-50): a
+    /// forked child holds a copy of it. `owner` opened the database;
+    /// `current` is asking.
+    ForeignProcess { owner: u32, current: u32 },
+    /// The identity of this process cannot be read (DEC-50).
+    Process { reason: String },
 }
 
 impl fmt::Display for TxError {
@@ -176,11 +187,21 @@ impl fmt::Display for TxError {
             Self::Invariant { detail } => write!(f, "kernel invariant broken: {detail}"),
             Self::Storage { reason } => write!(f, "storage: {reason}"),
             Self::Schema { reason } => write!(f, "schema: {reason}"),
-            Self::DatabaseLocked { dir } => write!(
+            Self::DatabaseLocked { dir, held_by } => {
+                write!(
+                    f,
+                    "database {} is open in another writer (one writer per database; {}) — close it first",
+                    dir.display(),
+                    holder(*held_by)
+                )
+            }
+            Self::ForeignProcess { owner, current } => write!(
                 f,
-                "database {} is open in another writer (one writer per database); close it first",
-                dir.display()
+                "this database was opened by process {owner}; process {current} holds a copy of it — \
+                 a forked child inherits neither the right to write nor a way to the journal \
+                 (SPEC-03 §8); the process that opened it uses it and closes it"
             ),
+            Self::Process { reason } => write!(f, "the identity of this process: {reason}"),
         }
     }
 }
@@ -236,6 +257,15 @@ impl From<lattice_schema::opslog::OpsError> for TxError {
 }
 
 /// Post-sequencing invariant failure (see [`TxError::Invariant`]).
+/// How a message names the process `LOCK` last saw as its holder: "last
+/// taken by process N" — after a crash the pid may be another's by now.
+fn holder(pid: Option<u32>) -> String {
+    match pid {
+        Some(pid) => format!("last taken by process {pid}"),
+        None => "its last holder is not named".to_string(),
+    }
+}
+
 pub fn invariant(detail: impl Into<String>) -> TxError {
     TxError::Invariant {
         detail: detail.into(),

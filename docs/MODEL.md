@@ -500,6 +500,11 @@ checkpoint makes a stream seek again.
 - **[S]** A forked child keeps its copy of the lock descriptor until it execs
   or exits: while such a child lives, the parent's reopen after a close is
   refused. There is no bounded wait before refusing (no tunable before a need).
+- **[S]** Every kernel entry that can reach the journal or the lock checks the
+  process first; the accessors that return a reference, and the methods that
+  return no result, cannot refuse — they touch the memory the caller holds.
+  `LOCK` names the holder's pid once the lock is taken, and says "last taken
+  by" after it is let go.
 
 ## 8a. The wire session — the listener (T-319) [S]
 

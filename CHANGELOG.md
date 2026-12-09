@@ -10,6 +10,14 @@ and, where a contract decision is involved, its DEC.
 
 ### Added
 
+- **T-514, step 0: a database belongs to the process that opened it —
+  DEC-50 (SPEC-03 §8).** The kernel records the identity of the process that
+  opened it (its pid and start time) and refuses, with a typed error naming
+  both processes, to read or to write from any other — a forked child
+  inherits neither the right to write nor a way to the journal. After the
+  lock is taken the kernel writes its pid into `LOCK`; a refused open says
+  which process last took it.
+
 - **T-513: the connection string — DEC-43 (SPEC-02 §12.43).** One string
   names a database: `latticedb://[user@][host][:port][/database][?key=value…]`
   or `key=value` words; a Unix socket is `host=<path>`; no port has a default;
