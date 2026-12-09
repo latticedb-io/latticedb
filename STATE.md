@@ -27,6 +27,22 @@
   read first: ED-85 (a writer lock outlives its owner in a process that forks —
   fixed for the tests, open for the product) and ED-86 (a protocol-error close
   can reset the peer before it reads the ERROR — open, a DEC under rule 14).
+- **2026-12-09 — T-514: what was written is driven.** `wpt11_client` grew
+  from 2 to 8: RESUME (the same id by a token; an unknown token → `RESUME_EXPIRED`
+  and a fresh session), the three TLS states by address (the certificate names
+  `localhost`: `verify_full` refuses, `verify_ca` takes the chain alone,
+  `require` needs no CA — `tls_for` asked a CA for `require` at first, and
+  DEC-43 refuses one with it), a chain to another CA refused under `verify_ca`,
+  `poll` answering the keepalive (it returns how many frames came), channel
+  binding over the wire, the grant renewed over 200 PINGs, a refused typed
+  request as the refusal. Unit tests: the handshake without the server's proof
+  (READY straight after the client's last message → `ServerNotVerified`; a
+  wrong proof → the same) and with it, on a scripted transport
+  (`transport::scripted`); the frame bound. 826 green; 14/14 mutants
+  (`mutants_t514b.py`).
+  **Lessons.** (1) A heredoc written with the tool's workdir set to the COPY
+  lands in the copy, and the next sync deletes it — write mutant files from the
+  tree. (2) `tls=require` must not demand a CA: the parser's own rule said so.
 - **2026-12-09 — T-514: the crate's core, WPT-1.1 in its full form.** The owner
   said: go on with the rest, minor decisions auto-approved when the option is
   clear (after asking why I had stopped: I had stopped for my own context

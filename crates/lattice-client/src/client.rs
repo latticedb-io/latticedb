@@ -191,7 +191,7 @@ mod verify {
     /// handshake still are, with whatever key the certificate carries.
     #[derive(Debug)]
     pub struct Unverified {
-        pub signatures: Arc<WebPkiServerVerifier>,
+        pub provider: Arc<rustls::crypto::CryptoProvider>,
     }
 
     impl ServerCertVerifier for ChainOnly {
@@ -257,7 +257,12 @@ mod verify {
             cert: &CertificateDer<'_>,
             dss: &DigitallySignedStruct,
         ) -> Result<HandshakeSignatureValid, Error> {
-            self.signatures.verify_tls12_signature(message, cert, dss)
+            rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.provider.signature_verification_algorithms,
+            )
         }
 
         fn verify_tls13_signature(
@@ -266,21 +271,33 @@ mod verify {
             cert: &CertificateDer<'_>,
             dss: &DigitallySignedStruct,
         ) -> Result<HandshakeSignatureValid, Error> {
-            self.signatures.verify_tls13_signature(message, cert, dss)
+            rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.provider.signature_verification_algorithms,
+            )
         }
 
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            self.signatures.supported_verify_schemes()
+            self.provider
+                .signature_verification_algorithms
+                .supported_schemes()
         }
     }
 }
 
 fn tls_for(connection: &Connection, server_name: &str) -> Result<Tls, ClientError> {
     use lattice_wire::tls::ClientMaterial;
-    let ca = connection.tls_ca.as_deref().ok_or_else(|| {
-        ClientError::Config("tls_ca names the CA a server is verified against".into())
-    })?;
-    let roots = certificates(ca)?;
+    // `require` verifies nothing, so it needs no CA (DEC-43 refuses one with it).
+    let roots = if connection.tls == TlsState::Require {
+        Vec::new()
+    } else {
+        let ca = connection.tls_ca.as_deref().ok_or_else(|| {
+            ClientError::Config("tls_ca names the CA a server is verified against".into())
+        })?;
+        certificates(ca)?
+    };
     let (chain, key) = match (&connection.tls_cert, &connection.tls_key) {
         (Some(cert), Some(key)) => (certificates(cert)?, Some(private_key(key)?)),
         _ => (Vec::new(), None),
@@ -290,35 +307,39 @@ fn tls_for(connection: &Connection, server_name: &str) -> Result<Tls, ClientErro
         TlsState::VerifyFull => material.client_config()?,
         TlsState::VerifyCa | TlsState::Require => {
             let provider = lattice_wire::tls::provider();
-            let mut store = rustls::RootCertStore::empty();
-            for cert in &material.roots {
-                store
-                    .add(cert.clone())
-                    .map_err(|e| ClientError::Tls(format!("the CA does not load: {e}")))?;
-            }
-            let store = Arc::new(store);
-            let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
-                Arc::clone(&store),
-                Arc::clone(&provider),
-            )
-            .allow_unknown_revocation_status()
-            .build()
-            .map_err(|e| ClientError::Tls(e.to_string()))?;
-            let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
-                .with_safe_default_protocol_versions()
-                .map_err(|e| ClientError::Tls(e.to_string()))?
-                .dangerous()
-                .with_custom_certificate_verifier(if connection.tls == TlsState::VerifyCa {
+            // The chain alone: the roots, and a verifier that stops there.
+            // Nothing: no roots at all, and the handshake's signatures.
+            let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
+                if connection.tls == TlsState::VerifyCa {
+                    let mut store = rustls::RootCertStore::empty();
+                    for cert in &material.roots {
+                        store
+                            .add(cert.clone())
+                            .map_err(|e| ClientError::Tls(format!("the CA does not load: {e}")))?;
+                    }
+                    let store = Arc::new(store);
+                    let signatures = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                        Arc::clone(&store),
+                        Arc::clone(&provider),
+                    )
+                    .allow_unknown_revocation_status()
+                    .build()
+                    .map_err(|e| ClientError::Tls(e.to_string()))?;
                     Arc::new(verify::ChainOnly {
-                        signatures: verifier,
+                        signatures,
                         roots: store,
                         supported: provider.signature_verification_algorithms.all,
                     })
                 } else {
                     Arc::new(verify::Unverified {
-                        signatures: verifier,
+                        provider: Arc::clone(&provider),
                     })
-                });
+                };
+            let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| ClientError::Tls(e.to_string()))?
+                .dangerous()
+                .with_custom_certificate_verifier(verifier);
             let config = match (&material.chain, &material.key) {
                 (chain, Some(key)) if !chain.is_empty() => builder
                     .with_client_auth_cert(chain.clone(), key.clone_key())

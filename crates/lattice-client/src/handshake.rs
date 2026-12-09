@@ -250,3 +250,154 @@ pub fn auth_scram(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::scripted::Scripted;
+    use lattice_wire::crypto::base64_encode;
+
+    fn auth(step: u8, data: &str) -> Frame {
+        let mut map = TlvMap::new();
+        map.put(c::AUTH_STEP, vec![step]);
+        map.put_str(c::AUTH_DATA, data);
+        Frame::new(FrameType::Auth, map.encode())
+    }
+
+    /// A READY with the fields a session needs, bound to nobody.
+    fn ready() -> Frame {
+        let mut map = TlvMap::new();
+        map.put_u64(c::SESSION_ID, 7);
+        map.put(c::SESSION_SECRET, vec![9; 32]);
+        map.put(c::CREDIT, 64u32.to_le_bytes().to_vec());
+        Frame::new(FrameType::Ready, map.encode())
+    }
+
+    /// The server's first message extends whatever nonce the client sent.
+    fn server_first(client_first: &str) -> String {
+        let nonce = client_first.rsplit(",r=").next().unwrap_or("").to_string();
+        format!("r={nonce}server,s=c2FsdHNhbHQ=,i=4096")
+    }
+
+    /// What the client last sent, as (frame type, payload).
+    fn last_of(queue: &mut Scripted) -> Option<(FrameType, Vec<u8>)> {
+        let n = queue.sent.len();
+        (n > 0).then(|| {
+            let frame = &queue.sent[n - 1];
+            (frame.frame_type, frame.payload.clone())
+        })
+    }
+
+    /// Without the server's proof the exchange is not completed: a READY
+    /// that follows no server-final, or one that is not the server's.
+    #[test]
+    fn without_the_servers_proof_there_is_no_session() {
+        for proof in [None, Some("v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")] {
+            let state = std::cell::RefCell::new((proof, String::new()));
+            let mut wire = Scripted::with_hook(move |queue: &mut Scripted| {
+                let Some((frame_type, payload)) = last_of(queue) else {
+                    return;
+                };
+                if frame_type != FrameType::Auth {
+                    return;
+                }
+                let t = TlvMap::decode(&payload).expect("TLV");
+                let (proof, first) = &mut *state.borrow_mut();
+                match t.get(c::AUTH_STEP).and_then(|s| s.first()).copied() {
+                    Some(1) => {
+                        let sent = t.get_str(c::AUTH_DATA).unwrap_or("").to_string();
+                        first.clone_from(&server_first(&sent));
+                        queue.push(&auth(2, first));
+                    }
+                    Some(2) => {
+                        // The server answers the client's last message with
+                        // whatever proof it has — or none — and a READY.
+                        if let Some(proof) = proof {
+                            queue.push(&auth(3, proof));
+                        }
+                        queue.push(&ready());
+                    }
+                    _ => {}
+                }
+            });
+            let mut scram = Scram::new("alice", "pw", false).expect("the client");
+            let refused = auth_scram(
+                &mut wire,
+                &mut scram,
+                "scram_sha_256",
+                false,
+                64 * 1024,
+                Duration::from_secs(5),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("a session without the server's proof: {proof:?}"));
+            assert!(
+                matches!(refused, ClientError::ServerNotVerified),
+                "{refused}"
+            );
+        }
+    }
+
+    /// With the server's proof the exchange completes — the proof is made
+    /// from the same password the client holds.
+    #[test]
+    fn with_the_servers_proof_the_exchange_completes() {
+        use lattice_wire::crypto::{base64_decode, hmac_sha256, pbkdf2_hmac_sha256};
+        let state = std::cell::RefCell::new((String::new(), String::new(), String::new()));
+        let mut wire = Scripted::with_hook(move |queue: &mut Scripted| {
+            let Some((frame_type, payload)) = last_of(queue) else {
+                return;
+            };
+            let (bare, first, last) = &mut *state.borrow_mut();
+            if frame_type == FrameType::Auth {
+                {
+                    let t = TlvMap::decode(&payload).expect("TLV");
+                    match t.get(c::AUTH_STEP).and_then(|s| s.first()).copied() {
+                        Some(1) => {
+                            let sent = t.get_str(c::AUTH_DATA).unwrap_or("").to_string();
+                            *bare = sent.splitn(3, ',').nth(2).unwrap_or("").to_string();
+                            first.clone_from(&server_first(&sent));
+                            queue.push(&auth(2, first));
+                        }
+                        Some(2) => {
+                            *last = t
+                                .get_str(c::AUTH_DATA)
+                                .unwrap_or("")
+                                .split(",p=")
+                                .next()
+                                .unwrap_or("")
+                                .to_string();
+                            let salt = base64_decode("c2FsdHNhbHQ=").expect("the salt");
+                            let salted = pbkdf2_hmac_sha256(b"pw", &salt, 4096, 32);
+                            let server_key = hmac_sha256(&salted, b"Server Key");
+                            let auth_message = format!("{bare},{first},{last}");
+                            queue.push(&auth(
+                                3,
+                                &format!(
+                                    "v={}",
+                                    base64_encode(&hmac_sha256(
+                                        &server_key,
+                                        auth_message.as_bytes()
+                                    ))
+                                ),
+                            ));
+                            queue.push(&ready());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        let mut scram = Scram::new("alice", "pw", false).expect("the client");
+        let end = auth_scram(
+            &mut wire,
+            &mut scram,
+            "scram_sha_256",
+            false,
+            64 * 1024,
+            Duration::from_secs(5),
+        )
+        .expect("the exchange completes");
+        assert!(matches!(end, AuthEnd::Ready(_)));
+    }
+}

@@ -212,7 +212,7 @@ notes = [
 [set."latticedb.wpt11_client"]
 notes = [
   "**The same journal is shown for one workload:** two creates, two scalar sets, one action, a PING and a BYE, with the library leg acting as the grant-checked subject the wire legs authenticate as. Cursors, watches, transactions, appends and schema commands are not in the comparison (**T-514**'s remaining steps).",
-  "**The TLS leg is `verify_full` only.** `verify_ca` and `require` are built by the crate (a chain-only verifier and an unverified one, both checking the handshake's signatures) and no wire drives them; channel binding (`scram_sha_256_plus`) is written and not driven; RESUME and CANCEL are written and not driven.",
+  "**CANCEL is written and not driven** (it needs a request long enough to be cancelled); **a `poll` that keeps events and notices is not shown** — the one driven answers the host's PINGs and nothing else arrives. The three TLS states are each driven over a wire (`verify_full` refuses an address the certificate does not carry; `verify_ca` takes the chain alone and refuses a chain to another CA; `require` needs no CA), and so are RESUME by a token, a fresh session after `RESUME_EXPIRED`, and channel binding.",
   "**The library's reach is the kernel in this process**, as SPEC-02 §1's "library calls" says; the DEC-50 check is what separates it from a forked child, shown in `lattice-tx`'s `forked_child`.",
 ]
 

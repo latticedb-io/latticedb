@@ -28,3 +28,25 @@ pub fn send_frame(
 ) -> Result<(), ClientError> {
     t.send(&frame.encode(), budget)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::scripted::Scripted;
+    use lattice_wire::frame::FrameType;
+
+    /// A frame above the bound is refused before its payload is read.
+    #[test]
+    fn a_frame_above_the_bound_is_refused_before_its_payload_is_read() {
+        let mut wire = Scripted::default();
+        wire.push(&Frame::new(FrameType::Ping, vec![0; 100]));
+        let refused = read_frame(&mut wire, 64, Duration::from_secs(1)).expect_err("refused");
+        assert!(matches!(refused, ClientError::Frame(_)), "{refused}");
+        assert!(wire.sent.is_empty());
+
+        let mut wire = Scripted::default();
+        wire.push(&Frame::new(FrameType::Ping, vec![0; 64]));
+        let frame = read_frame(&mut wire, 64, Duration::from_secs(1)).expect("at the bound");
+        assert_eq!(frame.frame_type, FrameType::Ping);
+    }
+}

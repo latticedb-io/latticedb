@@ -17,11 +17,13 @@ and, where a contract decision is involved, its DEC.
   `verify_full`, `verify_ca` or `require`, AUTH, READY. A session sends typed
   requests (`CREATE_NODE`, `ATTR_SET`, `ACTION`), reads replies, renews its
   credit, answers the server's keepalive, keeps events and notices, pings,
-  says BYE, cancels. SCRAM checks the server's proof. Every error is a value;
-  no timeout, port or default is invented. WPT-1.1 in its full form: the same
-  workload through library calls, a Unix socket and TCP with TLS leaves the
-  same journal, the wire's two legs driven by this crate; the test harness's
-  SCRAM client is the crate's.
+  says BYE, cancels. SCRAM checks the server's proof. A session resumes by
+  its token. `verify_full`, `verify_ca` and `require` each verify what DEC-43
+  says. While nothing is asked, `poll` answers the host's keepalive. Every
+  error is a value; no timeout, port or default is invented. WPT-1.1 in its
+  full form: the same workload through library calls, a Unix socket and TCP
+  with TLS leaves the same journal, the wire's two legs driven by this crate;
+  the test harness's SCRAM client is the crate's.
 
 - **T-514, step 0: a database belongs to the process that opened it —
   DEC-50 (SPEC-03 §8).** The kernel records the identity of the process that

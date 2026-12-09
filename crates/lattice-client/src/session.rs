@@ -169,20 +169,31 @@ impl<T: Transport> Session<T> {
         }
     }
 
-    /// Read whatever arrives within `within` while nothing is asked: events
-    /// and notices are kept, a PING is answered, a reply is held for the
-    /// next `reply`. `Ok(false)`: nothing arrived.
-    pub fn poll(&mut self, within: Duration) -> Result<bool, ClientError> {
-        let saved = self.budget;
-        self.budget = within;
-        let taken = self.take();
-        self.budget = saved;
-        match taken {
-            Ok(Some(_)) => Ok(true),
-            Ok(None) => Ok(false),
-            // A short wait that ended is "nothing arrived", not a failure.
-            Err(ClientError::Idle { .. }) => Ok(false),
-            Err(e) => Err(e),
+    /// Read what arrives within `within` while nothing is asked: events and
+    /// notices are kept, a PING is answered, a reply is held for the next
+    /// `reply`. How many frames came is the answer — `0`: nothing arrived.
+    pub fn poll(&mut self, within: Duration) -> Result<usize, ClientError> {
+        let deadline = std::time::Instant::now() + within;
+        let mut handled = 0;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Ok(handled);
+            }
+            let saved = self.budget;
+            self.budget = left;
+            let taken = self.take();
+            self.budget = saved;
+            match taken {
+                Ok(None) => handled += 1,
+                Ok(Some(reply)) => {
+                    self.pending.push_back(reply);
+                    return Ok(handled);
+                }
+                // The short wait that ended is "nothing arrived".
+                Err(ClientError::Idle { .. }) => return Ok(handled),
+                Err(e) => return Err(e),
+            }
         }
     }
 

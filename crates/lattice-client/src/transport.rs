@@ -162,3 +162,106 @@ impl Transport for Stream {
         Ok(())
     }
 }
+
+#[cfg(test)]
+pub(crate) mod scripted {
+    //! A transport that is a script: what it receives is pushed ahead, what
+    //! is sent is kept, and a hook may answer a frame as it goes out.
+    use super::Transport;
+    use crate::error::ClientError;
+    use lattice_wire::frame::{Frame, HEADER_LEN};
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    pub struct Scripted {
+        incoming: VecDeque<u8>,
+        pub sent: Vec<Frame>,
+        last: Vec<u8>,
+    }
+
+    impl Scripted {
+        /// A copy with a hook: called after each frame the client sends.
+        pub fn with_hook(hook: impl FnMut(&mut Self) + 'static) -> Hooked<Self> {
+            Hooked {
+                inner: Self::default(),
+                hook: Box::new(hook),
+            }
+        }
+
+        pub fn push(&mut self, frame: &Frame) {
+            self.incoming.extend(frame.encode());
+        }
+    }
+
+    pub struct Hooked<T> {
+        pub inner: T,
+        hook: Box<dyn FnMut(&mut T)>,
+    }
+
+    impl Transport for Scripted {
+        fn send(&mut self, bytes: &[u8], _: Duration) -> Result<(), ClientError> {
+            self.feed_out(bytes)
+        }
+        fn receive_exact(&mut self, buf: &mut [u8], _: Duration) -> Result<(), ClientError> {
+            self.take_in(buf)
+        }
+        fn upgrade_tls(&mut self, _: &super::Tls, _: Duration) -> Result<(), ClientError> {
+            Err(ClientError::Unexpected {
+                wanted: "a stream that can be upgraded",
+                got: "a script".into(),
+            })
+        }
+    }
+
+    impl<T: Feed> Transport for Hooked<T> {
+        fn send(&mut self, bytes: &[u8], budget: Duration) -> Result<(), ClientError> {
+            self.inner.feed_out(bytes)?;
+            (self.hook)(&mut self.inner);
+            let _ = budget;
+            Ok(())
+        }
+        fn receive_exact(&mut self, buf: &mut [u8], budget: Duration) -> Result<(), ClientError> {
+            let _ = budget;
+            self.inner.take_in(buf)
+        }
+        fn upgrade_tls(&mut self, _: &super::Tls, _: Duration) -> Result<(), ClientError> {
+            Err(ClientError::Unexpected {
+                wanted: "a stream that can be upgraded",
+                got: "a script".into(),
+            })
+        }
+    }
+
+    /// What a scripted transport keeps.
+    pub trait Feed {
+        fn feed_out(&mut self, bytes: &[u8]) -> Result<(), ClientError>;
+        fn take_in(&mut self, buf: &mut [u8]) -> Result<(), ClientError>;
+    }
+
+    impl Feed for Scripted {
+        fn feed_out(&mut self, bytes: &[u8]) -> Result<(), ClientError> {
+            self.last.extend_from_slice(bytes);
+            while self.last.len() >= HEADER_LEN {
+                let len =
+                    u32::from_le_bytes([self.last[1], self.last[2], self.last[3], self.last[4]])
+                        as usize;
+                if self.last.len() < HEADER_LEN + len {
+                    return Ok(());
+                }
+                let payload = self.last[HEADER_LEN..HEADER_LEN + len].to_vec();
+                let frame = lattice_wire::frame::parse_frame(self.last[0], payload)?;
+                self.last.drain(..HEADER_LEN + len);
+                self.sent.push(frame);
+            }
+            Ok(())
+        }
+
+        fn take_in(&mut self, buf: &mut [u8]) -> Result<(), ClientError> {
+            for slot in buf.iter_mut() {
+                *slot = self.incoming.pop_front().ok_or(ClientError::Eof)?;
+            }
+            Ok(())
+        }
+    }
+}
