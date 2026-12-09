@@ -10,7 +10,9 @@
 
 ## Where we are
 
-- **START HERE: the next task is T-514** (the client library: the client half
+- **START HERE: the next task is T-524** (a fault close is graceful — ED-86 →
+  DEC-51, the owner's "3 - Approved" 2026-12-09; SPEC-02 §4, §12.51; nothing of it is
+  implemented: the listener change in the connection thread, three tests), then **T-514** (the client library: the client half
   **Its first step is DEC-50** (the owner's "B + D - approved!" on ED-85, 2026-12-09 —
   SPEC-03 §8): the Kernel's process check and the holder's pid in `LOCK`, with a
   test that forks for real; the decision is recorded, nothing of it is implemented.
