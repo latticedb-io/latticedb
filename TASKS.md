@@ -395,7 +395,7 @@ it (the crate may be created here with the parser as its first module). (3) Test
 setting; the round trip; every malformed string refused by name; a string with a password
 refused BY THE TOOL.
 
-**T-514 — `lattice-client`.** (1) ARCHITECTURE §3 gains the crate (the diagram line is
+**T-514 — `lattice-client`.** (0) DEC-50 (BACKLOG ED-85, the owner's "B + D - approved!" 2026-12-09): the Kernel remembers the process that opened it and refuses, by a typed error, in any other process; its pid is written into `LOCK` after the lock is taken and a refused open names it; a test forks for real and proves the child is refused and the parent's journal is unchanged. (1) ARCHITECTURE §3 gains the crate (the diagram line is
 there, marked T-514); the workspace's layout fence (`tests/tests/skeleton.rs`) lists it;
 the dependency fence (`async_free_kernel`) covers it. (2) Move the harness's generic
 half: `Conn`, `Session`, the reads, the SCRAM client, RESUME, STARTTLS — every `expect`

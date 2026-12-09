@@ -11,6 +11,9 @@
 ## Where we are
 
 - **START HERE: the next task is T-514** (the client library: the client half
+  **Its first step is DEC-50** (the owner's "B + D - approved!" on ED-85, 2026-12-09 —
+  SPEC-03 §8): the Kernel's process check and the holder's pid in `LOCK`, with a
+  test that forks for real; the decision is recorded, nothing of it is implemented.
   of the wire moved into `lattice-client`, opened by T-513 with the connection
   string), after the rule-10 re-read its row asks for. The plan is TASKS.md
   §"The client/server plan (2026-12-08)": T-521 ✓ → T-517 ✓ → **T-513 ✓

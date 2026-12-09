@@ -487,6 +487,20 @@ checkpoint makes a stream seek again.
   guessed** — the prefix is then all there is for the machine-local facts (ED-15,
   ED-16).
 
+**The writer lock and the process — DEC-50 (SPEC-03 §8).**
+
+- **[S]** A database belongs to the process that opened it. A process that
+  embeds LatticeDB does not fork while a database is open.
+- **[S]** The kernel records its process's identity at open (the pid and that
+  process's start time) and refuses, with an error of its own type naming both
+  processes, to read or write from any other process. A forked child inherits
+  neither the right to write nor a way to the journal.
+- **[S]** After the lock is taken the kernel writes its pid into `LOCK`; a
+  refused open says which process last took it.
+- **[S]** A forked child keeps its copy of the lock descriptor until it execs
+  or exits: while such a child lives, the parent's reopen after a close is
+  refused. There is no bounded wait before refusing (no tunable before a need).
+
 ## 8a. The wire session — the listener (T-319) [S]
 
 - **[S] The layout** (SPEC-02 §12.49 — DEC-49, the owner's D1–D8;

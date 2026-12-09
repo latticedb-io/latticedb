@@ -210,7 +210,12 @@ directory and never directly in `/tmp`.
 database:** the kernel holds an exclusive advisory lock on `<db_dir>/LOCK` from open to
 close — two writers on one journal would interleave frames with duplicate LSNs, which
 recovery must refuse rather than heal (SPEC-03 §8) — so a second open of the same
-database fails instead.
+database fails instead. **A database belongs to the process that opened it**
+(SPEC-03 §8, DEC-50): a forked child inherits neither the right to write nor a
+way to the journal — the kernel refuses, from any other process, by a check of
+the process identity it recorded at open — and the lock names the process that
+last took it. A process that embeds LatticeDB does not fork while a database
+is open; the product's own processes fork nothing while one is.
 
 ## 5. Data flow
 
