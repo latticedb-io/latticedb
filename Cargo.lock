@@ -831,8 +831,10 @@ dependencies = [
 name = "lattice-client"
 version = "0.1.0-alpha.2"
 dependencies = [
+ "arrow",
  "getrandom 0.4.3",
  "lattice-core",
+ "lattice-schema",
  "lattice-wire",
  "rustls",
  "rustls-pemfile",

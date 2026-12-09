@@ -2567,7 +2567,12 @@ fn session_body(
                     _ => None,
                 };
                 match kernel_txn(&line.db, line.session, begin) {
-                    Ok(t) => Frame::new(FrameType::Ack, t.encode()),
+                    // Every reply echoes its request's id (§2, §12.19 (5)):
+                    // a client that pipelined pairs the ACK by it.
+                    Ok(mut t) => {
+                        t.put_u64(REQUEST_ID, request_id);
+                        Frame::new(FrameType::Ack, t.encode())
+                    }
                     Err(e) => Frame::new(FrameType::Error, error_from(request_id, &e)),
                 }
             }

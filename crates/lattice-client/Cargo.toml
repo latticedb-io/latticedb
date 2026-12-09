@@ -6,7 +6,9 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+arrow = { version = "60.2.0", default-features = false, features = ["ipc"] }
 lattice-core = { path = "../lattice-core" }
+lattice-schema = { path = "../lattice-schema" }
 lattice-wire = { path = "../lattice-wire" }
 getrandom = "0.4"
 rustls = { version = "0.23", default-features = false, features = [

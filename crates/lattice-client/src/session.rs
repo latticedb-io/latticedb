@@ -187,6 +187,11 @@ impl<T: Transport> Session<T> {
         request.send_with(self)
     }
 
+    /// A typed read ([`crate::Read`]) and its answer, decoded.
+    pub fn read(&mut self, read: crate::read::Read) -> Result<crate::read::Answer, ClientError> {
+        read.send_with(self)
+    }
+
     /// A request and its reply.
     pub fn request(
         &mut self,

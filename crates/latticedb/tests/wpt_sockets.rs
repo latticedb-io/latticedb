@@ -354,6 +354,14 @@ fn wpt_5_2_the_middle_command_invalid_applies_none_of_the_three() {
     s.conn().write(&bytes);
     let begin = s.conn().recv().expect("BEGIN");
     assert_eq!(begin.frame_type, FrameType::Ack, "{}", describe(&begin));
+    // WPT-2.3: the ACK of a transaction frame echoes its request's id like
+    // every reply (SPEC-02 §2, §12.19) — a pipelined client pairs by it.
+    assert_eq!(
+        decode(&begin).get_u64(REQUEST_ID),
+        Some(ids[0]),
+        "{}",
+        describe(&begin)
+    );
     let first = s.conn().recv().expect("command 1");
     assert_eq!(first.frame_type, FrameType::Ack, "{}", describe(&first));
     let task = node_of(&first);
@@ -379,15 +387,23 @@ fn wpt_5_2_the_middle_command_invalid_applies_none_of_the_three() {
     let (code, _, detail) = error_of(&commit);
     assert_eq!(code, codes::NO_OPEN_TXN, "{detail}");
     assert!(detail.contains("nothing was committed"), "{detail}");
+    assert_eq!(decode(&commit).get_u64(REQUEST_ID), Some(ids[4]));
 
-    // The session continues: a new txn commits as usual.
-    assert_eq!(
-        s.request(FrameType::TxnBegin, TlvMap::new()).frame_type,
-        FrameType::Ack
-    );
+    // The session continues: a new txn commits as usual — each reply
+    // paired with its own request.
+    let id = s.send(FrameType::TxnBegin, TlvMap::new());
+    let begun = s.reply_of();
+    assert_eq!(begun.frame_type, FrameType::Ack);
+    assert_eq!(decode(&begun).get_u64(REQUEST_ID), Some(id));
     let later = node_of(&s.create("project", None));
-    let commit = decode(&s.request(FrameType::TxnCommit, TlvMap::new()));
+    let id = s.send(FrameType::TxnCommit, TlvMap::new());
+    let commit = decode(&s.reply_of());
     assert!(commit.get_u64(FIRST_LSN).is_some());
+    assert_eq!(
+        commit.get_u64(REQUEST_ID),
+        Some(id),
+        "the commit's ACK echoes its id"
+    );
     s.bye();
 
     let kernel = handle.shutdown().expect("kernel back");

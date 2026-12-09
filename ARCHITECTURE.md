@@ -119,11 +119,12 @@ latticedb/                    (github.com/latticedb-io/latticedb)
 │   ├── lattice-client/      the CLIENT of the wire: connect, handshake, STARTTLS,
 │   │                         authentication, credit, typed requests and replies, the
 │   │                         connection string.  (2026-12-08; opened by T-513 with the connection
-    │                         string, `connect` — SPEC-02 §12.43; T-514: the transport, the frames,
-    │                         SCRAM with the server's proof checked, the handshake, the session,
-    │                         typed requests — blocking, every call bounded by a budget the caller
-    │                         gives. The test harness's SCRAM client is this crate's.)
-│   │                                                              depends: wire, tx
+│   │                         string, `connect` — SPEC-02 §12.43; T-514: the transport, the frames,
+│   │                         SCRAM with the server's proof checked, the handshake, the session,
+│   │                         typed requests and typed reads — blocking, every call bounded by a
+│   │                         budget the caller gives. The test harness speaks on this crate: its
+│   │                         handshake, SCRAM, RESUME, STARTTLS and every session.)
+│   │                                                              depends: core, schema, wire
 │   └── latticedb/            the Host binary: assembly + config.  depends: all
 ├── cli/                      latticedb-cli
 ├── fuzz/                     determinism oracle + replay fuzz (M5, seeded in M2; the

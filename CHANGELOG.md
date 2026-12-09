@@ -15,14 +15,21 @@ and, where a contract decision is involved, its DEC.
   peer, a password by SCRAM-SHA-256, or a certificate) and an options value,
   and returns a session: connect over a Unix socket or TCP, STARTTLS under
   `verify_full`, `verify_ca` or `require`, AUTH, READY. A session sends typed
-  requests (`CREATE_NODE`, `ATTR_SET`, `ACTION`), reads replies, renews its
+  requests — every write class of §7: `CREATE_NODE` with its first cells,
+  `DELETE_NODE`, `LINK` with a GUARD's parameters, `UNLINK`, `ATTR_SET`,
+  `ROW_APPEND`, `CELLS_APPEND`, `ACTION`, `GRANT`, `REVOKE`, `SCHEMA_TXN`,
+  and a transaction's three frames — and reads an ACK by its fields; it asks
+  the typed reads `SNAPSHOT` (its three Arrow batches and the epoch) and
+  `NODE_READ` (the scalars and a preview of every vector). It renews its
   credit, answers the server's keepalive, keeps events and notices, pings,
   says BYE, cancels. SCRAM checks the server's proof. A session resumes by
   its token. `verify_full`, `verify_ca` and `require` each verify what DEC-43
   says. While nothing is asked, `poll` answers the host's keepalive. Every
   error is a value; no timeout, port or default is invented. WPT-1.1 in its
   full form: the same workload through library calls, a Unix socket and TCP
-  with TLS leaves the same journal, the wire's two legs driven by this crate.
+  with TLS leaves the same journal — every command class in it, twenty-two
+  units — and reads the same node and the same snapshot back, the wire's two
+  legs driven by this crate.
   A caller that sits beside a session reads a refusal as the frame it came
   as (`reply_frame`), asks whether a reply is waiting (`reply_waiting`),
   reaches the session's wire (`transport`) and sets the credit by hand
@@ -445,6 +452,13 @@ and, where a contract decision is involved, its DEC.
   profile, its log at `/var/log/latticedb/latticedb.log`.
 
 ### Fixed
+
+- **T-514: the ACK of a transaction frame echoes the request's id (SPEC-02 §2,
+  §12.19).** `TXN_BEGIN`, `TXN_COMMIT` and `TXN_ROLLBACK` were answered with
+  an ACK that carried no `request_id` — an empty payload, or two LSNs — so a
+  client that pipelined could not pair the reply with its request; every
+  other ACK echoed it. Found by the client library, which reads the id of
+  every ACK (BACKLOG ED-88).
 
 - **T-524: a fault close is graceful — DEC-51 (SPEC-02 §4).** After an ERROR
   that ends a session the listener half-closes its writing side (`close_notify`

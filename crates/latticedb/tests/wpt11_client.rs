@@ -11,9 +11,7 @@ mod common;
 include!("support/harness.rs");
 
 use lattice_client::connect::parse as connection;
-use lattice_client::{Credentials, Options, Request, Stream};
-use lattice_tx::Subject;
-use lattice_validate::RequiredScope;
+use lattice_client::{Credentials, Options};
 
 /// What the journal holds: per unit, each record's LSN and kind.
 fn shape(dir: &std::path::Path) -> Vec<Vec<(u64, String)>> {
@@ -43,7 +41,8 @@ fn shape(dir: &std::path::Path) -> Vec<Vec<(u64, String)>> {
 fn client_options() -> Options {
     Options {
         capabilities: lattice_wire::handshake::Capabilities::WATCH
-            | lattice_wire::handshake::Capabilities::PIPELINE,
+            | lattice_wire::handshake::Capabilities::PIPELINE
+            | lattice_wire::handshake::Capabilities::ARROW,
         client_max_frame: 64 * 1024,
         budget: Duration::from_secs(10),
         resume: None,
@@ -60,139 +59,689 @@ fn password<'a>(user: &'a str, password: &'a str) -> Credentials<'a> {
     }
 }
 
-/// The workload over the wire, by `lattice-client`.
-fn by_wire(mut session: lattice_client::Session<Stream>) {
-    let root =
-        Request::create_node(&mut session, "pm", "project", None).expect("the first project");
-    session
-        .call(Request::AttrSet {
-            node: root,
-            attr: "title".into(),
-            value: Value::str("one").expect("title"),
-        })
-        .expect("the first title");
-    let child =
-        Request::create_node(&mut session, "pm", "task", Some(root)).expect("the task under it");
-    session
-        .call(Request::AttrSet {
-            node: child,
-            attr: "title".into(),
-            value: Value::str("two").expect("title"),
-        })
-        .expect("the second title");
-    session
-        .call(Request::Action {
-            node: root,
-            transition: "start".into(),
-            actor: "human".into(),
-        })
-        .expect("the action");
-    assert_eq!(
-        session.ping().expect("a PING answered"),
-        6,
-        "the nonce comes back"
-    );
-    session.bye().expect("BYE");
-}
+/// The one workload WPT-1.1 runs at every reach distance, and what it
+/// reads back. Every class §7 is in it: a create with a parent, the two
+/// appends, an edge of two kinds (a GUARD's parameters with it), two
+/// actions, a transaction that commits and one that fails, a grant and its
+/// revoke, a schema txn, a delete and an unlink; then a node's detail and
+/// a snapshot, read back typed (§8). The nodes take the ids 0, 1, 2, 3 in
+/// this order on every distance.
+mod workload {
+    use super::*;
+    use arrow::array::types::{Float64Type, Int64Type, UInt32Type, UInt64Type};
+    use arrow::array::{Array, AsArray};
+    use arrow::datatypes::DataType;
+    use arrow::record_batch::RecordBatch;
+    use lattice_client::read::{NodeRead, Scope, Snapshot};
+    use lattice_client::request::{Ack, Actor, Guard, Request, Row, Target, Txn, ack_of};
+    use lattice_client::{Read, Stream};
+    use lattice_core::ids::NodeId;
+    use lattice_engine::algebra::GuardParams;
+    use lattice_engine::dispatch::kinds;
+    use lattice_schema::entities::{Grant, GrantTarget};
+    use lattice_tx::read::{GraphView, NodeView, Read as ReadOp, ReadReply};
+    use lattice_tx::{Command, Reply, Row as KernelRow};
+    use lattice_validate::RequiredScope;
 
-/// The same workload through library calls.
-fn by_library(fx: &Fixture) {
-    let mut kernel = opened(fx);
-    // The same subject the wire's legs authenticate as, checked against the
-    // catalog's grants as every wire session is (SPEC-02 §12.18): the
-    // authorization of each command is journaled on both sides.
-    let who = Subject::scoped(
-        "alice",
-        vec![
-            RequiredScope::ReadSubtree,
-            RequiredScope::WriteStructure,
-            RequiredScope::WriteAttribute,
-            RequiredScope::InvokeAction,
-            RequiredScope::Administer,
-        ],
+    /// The node whose detail every distance reads.
+    /// A session the crate opened.
+    type Client = lattice_client::Session<Stream>;
+
+    const TASK: u32 = 1;
+
+    fn string(text: &str) -> Value {
+        Value::str(text).expect("a string")
+    }
+
+    /// The subject every distance acts as: `alice`, checked against the
+    /// catalog's grants as every wire session is (SPEC-02 §12.18) — the
+    /// authorization of each command is journaled on both sides.
+    fn alice() -> lattice_tx::Subject {
+        lattice_tx::Subject::scoped(
+            "alice",
+            vec![
+                RequiredScope::ReadSubtree,
+                RequiredScope::WriteStructure,
+                RequiredScope::WriteAttribute,
+                RequiredScope::InvokeAction,
+                RequiredScope::Administer,
+            ],
+        )
+    }
+
+    /// The schema txn's one op: a graph.
+    fn schema_step() -> Vec<SchemaOp> {
+        vec![SchemaOp::CreateGraph(GraphSchema {
+            key: key("docs"),
+            display_name: "Documents".into(),
+            created_at_us: 0,
+        })]
+    }
+
+    fn create(session: &mut Client, node_type: &str, parent: Option<u32>) -> u32 {
+        Request::create_node(session, "pm", node_type, parent)
+            .unwrap_or_else(|e| panic!("create a {node_type}: {e}"))
+    }
+
+    fn set(session: &mut Client, node: u32, attr: &str, value: Value) {
+        Request::AttrSet {
+            node,
+            attr: attr.into(),
+            value,
+        }
+        .send_with(session)
+        .unwrap_or_else(|e| panic!("set {attr} on node {node}: {e}"));
+    }
+
+    fn append_cells(session: &mut Client, node: u32, attr: &str, cells: &[(u64, Value)]) {
+        Request::CellsAppend {
+            node,
+            attr: attr.into(),
+            cells: cells.to_vec(),
+        }
+        .send_with(session)
+        .unwrap_or_else(|e| panic!("append to {attr}: {e}"));
+    }
+
+    fn append_rows(session: &mut Client, node: u32) {
+        let row = |k_skip: u32, log: i64, reading: f64| Row {
+            k_skip,
+            cells: vec![
+                ("log".into(), Value::I64(log)),
+                ("reading".into(), Value::F64(reading)),
+            ],
+        };
+        Request::RowAppend {
+            node,
+            table_set: "task_table".into(),
+            rows: vec![row(0, 200, 0.5), row(3, 201, 1.5)],
+        }
+        .send_with(session)
+        .unwrap_or_else(|e| panic!("append rows to node {node}: {e}"));
+    }
+
+    fn link(session: &mut Client, src: u32, dst: u32, kind: u8, guard: Option<Guard>) -> u64 {
+        let reply = Request::Link {
+            src,
+            dst,
+            kind,
+            aux: 0,
+            guard,
+        }
+        .send_with(session)
+        .unwrap_or_else(|e| panic!("link {src} -> {dst}: {e}"));
+        ack_of(&reply).expect("an ACK").edge.expect("the edge's id")
+    }
+
+    fn action(session: &mut Client, node: u32, transition: &str) -> Option<String> {
+        let reply = Request::Action {
+            node,
+            transition: transition.into(),
+            actor: Actor::Human,
+        }
+        .send_with(session)
+        .unwrap_or_else(|e| panic!("action {transition} on node {node}: {e}"));
+        ack_of(&reply).expect("an ACK").state
+    }
+
+    fn txn(session: &mut Client, step: Txn) -> Ack {
+        let reply = Request::Txn(step)
+            .send_with(session)
+            .unwrap_or_else(|e| panic!("txn {step:?}: {e}"));
+        ack_of(&reply).expect("an ACK")
+    }
+
+    fn the_guard() -> Guard {
+        Guard {
+            sigma: "failed".into(),
+            tau: "auto_done".into(),
+            lag_ms: Some(100),
+            predicate: None,
+        }
+    }
+
+    /// The workload over the wire, by `lattice-client`; what it read back
+    /// is the answer. The session is left open for its BYE.
+    pub fn by_wire(session: &mut Client) -> Facts {
+        let root = create(session, "project", None);
+        let task = create(session, "task", Some(root));
+        let second = create(session, "task", Some(root));
+        let spare = create(session, "subtask", Some(task));
+        set(session, task, "title", string("first"));
+        set(session, task, "amount", Value::I64(12));
+        append_cells(
+            session,
+            task,
+            "log",
+            &[(0, Value::I64(100)), (1, Value::I64(101))],
+        );
+        append_rows(session, second);
+        let edge = link(session, second, task, kinds::AND, None);
+        link(session, root, task, kinds::GUARD, Some(the_guard()));
+        assert_eq!(
+            action(session, task, "start").as_deref(),
+            Some("running"),
+            "the first action"
+        );
+
+        // A transaction that commits: one unit, a range of LSNs.
+        txn(session, Txn::Begin);
+        set(session, root, "title", string("root"));
+        append_cells(session, task, "log", &[(2, Value::I64(102))]);
+        let committed = txn(session, Txn::Commit);
+        assert!(
+            committed.lsns.is_some_and(|(first, last)| first < last),
+            "one unit of several records: {committed:?}"
+        );
+
+        // A transaction that fails: nothing of it is applied, and nothing
+        // runs behind the failure as auto-commit (SPEC-02 §12.30).
+        txn(session, Txn::Begin);
+        let refused = Request::DeleteNode {
+            node: root,
+            cascade: false,
+        }
+        .send_with(session)
+        .expect_err("a parent with children is not deleted");
+        assert!(refused.is_refused(codes::HAS_DEPENDENTS), "{refused}");
+        let refused = Request::AttrSet {
+            node: task,
+            attr: "title".into(),
+            value: string("behind the failure"),
+        }
+        .send_with(session)
+        .expect_err("nothing runs behind a failure");
+        assert!(refused.is_refused(codes::NO_OPEN_TXN), "{refused}");
+        txn(session, Txn::Rollback);
+
+        // A grant, and its revoke.
+        Request::Grant {
+            role: "writer".into(),
+            subject: "bob".into(),
+            target: Target::Database,
+        }
+        .send_with(session)
+        .unwrap_or_else(|e| panic!("the grant: {e}"));
+        Request::Revoke {
+            role: "writer".into(),
+            subject: "bob".into(),
+            target: Target::Database,
+        }
+        .send_with(session)
+        .unwrap_or_else(|e| panic!("the revoke: {e}"));
+
+        // A schema txn: one schema epoch.
+        let reply = Request::SchemaTxn { ops: schema_step() }
+            .send_with(session)
+            .unwrap_or_else(|e| panic!("the schema txn: {e}"));
+        assert!(
+            ack_of(&reply).expect("an ACK").schema_epoch.is_some(),
+            "the ACK carries the epoch it brought"
+        );
+
+        // A node deleted — it has no dependents — and an edge unlinked.
+        Request::DeleteNode {
+            node: spare,
+            cascade: false,
+        }
+        .send_with(session)
+        .unwrap_or_else(|e| panic!("the spare is deleted: {e}"));
+        Request::Unlink { edge }
+            .send_with(session)
+            .unwrap_or_else(|e| panic!("the edge is unlinked: {e}"));
+
+        set(session, task, "amount", Value::I64(20));
+        assert_eq!(
+            action(session, task, "complete").as_deref(),
+            Some("done"),
+            "the second action"
+        );
+
+        read_by_wire(session)
+    }
+
+    /// One vector of a node, as every distance tells it.
+    type VectorFacts = (
+        String,
+        u64,
+        Option<u64>,
+        Option<u64>,
+        Vec<(u64, Value)>,
+        Vec<(u64, Value)>,
     );
-    let create = |kernel: &mut Kernel, parent| match kernel
-        .execute(
-            0,
-            &who,
+
+    /// One node of a snapshot: `(node, graph, type, parent, state)`.
+    type NodeRow = (u32, String, Option<String>, Option<u32>, Option<String>);
+
+    /// One node as every distance tells it.
+    #[derive(Debug, PartialEq)]
+    pub struct NodeFacts {
+        node: u32,
+        graph: Option<String>,
+        type_key: Option<String>,
+        state: Option<String>,
+        parent: Option<u32>,
+        scalars: Vec<(String, Value)>,
+        /// `(attr, count, first_k, last_k, head, tail)`.
+        vectors: Vec<VectorFacts>,
+    }
+
+    impl From<NodeRead> for NodeFacts {
+        fn from(read: NodeRead) -> Self {
+            Self {
+                node: read.node,
+                graph: read.graph,
+                type_key: read.type_key,
+                state: read.state,
+                parent: read.parent,
+                scalars: read.scalars,
+                vectors: read
+                    .vectors
+                    .into_iter()
+                    .map(|v| (v.attr, v.count, v.first_k, v.last_k, v.head, v.tail))
+                    .collect(),
+            }
+        }
+    }
+
+    fn node_view(view: &NodeView) -> NodeFacts {
+        NodeFacts {
+            node: view.node.node,
+            graph: view.graph.as_ref().map(|k| k.to_string()),
+            type_key: view.node.type_key.as_ref().map(|k| k.to_string()),
+            state: view.node.state_key.as_ref().map(|k| k.to_string()),
+            parent: view.node.parent,
+            scalars: view
+                .scalars
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+            vectors: view
+                .vectors
+                .iter()
+                .map(|v| {
+                    (
+                        v.attr.to_string(),
+                        v.count,
+                        v.first_k,
+                        v.last_k,
+                        v.head.clone(),
+                        v.tail.clone(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// A snapshot as every distance tells it.
+    #[derive(Debug, PartialEq)]
+    pub struct SnapshotFacts {
+        epoch: u64,
+        /// `(node, graph, type, parent, state)`.
+        nodes: Vec<NodeRow>,
+        /// `(edge, src, dst, kind, aux)`.
+        edges: Vec<(u64, u32, u32, String, u32)>,
+        /// `(node, attr, value)`: the cells at `k = 0`, sorted.
+        scalars: Vec<(u32, String, String)>,
+    }
+
+    /// What the distances read back.
+    #[derive(Debug, PartialEq)]
+    pub struct Facts {
+        node: NodeFacts,
+        snapshot: SnapshotFacts,
+    }
+
+    /// A cell's text, the same from a value and from an Arrow column.
+    fn text(value: &Value) -> String {
+        match value {
+            Value::I64(v) => v.to_string(),
+            Value::F64(v) => v.to_string(),
+            Value::Str(s) => s.to_string(),
+            other => panic!("the workload writes i64, f64 and string cells: {other:?}"),
+        }
+    }
+
+    fn view_facts(view: &GraphView) -> SnapshotFacts {
+        let mut scalars: Vec<(u32, String, String)> = view
+            .scalars
+            .iter()
+            .map(|cell| {
+                (
+                    cell.node,
+                    view.attributes[&cell.attr].0.to_string(),
+                    text(&cell.value),
+                )
+            })
+            .collect();
+        scalars.sort();
+        SnapshotFacts {
+            epoch: view.epoch,
+            nodes: view
+                .nodes
+                .iter()
+                .map(|n| {
+                    (
+                        n.node,
+                        view.graphs[&n.graph].to_string(),
+                        n.type_key.as_ref().map(|k| k.to_string()),
+                        n.parent,
+                        n.state_key.as_ref().map(|k| k.to_string()),
+                    )
+                })
+                .collect(),
+            edges: view
+                .edges
+                .iter()
+                .map(|e| {
+                    (
+                        e.edge_id,
+                        e.src,
+                        e.dst,
+                        lattice_wire::arrow::edge_kind_name(e.kind)
+                            .expect("a registered kind")
+                            .to_string(),
+                        e.aux,
+                    )
+                })
+                .collect(),
+            scalars,
+        }
+    }
+
+    fn snapshot_facts(snapshot: &Snapshot) -> SnapshotFacts {
+        let u32_at = |batch: &RecordBatch, column: usize, row: usize| {
+            batch.column(column).as_primitive::<UInt32Type>().value(row)
+        };
+        let text_at = |batch: &RecordBatch, column: usize, row: usize| -> Option<String> {
+            let array = batch.column(column);
+            if array.is_null(row) {
+                return None;
+            }
+            Some(match array.data_type() {
+                DataType::Utf8 => array.as_string::<i32>().value(row).to_string(),
+                DataType::Int64 => array.as_primitive::<Int64Type>().value(row).to_string(),
+                DataType::Float64 => array.as_primitive::<Float64Type>().value(row).to_string(),
+                other => panic!("the workload's columns are strings, i64 and f64: {other:?}"),
+            })
+        };
+        let (nodes, edges, scalars) = (&snapshot.nodes, &snapshot.edges, &snapshot.scalars);
+        let mut cells = Vec::new();
+        for row in 0..scalars.num_rows() {
+            for column in 1..scalars.num_columns() {
+                if let Some(text) = text_at(scalars, column, row) {
+                    cells.push((
+                        u32_at(scalars, 0, row),
+                        scalars.schema().field(column).name().clone(),
+                        text,
+                    ));
+                }
+            }
+        }
+        cells.sort();
+        SnapshotFacts {
+            epoch: snapshot.epoch,
+            nodes: (0..nodes.num_rows())
+                .map(|row| {
+                    (
+                        u32_at(nodes, 0, row),
+                        text_at(nodes, 1, row).expect("a graph"),
+                        text_at(nodes, 2, row),
+                        if nodes.column(4).is_null(row) {
+                            None
+                        } else {
+                            Some(u32_at(nodes, 4, row))
+                        },
+                        text_at(nodes, 3, row),
+                    )
+                })
+                .collect(),
+            edges: (0..edges.num_rows())
+                .map(|row| {
+                    (
+                        edges.column(0).as_primitive::<UInt64Type>().value(row),
+                        u32_at(edges, 1, row),
+                        u32_at(edges, 2, row),
+                        text_at(edges, 3, row).expect("a kind"),
+                        u32_at(edges, 4, row),
+                    )
+                })
+                .collect(),
+            scalars: cells,
+        }
+    }
+
+    /// What a wire session reads back: the task's detail, and a snapshot.
+    pub fn read_by_wire(session: &mut Client) -> Facts {
+        let node = Read::node(session, TASK).expect("the task's detail").into();
+        let snapshot = Read::snapshot(session, Scope::All, None).expect("the snapshot");
+        Facts {
+            node,
+            snapshot: snapshot_facts(&snapshot),
+        }
+    }
+
+    /// The workload through library calls; what it read back is the answer.
+    pub fn by_library(fx: &Fixture) -> Facts {
+        let mut kernel = opened(fx);
+        let who = alice();
+        let run = |kernel: &mut Kernel, command: &Command| -> Reply {
+            kernel
+                .execute(0, &who, command)
+                .unwrap_or_else(|e| panic!("{command:?}: {e:?}"))
+        };
+        let create = |kernel: &mut Kernel, node_type: &str, parent: Option<u32>| match run(
+            kernel,
             &Command::CreateNode {
                 graph: key("pm"),
-                node_type: key("project"),
-                parent,
+                node_type: key(node_type),
+                parent: parent.map(NodeId),
                 attrs: Vec::new(),
             },
-        )
-        .expect("create")
-    {
-        lattice_tx::Reply::Created(id) => id,
-        other => panic!("expected Created, got {other:?}"),
-    };
-    let root = create(&mut kernel, None);
-    kernel
-        .execute(
-            0,
-            &who,
-            &Command::AttrSet {
-                node: root,
-                attr: key("title"),
-                value: Value::str("one").expect("title"),
-            },
-        )
-        .expect("the first title");
-    let child = match kernel
-        .execute(
-            0,
-            &who,
-            &Command::CreateNode {
-                graph: key("pm"),
-                node_type: key("task"),
-                parent: Some(root),
-                attrs: Vec::new(),
-            },
-        )
-        .expect("create")
-    {
-        lattice_tx::Reply::Created(id) => id,
-        other => panic!("expected Created, got {other:?}"),
-    };
-    kernel
-        .execute(
-            0,
-            &who,
-            &Command::AttrSet {
-                node: child,
-                attr: key("title"),
-                value: Value::str("two").expect("title"),
-            },
-        )
-        .expect("the second title");
-    kernel
-        .execute(
-            0,
-            &who,
+        ) {
+            Reply::Created(node) => node.0,
+            other => panic!("expected Created, got {other:?}"),
+        };
+        let set = |kernel: &mut Kernel, node: u32, attr: &str, value: Value| {
+            run(
+                kernel,
+                &Command::AttrSet {
+                    node: NodeId(node),
+                    attr: key(attr),
+                    value,
+                },
+            );
+        };
+        let append_cells = |kernel: &mut Kernel, node: u32, cells: Vec<(u64, Value)>| {
+            run(
+                kernel,
+                &Command::CellsAppend {
+                    node: NodeId(node),
+                    attr: key("log"),
+                    cells,
+                },
+            );
+        };
+        let link =
+            |kernel: &mut Kernel, src: u32, dst: u32, kind: u8, guard: Option<GuardParams>| {
+                match run(
+                    kernel,
+                    &Command::Link {
+                        src: NodeId(src),
+                        dst: NodeId(dst),
+                        kind,
+                        aux: 0,
+                        guard,
+                    },
+                ) {
+                    Reply::Edge(edge) => edge,
+                    other => panic!("expected Edge, got {other:?}"),
+                }
+            };
+        let action = |kernel: &mut Kernel, node: u32, transition: &str| match run(
+            kernel,
             &Command::Action {
-                node: root,
-                transition: key("start"),
+                node: NodeId(node),
+                transition: key(transition),
                 actor: ActorClass::Human,
                 payload: None,
             },
-        )
-        .expect("the action");
-    kernel.close().expect("close");
+        ) {
+            Reply::Action { to, .. } => to.as_str().to_string(),
+            other => panic!("expected Action, got {other:?}"),
+        };
+
+        let root = create(&mut kernel, "project", None);
+        let task = create(&mut kernel, "task", Some(root));
+        let second = create(&mut kernel, "task", Some(root));
+        let spare = create(&mut kernel, "subtask", Some(task));
+        set(&mut kernel, task, "title", string("first"));
+        set(&mut kernel, task, "amount", Value::I64(12));
+        append_cells(
+            &mut kernel,
+            task,
+            vec![(0, Value::I64(100)), (1, Value::I64(101))],
+        );
+        run(
+            &mut kernel,
+            &Command::RowAppend {
+                node: NodeId(second),
+                set: key("task_table"),
+                rows: vec![
+                    KernelRow {
+                        k_skip: 0,
+                        cells: vec![
+                            (key("log"), Value::I64(200)),
+                            (key("reading"), Value::F64(0.5)),
+                        ],
+                    },
+                    KernelRow {
+                        k_skip: 3,
+                        cells: vec![
+                            (key("log"), Value::I64(201)),
+                            (key("reading"), Value::F64(1.5)),
+                        ],
+                    },
+                ],
+            },
+        );
+        let edge = link(&mut kernel, second, task, kinds::AND, None);
+        link(
+            &mut kernel,
+            root,
+            task,
+            kinds::GUARD,
+            Some(GuardParams {
+                sigma: key("failed"),
+                tau: key("auto_done"),
+                lag_ms: Some(100),
+                predicate: None,
+            }),
+        );
+        assert_eq!(action(&mut kernel, task, "start"), "running");
+
+        kernel.begin_txn(0).expect("begin");
+        set(&mut kernel, root, "title", string("root"));
+        append_cells(&mut kernel, task, vec![(2, Value::I64(102))]);
+        let lsns = kernel.commit_txn(0).expect("commit");
+        assert!(lsns.first < lsns.last, "one unit of several records");
+
+        kernel.begin_txn(0).expect("begin");
+        let refused = kernel
+            .execute(
+                0,
+                &who,
+                &Command::DeleteNode {
+                    node: NodeId(root),
+                    cascade: false,
+                },
+            )
+            .expect_err("a parent with children is not deleted");
+        assert_eq!(refused.code, codes::HAS_DEPENDENTS, "{refused:?}");
+        // Nothing ends the txn here: through library calls the kernel
+        // already ended it at the failure (WPT-5.2) — a rollback is refused
+        // `NO_OPEN_TXN`, and the next command would run as auto-commit.
+        // Over the wire the rollback is acknowledged and the next write is
+        // refused until then (SQ-81, open).
+        assert!(!kernel.in_txn(0), "the kernel ended the txn at the failure");
+
+        run(
+            &mut kernel,
+            &Command::Grant {
+                grant: Grant {
+                    role: key("writer"),
+                    subject: "bob".into(),
+                    target: GrantTarget::Database,
+                },
+            },
+        );
+        run(
+            &mut kernel,
+            &Command::Revoke {
+                role: key("writer"),
+                subject: "bob".into(),
+                target: GrantTarget::Database,
+            },
+        );
+        run(&mut kernel, &Command::SchemaTxn { ops: schema_step() });
+        run(
+            &mut kernel,
+            &Command::DeleteNode {
+                node: NodeId(spare),
+                cascade: false,
+            },
+        );
+        run(&mut kernel, &Command::Unlink { edge });
+        set(&mut kernel, task, "amount", Value::I64(20));
+        assert_eq!(action(&mut kernel, task, "complete"), "done");
+        kernel.close().expect("close");
+        read_by_library(fx)
+    }
+
+    /// What the library reads back: the task's detail, and a snapshot.
+    pub fn read_by_library(fx: &Fixture) -> Facts {
+        let mut kernel = opened(fx);
+        let who = alice();
+        let node = match kernel.read_as(0, &who, &ReadOp::NodeRead { node: NodeId(TASK) }) {
+            Ok(ReadReply::Node(view)) => node_view(&view),
+            other => panic!("NODE_READ: {other:?}"),
+        };
+        let snapshot = match kernel.read_as(
+            0,
+            &who,
+            &ReadOp::Snapshot {
+                graph: None,
+                subtree: None,
+                at_epoch: None,
+            },
+        ) {
+            Ok(ReadReply::Snapshot(view)) => view_facts(&view),
+            other => panic!("SNAPSHOT: {other:?}"),
+        };
+        kernel.close().expect("close");
+        Facts { node, snapshot }
+    }
 }
 
-/// The three distances leave the same journal.
+/// The three distances leave the same journal, and read the same state:
+/// every command class, by `lattice-client` over the wire and through
+/// library calls.
 #[test]
 fn one_client_at_three_reach_distances_leaves_the_same_journal() {
     let library = database("wpt-1-1-library");
-    by_library(&library);
+    let wanted_facts = workload::by_library(&library);
 
     let uds = database("wpt-1-1-uds");
     let handle = start(&uds, Tune::default(), uds_peer_engine(), false);
     let string = connection(&format!("host={} dbname=db", uds.sock.display())).expect("the string");
-    let session = lattice_client::open(&string, &Credentials::Peer, &client_options())
+    let mut session = lattice_client::open(&string, &Credentials::Peer, &client_options())
         .expect("the session over the Unix socket");
-    by_wire(session);
+    let got = workload::by_wire(&mut session);
+    session.bye().expect("BYE");
+    assert_eq!(
+        got, wanted_facts,
+        "the Unix socket reads what the library reads"
+    );
     handle.shutdown().expect("kernel back");
 
     let tcp = database("wpt-1-1-tcp");
@@ -216,21 +765,57 @@ fn one_client_at_three_reach_distances_leaves_the_same_journal() {
         ca.display()
     ))
     .expect("the string");
-    let session = lattice_client::open(
-        &string,
-        &Credentials::Password {
-            username: "alice",
-            password: "pw",
-            binding: None,
-        },
-        &client_options(),
-    )
-    .expect("the session over TLS");
-    by_wire(session);
+    let mut session = lattice_client::open(&string, &password("alice", "pw"), &client_options())
+        .expect("the session over TLS");
+    let got = workload::by_wire(&mut session);
+    session.bye().expect("BYE");
+    assert_eq!(
+        got, wanted_facts,
+        "TCP with TLS reads what the library reads"
+    );
     handle.shutdown().expect("kernel back");
 
     let wanted = shape(&library.dir);
-    assert!(!wanted.is_empty(), "the library distance wrote a journal");
+    // Every command class left its unit, and each holds what it should: the
+    // fixture's three, then one a command — the committed txn's one unit
+    // holds both its records, the failed one nothing.
+    let held: Vec<Vec<&str>> = wanted
+        .iter()
+        .map(|unit| {
+            unit.iter()
+                .map(|(_, kind)| kind.split('/').next().unwrap_or_default())
+                .collect()
+        })
+        .collect();
+    const UNITS: [&[&str]; 22] = [
+        &["SchemaTxn"],
+        &["SchemaTxn"],
+        &["Grant"],
+        &["AddVertex", "Authz"],
+        &["AddVertex", "Authz"],
+        &["AddVertex", "Authz"],
+        &["AddVertex", "Authz"],
+        &["SetAttr", "Authz"],
+        &["SetAttr", "Authz"],
+        &["AppendCells", "Authz"],
+        &["RowAppendBatch", "Authz"],
+        &["AddEdge", "Authz"],
+        &["AddEdge", "Authz"],
+        &["Action", "Authz"],
+        &["SetAttr", "Authz", "AppendCells", "Authz"],
+        &["Grant", "Authz"],
+        &["Revoke", "Authz"],
+        &["SchemaTxn", "Authz"],
+        &["DelVertex", "Authz"],
+        &["DelEdge", "Authz"],
+        &["SetAttr", "Authz"],
+        &["Action", "Authz"],
+    ];
+    assert_eq!(
+        held,
+        UNITS.map(|unit| unit.to_vec()).to_vec(),
+        "the workload's journal, unit by unit"
+    );
     assert_eq!(
         shape(&uds.dir),
         wanted,
@@ -242,7 +827,6 @@ fn one_client_at_three_reach_distances_leaves_the_same_journal() {
         "TCP with TLS leaves the same journal"
     );
 }
-
 /// The client's refusals are values: a wrong password, a server not trusted,
 /// and a database that is not there.
 #[test]
