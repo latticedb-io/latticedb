@@ -200,6 +200,7 @@ database-wide identity; SQ-07 is decided with shard groups in mind.
 | T-522 | **Evidence to match the product**: the release binaries, all four profiles, `--config`, and the client/server acceptance of T-512 | AGENTS rules 2, 3, 15; `docs/TEST-EVIDENCE.md` | a report run from RELEASE binaries (the audit's point: the evidence documented a debug build); 0 unpaired pairs; among them the server binary and the tool connecting to it | T-516 … T-521 | pending |
 | T-523 | **The second audit kit — launch and connect** | — | checked from the kit alone: the server starts from the image, the tool connects from another container, the guide's sequence runs end to end | T-518, T-522 | pending |
 | T-524 | **A fault close is graceful** (ED-86 → DEC-51): after an ERROR that ends the connection the listener half-closes and reads and discards until the peer closes or the keepalive budget ends; the silent PROXY v2 close is unchanged | SPEC-02 §2–§4, §12.51 (DEC-51) | `tls::wpt_3_3` in its two-write form reads its ERROR and then the end of the stream, every time; a command pipelined behind a mid-session protocol fault gets the ERROR, not a reset; a peer that never closes is released when the keepalive budget ends (a small budget); the PROXY v2 close still closes at once | — | pending (approved 2026-12-09; before T-514) |
+| T-525 | **Test scratch: names that cannot repeat, removed when the test passes, kept when it fails** (the leftover of ED-87): one shared helper in the tests crate replaces the 18 copies; a stale directory is never met and a failed removal is reported, never ignored; a directory that cannot be removed on a passing test fails that test and names what holds it | — (test infrastructure; AGENTS rules 2, 15) | no `latticedb-*` directory is left under `/tmp` by a green suite run; a failing test's directory is still there to inspect; two runs of one binary never meet the same name (pids made to come round); a leaked child holding files fails its test by name | — | pending (approved 2026-12-09; after T-514) |
 
 ---
 
@@ -241,7 +242,7 @@ database-wide identity; SQ-07 is decided with shard groups in mind.
 **Order.** Each task on its own: the rule-10 re-read → the plan in its row → implement →
 tests that failed before → mutations → ledgers → commit → push.
 
-    T-521 → T-517 → T-513 → T-524 → T-514 → T-515 → T-516 → T-520 → T-519 → T-518 → T-522 → T-523
+    T-521 → T-517 → T-513 → T-524 → T-514 → T-525 → T-515 → T-516 → T-520 → T-519 → T-518 → T-522 → T-523
 
 **SQ-79 (2026-12-08, the owner): the file system layout — DECIDED and implemented.**
 On ED-84 the owner asked for the application's lifecycle — install → configure → run —

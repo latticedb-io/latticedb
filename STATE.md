@@ -12,7 +12,9 @@
 
 - **START HERE: the next task is T-524** (a fault close is graceful — ED-86 →
   DEC-51, the owner's "3 - Approved" 2026-12-09; SPEC-02 §4, §12.51; nothing of it is
-  implemented: the listener change in the connection thread, three tests), then **T-514** (the client library: the client half
+  implemented: the listener change in the connection thread, three tests), then **T-514**,
+  then **T-525** (test scratch: names that cannot repeat, removed on success, kept on
+  failure — the leftover of ED-87, the owner's "3- approved" 2026-12-09) (the client library: the client half
   **Its first step is DEC-50** (the owner's "B + D - approved!" on ED-85, 2026-12-09 —
   SPEC-03 §8): the Kernel's process check and the holder's pid in `LOCK`, with a
   test that forks for real; the decision is recorded, nothing of it is implemented.
