@@ -16,6 +16,7 @@ use lattice_tx::{Command, Reply, Subject};
 use latticedb::config::profiles::load_profile;
 use latticedb::host::Host;
 use latticedb::kernel_options::{kernel_options, monotonic_clock};
+use latticedb_tests::alone::alone;
 use latticedb_tests::evidence;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -107,6 +108,7 @@ fn root() -> bool {
 /// The whole lifecycle, one process per command.
 #[test]
 fn create_list_passwd_drop_through_the_binary() {
+    let _alone = alone();
     let secrets = temp("secrets.toml");
     let s = secrets.to_str().expect("utf8");
     let base = ["--profile", "dev", "--secrets", s];
@@ -194,6 +196,7 @@ fn create_list_passwd_drop_through_the_binary() {
 /// named database holds a grant for the subject, and succeeds after REVOKE.
 #[test]
 fn drop_is_refused_while_the_subject_holds_a_grant() {
+    let _alone = alone();
     let secrets = temp("grants.toml");
     let s = secrets.to_str().expect("utf8");
     let host = temp("host");
@@ -343,6 +346,7 @@ fn drop_is_refused_while_the_subject_holds_a_grant() {
 /// verifier.
 #[test]
 fn audit_events_name_the_subject_and_never_a_verifier() {
+    let _alone = alone();
     let secrets = temp("audit.toml");
     let s = secrets.to_str().expect("utf8");
     let base = ["--profile", "laptop", "--secrets", s];
@@ -434,6 +438,7 @@ fn audit_events_name_the_subject_and_never_a_verifier() {
 /// and writes nothing.
 #[test]
 fn a_password_never_rides_an_argument() {
+    let _alone = alone();
     let secrets = temp("args.toml");
     let s = secrets.to_str().expect("utf8");
     let stderr = fails(
@@ -505,6 +510,7 @@ fn a_password_never_rides_an_argument() {
 /// A secrets file readable by group or other is refused by name.
 #[test]
 fn a_secrets_file_readable_by_others_is_refused() {
+    let _alone = alone();
     if root() {
         eprintln!("skipped: running as root, file modes do not restrict");
         return;
@@ -554,6 +560,7 @@ fn a_secrets_file_readable_by_others_is_refused() {
 /// the JSON profile logs `kernel.created` on stderr, never on stdout.
 #[test]
 fn kernel_events_go_to_stderr_as_json_lines() {
+    let _alone = alone();
     let host = temp("host");
     let h = host.to_str().expect("utf8");
     let (code, stdout, stderr) = run(
@@ -587,6 +594,7 @@ fn kernel_events_go_to_stderr_as_json_lines() {
 /// before the secrets file is touched — and `--subject` names a subject too.
 #[test]
 fn a_subject_s_name_is_a_key() {
+    let _alone = alone();
     let secrets = temp("subject-keys.toml");
     let s = secrets.to_str().expect("utf8");
     let with = |extra: &[&str]| -> Vec<String> {

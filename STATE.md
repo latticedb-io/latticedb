@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-08 (after T-517's rework — DEC-49) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-09 (after T-513 — DEC-43) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,11 +10,45 @@
 
 ## Where we are
 
-- **START HERE: the next task is T-513** (the connection string, R6 → DEC-43,
-  taking D8's default socket), after the rule-10 re-read its row asks for. The plan is
-  TASKS.md §"The client/server plan (2026-12-08)": T-521 ✓ → T-517 ✓ (first form, then
-  **reworked under DEC-49**) → **T-513** → T-514 → T-515 → T-516 → T-520 → T-519 → T-518 →
-  T-522 → T-523. Nothing of T-513… is implemented.
+- **START HERE: the next task is T-514** (the client library: the client half
+  of the wire moved into `lattice-client`, opened by T-513 with the connection
+  string), after the rule-10 re-read its row asks for. The plan is TASKS.md
+  §"The client/server plan (2026-12-08)": T-521 ✓ → T-517 ✓ → **T-513 ✓
+  (`review`)** → **T-514** → T-515 → T-516 → T-520 → T-519 → T-518 → T-522 →
+  T-523. Nothing of T-514… is implemented. Two BACKLOG entries are T-514's to
+  read first: ED-85 (a writer lock outlives its owner in a process that forks —
+  fixed for the tests, open for the product) and ED-86 (a protocol-error close
+  can reset the peer before it reads the ERROR — open, a DEC under rule 14).
+- **2026-12-09 — T-513, the connection string (DEC-43): `review`.** SPEC-02
+  §12.43 is the record: R6 verbatim, and the readings R6 left open decided by
+  the lead agent under rule 14 — **tell the owner**: the userinfo is the user
+  alone (a password is the `password` key); a Unix socket carries no TLS; TCP
+  the string said no `tls` for is `require`, fail-closed; `tls_ca` with
+  `require` is refused; no host named = the layout's socket (D8). Code: the
+  crate `crates/lattice-client` with `connect` (the parser, the refusals by
+  name, `to_url`/`to_keywords`, `Secret`, `choose_socket`); `cli/src/connect.rs`
+  (`--connect`, else `LATTICEDB_URL`; a password refused, the three ways named;
+  a well-formed string answered with what it names until T-516). Tests: 9 + 5;
+  800 in the workspace; 74 mutants, 74 killed (`mutants_t513.py`).
+  **The gate, honestly.** 3 × 800 green after the fix below; before it, one
+  suite run in three failed in `host_serve` — root cause ED-85 (fork inherits
+  the open lock descriptor until exec; proved with a std-only probe in
+  `/tmp/opencode/flockprobe/`); fixed by `latticedb_tests::alone` in the six
+  binaries that both open databases and launch processes (31 tests take the
+  guard). One run in nine failed in `tls::wpt_3_3` — ED-86, a pre-existing RST
+  race, recorded, not fixed.
+  **The session paused overnight** (the owner: opencode asked for `/proc`
+  access at 2026-12-08 20:04; resumed 2026-12-09 12:2x). What I read as
+  "today's failed run" was yesterday's log. Found stale: three `latticedb
+  serve` children leaked by the 2026-12-08 mutation runs (ED-87 — the runner
+  now kills the whole session), killed; 40 379 scratch dirs (4.6 GB) removed
+  from `/tmp`.
+  **Lessons.** (1) Check the clock and the log's own timestamps before
+  reading a failure as recent. (2) A flake is found with a probe at the lowest
+  layer that shows it (std alone), not by reasoning over the product. (3)
+  Patterns matched against a file `cargo fmt` has reflowed fail: edit by line,
+  write each file as soon as its block is done. (4) A test binary that forks
+  and locks needs `alone()`: every new test of such a binary takes it.
 - **2026-12-08 — T-517 reworked: where LatticeDB lives (SQ-79 → DEC-49, the owner's
   "Approved! Go ahead!" on D1–D8): `review`.** SPEC-02 §12.49 is the record; DEC-46 and
   DEC-47 (4) carry "revised by DEC-49". Code: `latticedb::layout` (the three roots, the

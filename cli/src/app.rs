@@ -72,6 +72,11 @@ GLOBAL:
     --format <f>        text (default) | json — JSON Lines, one object per record
     --subject <name>    the author named in ACTION records (default: host): a label, not a login
     --secrets <file>    the secrets file (default: the config's auth.verifier_path)
+    --connect \"<s>\"     the client mode (SPEC-02 §12.43 — DEC-43): the connection string
+                        latticedb://[user@][host][:port][/database][?key=value…] or
+                        key=value words; LATTICEDB_URL when the flag is absent. A password
+                        in the string is refused: a prompt, LATTICEDB_PASSWORD, a password
+                        file
     --help              this text
 
 THE CONFIGURATION AND THE DATA. Every command that creates or opens a database —
@@ -349,6 +354,14 @@ fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
             "--profile and --config are alternatives, not a pair".into(),
         ));
     }
+    // The client mode's door (SPEC-02 §12.43 — DEC-43): the connection
+    // string is read first; a password in it never reaches a command.
+    if let Some(text) = crate::connect::given(leading.flag("connect")) {
+        return match crate::connect::read(&text) {
+            Ok(connection) => Err(CliError::Usage(crate::connect::pending(&connection))),
+            Err(refusal) => Err(CliError::Usage(refusal.to_string())),
+        };
+    }
     let dir = leading
         .flag("dir")
         .or(leading.flag("host"))
@@ -405,8 +418,8 @@ fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
 }
 
 /// The global flags that take a value.
-const GLOBAL_VALUES: [&str; 8] = [
-    "dir", "host", "db", "profile", "config", "format", "subject", "secrets",
+const GLOBAL_VALUES: [&str; 9] = [
+    "dir", "host", "db", "profile", "config", "format", "subject", "secrets", "connect",
 ];
 
 /// How many leading words of `argv` are global flags (with their values).

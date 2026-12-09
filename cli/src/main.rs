@@ -5,6 +5,7 @@
 mod app;
 mod audit;
 mod command;
+mod connect;
 mod digest;
 mod ops;
 mod read;

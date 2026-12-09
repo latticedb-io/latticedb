@@ -828,6 +828,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lattice-client"
+version = "0.1.0-alpha.2"
+
+[[package]]
 name = "lattice-core"
 version = "0.1.0-alpha.2"
 
@@ -958,6 +962,7 @@ dependencies = [
 name = "latticedb-cli"
 version = "0.1.0-alpha.2"
 dependencies = [
+ "lattice-client",
  "lattice-core",
  "lattice-engine",
  "lattice-schema",

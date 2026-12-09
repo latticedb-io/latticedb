@@ -11,6 +11,7 @@ use lattice_tx::{Command, Reply, Subject};
 use latticedb::config::profiles::load_profile;
 use latticedb::host::Host;
 use latticedb::kernel_options::{kernel_options, monotonic_clock};
+use latticedb_tests::alone::alone;
 use latticedb_tests::evidence;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -86,6 +87,7 @@ fn by<'a>(object: &'a Value, key: &str) -> &'a Value {
 /// what IS registered.
 #[test]
 fn create_list_status_and_drop_through_separate_processes() {
+    let _alone = alone();
     let host = test_host("registry");
     let host = host.to_str().expect("utf8 temp path");
 
@@ -201,6 +203,7 @@ fn create_list_status_and_drop_through_separate_processes() {
 /// registered, and drops once the writer closes it.
 #[test]
 fn an_open_database_is_not_dropped_from_under_its_writer() {
+    let _alone = alone();
     let dir = test_host("open-elsewhere");
     let host = dir.to_str().expect("utf8 temp path");
     ok(&[
@@ -258,6 +261,7 @@ fn an_open_database_is_not_dropped_from_under_its_writer() {
 /// nothing: the Host directory is never initialized by one.
 #[test]
 fn usage_and_config_errors_exit_2_and_write_nothing() {
+    let _alone = alone();
     let dir = test_host("usage");
     let host = dir.to_str().expect("utf8 temp path");
 
@@ -358,6 +362,7 @@ fn usage_and_config_errors_exit_2_and_write_nothing() {
 /// T-322: several CLI processes at once — every create lands with its own id.
 #[test]
 fn concurrent_cli_processes_each_create_a_database() {
+    let _alone = alone();
     const N: u64 = 6;
     let dir = test_host("concurrent");
     let host = dir.to_str().expect("utf8 temp path");
@@ -420,6 +425,7 @@ fn concurrent_cli_processes_each_create_a_database() {
 /// again.
 #[test]
 fn rebuild_from_snapshot_through_the_binary() {
+    let _alone = alone();
     let host = test_host("rebuild");
     let host = host.to_str().expect("utf8 temp path");
     ok(&[

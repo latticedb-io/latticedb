@@ -10,6 +10,17 @@ and, where a contract decision is involved, its DEC.
 
 ### Added
 
+- **T-513: the connection string — DEC-43 (SPEC-02 §12.43).** One string
+  names a database: `latticedb://[user@][host][:port][/database][?key=value…]`
+  or `key=value` words; a Unix socket is `host=<path>`; no port has a default;
+  no host named means the layout's socket; `tls` is `disable`, `require`,
+  `verify_ca` or `verify_full` — no `prefer` — and TCP the string said no `tls`
+  for fails closed as `require`; every malformed string is refused by name.
+  The crate `lattice-client` opens with it (`lattice_client::connect`). The
+  tool reads `--connect "<string>"`, else `LATTICEDB_URL`, before any command
+  and **refuses a password in the string**, naming where it goes instead; the
+  client mode itself is T-516's (a well-formed string is answered with what it
+  names).
 - **T-317: the attribute and evolution rules, enforced in the kernel.**
   R13 against live data: an enum value a live cell holds, a record field a live
   cell holds, a state a live node occupies cannot be removed (`R13_IN_USE`).
@@ -393,6 +404,19 @@ and, where a contract decision is involved, its DEC.
   profile, its log at `/var/log/latticedb/latticedb.log`.
 
 ### Fixed
+
+- **The tests of a binary that both opens databases and launches processes
+  run one at a time** (`latticedb_tests::alone`; found on T-513's gate —
+  BACKLOG ED-85). A launched process is a forked child, and between its fork
+  and its exec it holds a copy of every descriptor open in the test process,
+  the writer lock included: a thread that had just closed a database and
+  opened it again was refused as "open in another writer" — one suite run in
+  three. The product forks nothing while a database is open and is not
+  affected.
+- **The mutation runner kills a hung test whole** (`tools/mutation/mutate2.py`;
+  BACKLOG ED-87): a test that hung under a mutant was killed at the cap and
+  the server it had started outlived it — three held their locks for a day.
+  A test now runs in a session of its own and the session is killed.
 
 - **T-521: a one-shot command's last log lines were lost with it** (found by
   the example configuration's test; SPEC-02 §12.47 (4)). With

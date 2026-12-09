@@ -61,6 +61,7 @@ Global flags come **before** the command.
 | `--format text\|json` | `text` (default) or `json` — JSON Lines, one object per record |
 | `--subject <name>` | the author named in `ACTION` records (default `host`) — a label, not a login (below); a subject's name is a key (SPEC-01 §2) |
 | `--secrets <file>` | the secrets file (default: the config's `auth.verifier_path`) |
+| `--connect "<string>"` | the client mode's door (SPEC-02 §12.43 — DEC-43): a connection string — `latticedb://[user@][host][:port][/database][?key=value…]` or `key=value` words; `LATTICEDB_URL` when the flag is absent. **A password in the string is refused** (below) |
 | `--help` | the usage text |
 
 Global flags come **before** the command.
@@ -103,6 +104,37 @@ Loading it also installs the log subscriber it fixes (`observability.log_*`,
 ARCHITECTURE §12.1): the kernel's and audit events go to the log's
 destination — **stderr** by default (text or JSON lines per the config), data
 to stdout.
+
+## The client mode's door: `--connect` (SPEC-02 §12.43 — DEC-43)
+
+```
+latticedb-cli --connect "latticedb://alice@/demo" …            # the layout's socket
+latticedb-cli --connect "latticedb:///demo?host=/run/latticedb/latticedb.sock" …
+latticedb-cli --connect "latticedb://db.example.com:5432/demo?tls=verify_full&tls_ca=/etc/ca.pem" …
+latticedb-cli --connect "host=db.example.com port=5432 dbname=demo user=alice" …
+LATTICEDB_URL="latticedb:///demo" latticedb-cli …               # the variable when the flag is absent
+```
+
+The string is read before any command. Its keys are `host`, `port`, `dbname`,
+`user`, `tls`, `tls_ca`, `tls_cert`, `tls_key`, `connect_timeout_ms`.
+
+- **A password is never on the command line.** A string that carries one —
+  `password=…`, in either form — is refused with exit 2, and the password
+  itself is not printed. A password goes to a prompt, to
+  `LATTICEDB_PASSWORD`, or to a password file.
+- **A Unix socket is `host=<path>`**; a host with no `/` is TCP. A string that
+  names no host means the layout's socket: `/run/latticedb/latticedb.sock`,
+  else `$XDG_RUNTIME_DIR/latticedb/latticedb.sock`.
+- **No port has a default:** name it, or leave the decision to the server.
+- **`tls` is a choice:** `disable`, `require`, `verify_ca` or `verify_full` —
+  there is no `prefer`. A Unix socket carries no TLS. TCP the string said no
+  `tls` for is `require`: the client closes rather than fall back to
+  plaintext; say `tls=disable` to ask for plaintext.
+- **A malformed string is refused by name** — the key, the value, the escape.
+
+**The client mode itself arrives with T-516.** Until then a well-formed string
+is answered with what it names and exit 2; the parser is the product's
+(`lattice-client`), so what is refused and what is read is already final.
 
 ## Commands
 

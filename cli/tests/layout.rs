@@ -8,6 +8,7 @@ use latticedb::config::HostConfig;
 use latticedb::config::profiles::load_profile;
 use latticedb::host::Host;
 use latticedb::kernel_options::{kernel_options, monotonic_clock};
+use latticedb_tests::alone::alone;
 use latticedb_tests::evidence;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -115,6 +116,7 @@ fn clean(name: &str) -> Vec<(String, String)> {
 /// working directory; the relative paths in it are relative to the file.
 #[test]
 fn the_dir_flag_takes_the_configuration_beside_the_data() {
+    let _alone = alone();
     let (data, _) = portable("dir-flag");
     let elsewhere = scratch("elsewhere");
     let env = clean("dir-env");
@@ -178,6 +180,7 @@ fn the_dir_flag_takes_the_configuration_beside_the_data() {
 /// names the file; a relative `host.data_dir` is relative to the file.
 #[test]
 fn the_configuration_names_the_data_and_the_variable_names_the_file() {
+    let _alone = alone();
     let elsewhere = scratch("config-flag");
     let (data, mut config) = make_portable(&elsewhere.join("var/lib/latticedb"));
     let config_dir = elsewhere.join("etc/latticedb");
@@ -249,6 +252,7 @@ fn the_configuration_names_the_data_and_the_variable_names_the_file() {
 /// are alternatives; `--dir` and `--host` are one flag.
 #[test]
 fn nothing_found_names_every_place_and_the_flags_are_strict() {
+    let _alone = alone();
     let env = clean("none");
     let dir = scratch("none-cwd");
     let (code, out, err) = tool_in(&env, &dir, &["--db", "demo", "status"], "");
@@ -291,6 +295,7 @@ fn nothing_found_names_every_place_and_the_flags_are_strict() {
 /// `--help` says the layout: the flag, the search order, the one rule.
 #[test]
 fn the_help_says_the_layout() {
+    let _alone = alone();
     let env = clean("help");
     let (code, out, err) = tool_in(&env, Path::new("/"), &["--help"], "");
     assert_eq!(code, 0, "{err}");

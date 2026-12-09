@@ -23,6 +23,7 @@ use latticedb::host_serve::{
     parse_args, start,
 };
 use latticedb::kernel_options::{kernel_options, monotonic_clock};
+use latticedb_tests::alone::alone;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -358,6 +359,7 @@ impl Client {
 /// them and the journal shows the firing.
 #[test]
 fn a_deadline_fires_under_the_served_host_clock() {
+    let _alone = alone();
     let dir = test_host("deadline");
     let config = load_profile("dev").expect("dev profile");
     let options = kernel_options(&config, monotonic_clock());
@@ -454,6 +456,7 @@ impl Client {
 /// The command line: the arguments it takes, the refusals it names.
 #[test]
 fn the_command_line_is_strict() {
+    let _alone = alone();
     let a = |s: &str| s.to_string();
     let usage = |r: Result<ServeCommand, HostServeError>| match r {
         Err(HostServeError::Usage(text)) => text,
@@ -523,6 +526,7 @@ fn the_command_line_is_strict() {
 /// file are refused by name too.
 #[test]
 fn a_profile_above_the_ceiling_an_unknown_key_and_a_missing_file_are_refused() {
+    let _alone = alone();
     let dir = test_host("refusals");
     let mut config = load_profile("dev").expect("dev profile");
     config.network.session_target = THREADS_SESSION_CEILING + 1;
@@ -577,6 +581,7 @@ fn a_profile_above_the_ceiling_an_unknown_key_and_a_missing_file_are_refused() {
 /// config's.
 #[test]
 fn the_identity_map_and_the_secrets_file_reach_the_engine() {
+    let _alone = alone();
     let config = load_profile("dev").expect("dev profile");
     // The engine alone: the files are all it reads.
     let files = test_host("auth-files-engine");
@@ -632,6 +637,7 @@ fn the_identity_map_and_the_secrets_file_reach_the_engine() {
 /// lock is released; with no arguments it prints its usage and fails.
 #[test]
 fn the_binary_serves_and_stops_on_sigterm() {
+    let _alone = alone();
     let dir = test_host("binary");
     let config = load_profile("dev").expect("dev profile");
     let options = kernel_options(&config, monotonic_clock());
@@ -745,6 +751,7 @@ fn the_binary_serves_and_stops_on_sigterm() {
 /// key is empty.
 #[test]
 fn the_admin_listener_follows_the_config_and_needs_the_tls_files() {
+    let _alone = alone();
     fn write_tls_files(dir: &Path) -> (&'static str, &'static str, &'static str) {
         use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
         let key = KeyPair::generate().expect("a server key");

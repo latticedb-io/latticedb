@@ -28,6 +28,7 @@ use lattice_schema::key::Key;
 use latticedb::config::parse_config;
 use latticedb::kernel_options::{kernel_options, monotonic_clock};
 use latticedb::layout;
+use latticedb_tests::alone::alone;
 use std::net::TcpListener;
 use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -410,6 +411,7 @@ fn create_thing(session: &mut Session) -> u32 {
 /// txn, a write and a read; the wrong password is the generic refusal.
 #[test]
 fn the_portable_layout_init_then_serve_answers_a_wire_client() {
+    let _alone = alone();
     let bases = Bases::new("portable");
     let env = bases.env();
     let data = bases.data.join("scratch");
@@ -541,6 +543,7 @@ fn the_portable_layout_init_then_serve_answers_a_wire_client() {
 /// the user's configuration and, through it, the data.
 #[test]
 fn a_user_layout_lives_by_the_xdg_directories_and_serve_needs_no_flag() {
+    let _alone = alone();
     let bases = Bases::new("user");
     let env = bases.env();
     let (code, out, err) = init(&env, &["--user"], PASSWORD);
@@ -617,6 +620,7 @@ fn a_user_layout_lives_by_the_xdg_directories_and_serve_needs_no_flag() {
 /// names the file, `--dir` overrides the data explicitly.
 #[test]
 fn the_system_layout_keeps_configuration_and_data_apart() {
+    let _alone = alone();
     let bases = Bases::new("system");
     let config_dir = bases.root.join("etc/latticedb");
     let data_dir = bases.root.join("var/lib/latticedb");
@@ -756,6 +760,7 @@ fn the_system_layout_keeps_configuration_and_data_apart() {
 /// the rule under the listener requires TLS.
 #[test]
 fn a_tcp_listener_asked_for_gets_a_development_certificate_and_requires_tls() {
+    let _alone = alone();
     let bases = Bases::new("tcp");
     let env = bases.env();
     let data = bases.data.join("scratch");
@@ -841,6 +846,7 @@ fn a_tcp_listener_asked_for_gets_a_development_certificate_and_requires_tls() {
 /// found it.
 #[test]
 fn init_refuses_by_name_and_writes_nothing_when_refused() {
+    let _alone = alone();
     let bases = Bases::new("refusals");
     let env = bases.env();
     let data = bases.data.join("scratch");
@@ -1029,6 +1035,7 @@ fn init_refuses_by_name_and_writes_nothing_when_refused() {
 /// names every place it looked when no configuration is anywhere.
 #[test]
 fn serve_refuses_an_unsafe_socket_and_names_the_places_it_looked() {
+    let _alone = alone();
     let bases = Bases::new("serve-refusals");
     let env = bases.env();
     let data = bases.data.join("scratch");
@@ -1119,6 +1126,7 @@ fn serve_refuses_an_unsafe_socket_and_names_the_places_it_looked() {
 /// and what was written is removed again. What the test put there stays.
 #[test]
 fn a_failure_after_writing_began_removes_what_init_wrote_and_nothing_else() {
+    let _alone = alone();
     use std::io::Write;
     let bases = Bases::new("cleanup");
     let env = bases.env();
@@ -1209,6 +1217,7 @@ fn a_failure_after_writing_began_removes_what_init_wrote_and_nothing_else() {
 /// and nothing of the password is in any file written.
 #[test]
 fn every_init_makes_its_own_salt_and_the_password_is_in_no_file() {
+    let _alone = alone();
     let password = "correct horse battery staple 9f86d081";
     let bases = Bases::new("salt");
     let env = bases.env();
@@ -1252,6 +1261,7 @@ fn every_init_makes_its_own_salt_and_the_password_is_in_no_file() {
 /// is not even made: two directories, checked before anything is written.
 #[test]
 fn a_stray_file_in_either_root_refuses_and_the_other_root_is_not_made() {
+    let _alone = alone();
     let bases = Bases::new("stray");
     let env = bases.env();
     let socket = bases.run.join("latticedb.sock");

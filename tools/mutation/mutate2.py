@@ -28,6 +28,7 @@ import importlib.util
 import os
 import pathlib
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -43,6 +44,19 @@ PID = pathlib.Path("/tmp/opencode/mutate.pid")
 def clock(seconds: float) -> str:
     seconds = int(seconds)
     return f"{seconds // 60}m{seconds % 60:02d}"
+
+
+def kill_group(process: subprocess.Popen) -> None:
+    """Kill a test and everything it started: its whole session (it was
+    started with `start_new_session`, so its pid is its group's)."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    try:
+        process.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        print(f"the session {process.pid} did not die", flush=True)
 
 
 def main() -> int:
@@ -77,28 +91,37 @@ def main() -> int:
         else:
             path.write_text(original.replace(old, new, 1))
             began = time.time()
+            # The test runs in a session of its own: a run that hangs is
+            # killed WHOLE — a test's own children (a `latticedb serve` it
+            # started) die with it. On 2026-12-08 three servers outlived the
+            # cap that killed their tests, and held their locks for a day.
+            process = subprocess.Popen(
+                command,
+                cwd=COPY,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
             try:
-                run = subprocess.run(
-                    command,
-                    cwd=COPY,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                )
-                output = run.stdout + run.stderr
+                stdout, stderr = process.communicate(timeout=300)
+                output = stdout + stderr
                 results = re.findall(r"test result: (\w+)", output)
                 if not results:
                     verdict, detail = "BROKEN", "no test ran"
                 elif "FAILED" in results:
                     verdict, detail = "KILLED", f"{results.count('FAILED')} of {len(results)} test binaries failed"
-                elif run.returncode != 0:
-                    verdict, detail = "BROKEN", f"exit {run.returncode} with every binary green"
+                elif process.returncode != 0:
+                    verdict, detail = "BROKEN", f"exit {process.returncode} with every binary green"
                 else:
                     verdict, detail = "SURVIVED", "every test passed"
             except subprocess.TimeoutExpired:
+                kill_group(process)
                 verdict, detail = "TIMEOUT", "the run hung under the mutant"
             finally:
+                if process.poll() is None:
+                    kill_group(process)
                 path.write_text(original)
             took = time.time() - began
             elapsed = time.time() - started

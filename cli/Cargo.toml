@@ -6,6 +6,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+lattice-client = { path = "../crates/lattice-client" }
 latticedb = { path = "../crates/latticedb" }
 lattice-core = { path = "../crates/lattice-core" }
 lattice-schema = { path = "../crates/lattice-schema" }

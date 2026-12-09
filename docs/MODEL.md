@@ -754,6 +754,28 @@ checkpoint makes a stream seek again.
   refused — at the export and at the import alike — by event and field. The
   names are `audit::SECRET_FIELDS`; a name added is a decision.
 
+## 8b. The client's door — the connection string (T-513) [S]
+
+Every statement here is SPEC-02 §12.43 (DEC-43), restated; the readings R6 of
+TASKS.md left open were decided by the lead agent under AGENTS rule 14 and are
+reported to the owner — they are not guesses left in code.
+
+- **[S]** One string names a database: `latticedb://[user@][host][:port][/database][?key=value…]`
+  or `key=value` words. The keys: `host`, `port`, `dbname`, `user`, `tls`,
+  `tls_ca`, `tls_cert`, `tls_key`, `connect_timeout_ms`, and `password` — the
+  library's; the tool takes no password from its command line.
+- **[S]** The userinfo is the user alone; a password is the `password` key.
+- **[S]** A Unix socket is `host=<path>`; a host with no `/` is TCP. No port has
+  a default. No host named means the layout's socket (DEC-49 D8).
+- **[S]** `tls` is `disable`, `require`, `verify_ca` or `verify_full` — no
+  `prefer`. A Unix socket carries no TLS. TCP the string said no `tls` for is
+  `require`: fail-closed.
+- **[S]** Every malformed string is refused by name; a connection prints back
+  canonically and reads back to itself.
+- **[S]** `--connect`, else `LATTICEDB_URL`, is read before any command; a
+  password in the string is refused and the three other places are named. The
+  client mode is T-516's.
+
 ## 9. Words with exactly one meaning
 
 key axis (= KeyType axis, the node's single `k`) · cell · aligned cells (several vectors
