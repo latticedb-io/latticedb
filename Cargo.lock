@@ -830,6 +830,13 @@ dependencies = [
 [[package]]
 name = "lattice-client"
 version = "0.1.0-alpha.2"
+dependencies = [
+ "getrandom 0.4.3",
+ "lattice-core",
+ "lattice-wire",
+ "rustls",
+ "rustls-pemfile",
+]
 
 [[package]]
 name = "lattice-core"
@@ -848,6 +855,7 @@ name = "lattice-pooler"
 version = "0.1.0-alpha.2"
 dependencies = [
  "arrow",
+ "lattice-client",
  "lattice-core",
  "lattice-schema",
  "lattice-storage",
@@ -934,6 +942,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "lattice-admin",
+ "lattice-client",
  "lattice-core",
  "lattice-engine",
  "lattice-schema",

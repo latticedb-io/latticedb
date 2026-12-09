@@ -10,6 +10,19 @@ and, where a contract decision is involved, its DEC.
 
 ### Added
 
+- **T-514: the client library, `lattice-client` — the client half of the wire.**
+  `lattice_client::open` takes a connection string, credentials (the socket's
+  peer, a password by SCRAM-SHA-256, or a certificate) and an options value,
+  and returns a session: connect over a Unix socket or TCP, STARTTLS under
+  `verify_full`, `verify_ca` or `require`, AUTH, READY. A session sends typed
+  requests (`CREATE_NODE`, `ATTR_SET`, `ACTION`), reads replies, renews its
+  credit, answers the server's keepalive, keeps events and notices, pings,
+  says BYE, cancels. SCRAM checks the server's proof. Every error is a value;
+  no timeout, port or default is invented. WPT-1.1 in its full form: the same
+  workload through library calls, a Unix socket and TCP with TLS leaves the
+  same journal, the wire's two legs driven by this crate; the test harness's
+  SCRAM client is the crate's.
+
 - **T-514, step 0: a database belongs to the process that opened it —
   DEC-50 (SPEC-03 §8).** The kernel records the identity of the process that
   opened it (its pid and start time) and refuses, with a typed error naming

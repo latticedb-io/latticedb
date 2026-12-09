@@ -21,6 +21,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 latticedb-tests = { path = "../../tests" }
+lattice-client = { path = "../lattice-client" }
 latticedb = { path = "../latticedb" }
 lattice-core = { path = "../lattice-core" }
 lattice-schema = { path = "../lattice-schema" }

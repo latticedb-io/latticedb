@@ -816,7 +816,7 @@ fn an_untrusted_client_certificate_fails_the_handshake_and_a_silent_one_ends_at_
     let mut conn = conn
         .try_start_tls(pki.client_config(Some(&(cert, key)), &versions()))
         .expect("the client's side of the handshake");
-    let mut client = ScramClient::new("alice", "a");
+    let client = ScramClient::new("alice", "a");
     let map = tlv(&[
         (REQUEST_ID, u64le(2)),
         (AUTH_METHOD, b"scram_sha_256".to_vec()),

@@ -27,6 +27,32 @@
   read first: ED-85 (a writer lock outlives its owner in a process that forks —
   fixed for the tests, open for the product) and ED-86 (a protocol-error close
   can reset the peer before it reads the ERROR — open, a DEC under rule 14).
+- **2026-12-09 — T-514: the crate's core, WPT-1.1 in its full form.** The owner
+  said: go on with the rest, minor decisions auto-approved when the option is
+  clear (after asking why I had stopped: I had stopped for my own context
+  budget, which is not a reason). `lattice-client`: `error` (ClientError),
+  `transport` (the `Transport` trait — `send`, `receive_exact`, `upgrade_tls`
+  — and `Stream`: UDS, TCP, TLS through `lattice_wire::tls::TlsStream`),
+  `frame`, `scram` (the server's proof IS checked — the harness's never did),
+  `handshake` (hello, start_tls, resume, auth_peer/certificate/scram,
+  RESUME_EXPIRED → a fresh READY), `session` (request ids, early events and
+  notices, credit renewed under the floor by the grant READY gave, PING
+  answered, `poll`, `ping`, `bye`, `cancel`), `request` (CreateNode, AttrSet,
+  Action), `client::open` (Connection + Credentials + Options → Session; no
+  default anywhere; a name resolves to several addresses and each is tried).
+  Tests: `lattice-client` lib 13 (4 SCRAM against the wire crate's server
+  half); `latticedb` `wpt11_client` 2 — the same journal at three distances,
+  and the refusals as values. The harness's `ScramClient` is the crate's now
+  (`lattice-pooler` dev-depends on `lattice-client` for it).
+  **Found on the way:** `lattice_wire::tls::TlsStream::read` answers
+  `WouldBlock` when a record carries no plaintext (a session ticket after the
+  handshake) — the crate's reader reads on until the budget ends.
+  **Decisions made (rule 14):** the budget is always the caller's; `channel_binding`
+  is the caller's word (SQ-80); `Host::Layout` needs `Options.layout_sockets`
+  (the layout's rule stays in `latticedb::layout`).
+  **Still open in T-514** (see its row): the harness's Conn/Session/reads/
+  RESUME/STARTTLS are not yet the crate's; RESUME, verify_ca, require, channel
+  binding, CANCEL, poll not driven; typed reads not written.
 - **2026-12-09 — T-514 step 0, DEC-50: the kernel's process check and the
   holder in `LOCK`.** `lattice_tx::process::Process` (pid + `/proc/self/stat`
   field 22, read without the heap); `Kernel::check_owner` / `owner_or_internal`

@@ -119,7 +119,10 @@ latticedb/                    (github.com/latticedb-io/latticedb)
 │   ├── lattice-client/      the CLIENT of the wire: connect, handshake, STARTTLS,
 │   │                         authentication, credit, typed requests and replies, the
 │   │                         connection string.  (2026-12-08; opened by T-513 with the connection
-    │                         string, `connect` — SPEC-02 §12.43; T-514 moves the client half of the wire into it.)
+    │                         string, `connect` — SPEC-02 §12.43; T-514: the transport, the frames,
+    │                         SCRAM with the server's proof checked, the handshake, the session,
+    │                         typed requests — blocking, every call bounded by a budget the caller
+    │                         gives. The test harness's SCRAM client is this crate's.)
 │   │                                                              depends: wire, tx
 │   └── latticedb/            the Host binary: assembly + config.  depends: all
 ├── cli/                      latticedb-cli

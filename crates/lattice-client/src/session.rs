@@ -1,0 +1,315 @@
+//! An established session (SPEC-02 §5–§9): requests and replies by request
+//! id, the credit window, the server's keepalive, events and notices, BYE,
+//! CANCEL.
+
+use crate::error::ClientError;
+use crate::frame::{read_frame, send_frame};
+use crate::handshake::refused;
+use crate::transport::Transport;
+use lattice_wire::control::tags as c;
+use lattice_wire::frame::{Frame, FrameType};
+use lattice_wire::tlv::TlvMap;
+use std::collections::VecDeque;
+use std::time::Duration;
+
+pub struct Session<T> {
+    transport: T,
+    session_id: u64,
+    secret: Vec<u8>,
+    token: Vec<u8>,
+    next_request_id: u64,
+    /// EVENT frames that came ahead of a reply.
+    events: Vec<TlvMap>,
+    notices: Vec<TlvMap>,
+    /// Replies that came while nothing was asked (a `poll`).
+    pending: VecDeque<Frame>,
+    /// The grant READY gave, and what is left of it (§6).
+    grant_frames: u32,
+    grant_bytes: u64,
+    credit: u32,
+    credit_floor: u32,
+    auto_renew: bool,
+    max_frame: u64,
+    budget: Duration,
+}
+
+impl<T: Transport> Session<T> {
+    /// The session READY made: its id, its secret, its token, its grant.
+    pub fn from_ready(
+        transport: T,
+        ready: &TlvMap,
+        max_frame: u64,
+        budget: Duration,
+    ) -> Result<Self, ClientError> {
+        let missing = |name: &'static str| ClientError::Field {
+            frame: "READY",
+            field: name,
+        };
+        let session_id = ready
+            .get_u64(c::SESSION_ID)
+            .ok_or_else(|| missing("session_id"))?;
+        let secret = ready
+            .get(c::SESSION_SECRET)
+            .ok_or_else(|| missing("session_secret"))?;
+        if secret.len() != 32 {
+            return Err(ClientError::Frame(
+                "READY: the session secret is not 32 bytes".into(),
+            ));
+        }
+        let token = ready.get(c::RESUME_TOKEN).unwrap_or(&[]).to_vec();
+        if !token.is_empty() && token.len() != 32 {
+            return Err(ClientError::Frame(
+                "READY: the resume token is not 32 bytes".into(),
+            ));
+        }
+        let grant_frames = ready
+            .get(c::CREDIT)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| missing("credit"))?;
+        let grant_bytes = ready.get_u64(c::CREDIT_BYTES).unwrap_or(0);
+        Ok(Self {
+            transport,
+            session_id,
+            secret: secret.to_vec(),
+            token,
+            next_request_id: 1,
+            events: Vec::new(),
+            notices: Vec::new(),
+            pending: VecDeque::new(),
+            grant_frames,
+            grant_bytes,
+            credit: grant_frames,
+            credit_floor: grant_frames / 2,
+            auto_renew: true,
+            max_frame,
+            budget,
+        })
+    }
+
+    /// The next request id, reserved for a frame built elsewhere.
+    pub(crate) fn reserve_id(&mut self) -> u64 {
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        id
+    }
+
+    /// A frame built elsewhere, already carrying its request id: sent, and
+    /// its reply read.
+    pub(crate) fn send_built(
+        &mut self,
+        frame_type: FrameType,
+        map: TlvMap,
+    ) -> Result<Frame, ClientError> {
+        send_frame(
+            &mut self.transport,
+            &Frame::new(frame_type, map.encode()),
+            self.budget,
+        )?;
+        self.reply()
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    /// The secret CANCEL proves a right with.
+    pub fn secret(&self) -> &[u8] {
+        &self.secret
+    }
+
+    /// The token the session resumes by; empty when none was issued.
+    pub fn token(&self) -> &[u8] {
+        &self.token
+    }
+
+    /// Whether the client renews its grant by itself under the floor.
+    pub fn set_auto_renew(&mut self, on: bool) {
+        self.auto_renew = on;
+    }
+
+    /// Send now, read later: the request's id (pipelining).
+    pub fn send(&mut self, frame_type: FrameType, map: &mut TlvMap) -> Result<u64, ClientError> {
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        map.request_id(id);
+        send_frame(
+            &mut self.transport,
+            &Frame::new(frame_type, map.encode()),
+            self.budget,
+        )?;
+        Ok(id)
+    }
+
+    /// A typed request ([`crate::Request`]) and the server's frame.
+    pub fn call(&mut self, request: crate::request::Request) -> Result<Frame, ClientError> {
+        request.send_with(self)
+    }
+
+    /// A request and its reply.
+    pub fn request(
+        &mut self,
+        frame_type: FrameType,
+        mut map: TlvMap,
+    ) -> Result<Frame, ClientError> {
+        self.send(frame_type, &mut map)?;
+        self.reply()
+    }
+
+    /// Frames until the next reply: EVENT and NOTICE are kept, the server's
+    /// PING is answered at once, an ERROR is the refusal.
+    pub fn reply(&mut self) -> Result<Frame, ClientError> {
+        if let Some(frame) = self.pending.pop_front() {
+            return self.checked(frame);
+        }
+        loop {
+            if let Some(frame) = self.take()? {
+                return self.checked(frame);
+            }
+        }
+    }
+
+    /// Read whatever arrives within `within` while nothing is asked: events
+    /// and notices are kept, a PING is answered, a reply is held for the
+    /// next `reply`. `Ok(false)`: nothing arrived.
+    pub fn poll(&mut self, within: Duration) -> Result<bool, ClientError> {
+        let saved = self.budget;
+        self.budget = within;
+        let taken = self.take();
+        self.budget = saved;
+        match taken {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => Ok(false),
+            // A short wait that ended is "nothing arrived", not a failure.
+            Err(ClientError::Idle { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// One frame, handled if it is not a reply; `Ok(None)` when the short
+    /// budget ended.
+    fn take(&mut self) -> Result<Option<Frame>, ClientError> {
+        let frame = read_frame(&mut self.transport, self.max_frame, self.budget)?;
+        self.spent()?;
+        match frame.frame_type {
+            FrameType::Event => self.events.push(TlvMap::decode(&frame.payload)?),
+            FrameType::Notice => self.notices.push(TlvMap::decode(&frame.payload)?),
+            FrameType::Ping => {
+                let nonce = TlvMap::decode(&frame.payload)?
+                    .get_u64(c::NONCE)
+                    .unwrap_or(0);
+                let mut pong = TlvMap::new();
+                pong.request_id(0);
+                pong.put_u64(c::NONCE, nonce);
+                send_frame(
+                    &mut self.transport,
+                    &Frame::new(FrameType::Pong, pong.encode()),
+                    self.budget,
+                )?;
+            }
+            _ => return Ok(Some(frame)),
+        }
+        Ok(None)
+    }
+
+    fn checked(&self, frame: Frame) -> Result<Frame, ClientError> {
+        if frame.frame_type == FrameType::Error {
+            return Err(refused(&frame)?);
+        }
+        Ok(frame)
+    }
+
+    /// The EVENT payloads that came ahead of replies.
+    pub fn events(&mut self) -> Vec<TlvMap> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// The NOTICE payloads that came ahead of replies.
+    pub fn notices(&mut self) -> Vec<TlvMap> {
+        std::mem::take(&mut self.notices)
+    }
+
+    /// A frame read is a frame of the grant spent; under the floor, the
+    /// grant is renewed before the next one is read.
+    fn spent(&mut self) -> Result<(), ClientError> {
+        self.credit = self.credit.saturating_sub(1);
+        if self.auto_renew && self.credit <= self.credit_floor {
+            self.renew()?;
+            self.credit = self.credit.saturating_add(self.grant_frames);
+        }
+        Ok(())
+    }
+
+    /// Renew the grant: frames, and bytes when READY granted them.
+    pub fn renew(&mut self) -> Result<(), ClientError> {
+        let mut map = TlvMap::new();
+        map.request_id(0);
+        map.put(c::CREDIT, self.grant_frames.to_le_bytes().to_vec());
+        if self.grant_bytes > 0 {
+            map.put_u64(c::CREDIT_BYTES, self.grant_bytes);
+        }
+        send_frame(
+            &mut self.transport,
+            &Frame::new(FrameType::WindowUpdate, map.encode()),
+            self.budget,
+        )
+    }
+
+    /// The server's keepalive asked by the client: PING, then its PONG.
+    pub fn ping(&mut self) -> Result<u64, ClientError> {
+        let nonce = self.next_request_id;
+        let mut map = TlvMap::new();
+        map.put_u64(c::NONCE, nonce);
+        self.send(FrameType::Ping, &mut map)?;
+        let pong = self.reply()?;
+        if pong.frame_type != FrameType::Pong {
+            return Err(ClientError::Unexpected {
+                wanted: "PONG for a PING",
+                got: format!("{:?}", pong.frame_type),
+            });
+        }
+        if TlvMap::decode(&pong.payload)?.get_u64(c::NONCE) != Some(nonce) {
+            return Err(ClientError::Unexpected {
+                wanted: "the PING's nonce in the PONG",
+                got: "another".into(),
+            });
+        }
+        Ok(nonce)
+    }
+
+    /// End the session; no reply is owed.
+    pub fn bye(self) -> Result<(), ClientError> {
+        let mut map = TlvMap::new();
+        map.request_id(self.next_request_id);
+        let mut transport = self.transport;
+        send_frame(
+            &mut transport,
+            &Frame::new(FrameType::Bye, map.encode()),
+            self.budget,
+        )
+    }
+
+    /// Cancel a request of this session on a connection of its own (§5):
+    /// named by id, proved by the secret.
+    pub fn cancel(
+        &self,
+        control: &mut impl Transport,
+        request_id: u64,
+        budget: Duration,
+    ) -> Result<(), ClientError> {
+        let mut map = TlvMap::new();
+        map.request_id(0);
+        map.put_u64(c::SESSION_ID, self.session_id);
+        map.put(c::SESSION_SECRET, self.secret.clone());
+        map.put_u64(c::TARGET_REQUEST_ID, request_id);
+        send_frame(
+            control,
+            &Frame::new(FrameType::Cancel, map.encode()),
+            budget,
+        )?;
+        match read_frame(control, self.max_frame, budget)? {
+            frame if frame.frame_type == FrameType::Error => Err(refused(&frame)?),
+            _ => Ok(()),
+        }
+    }
+}

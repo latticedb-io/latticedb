@@ -1201,71 +1201,35 @@ fn test_nonce(len: usize) -> String {
 }
 
 /// A client-side SCRAM (RFC 5802) for the tests.
-struct ScramClient {
-    username: String,
-    password: String,
-    client_first_bare: String,
-    gs2: String,
-    cnonce: String,
-}
+/// The harness's SCRAM client is the product's (`lattice_client::scram`,
+/// T-514): one implementation of the client's half, in the crate.
+struct ScramClient(lattice_client::scram::Scram);
 
 impl ScramClient {
     fn new(username: &str, password: &str) -> Self {
-        Self {
-            username: username.into(),
-            password: password.into(),
-            client_first_bare: String::new(),
-            gs2: "n,,".into(),
-            cnonce: test_nonce(18),
-        }
+        Self(
+            lattice_client::scram::Scram::new(username, password, false)
+                .expect("the client"),
+        )
     }
 
     /// A client that binds the exchange to the TLS channel
     /// (`p=tls-server-end-point`, §4).
     fn bound(username: &str, password: &str) -> Self {
-        Self {
-            gs2: "p=tls-server-end-point,,".into(),
-            ..Self::new(username, password)
-        }
+        Self(
+            lattice_client::scram::Scram::new(username, password, true)
+                .expect("the client"),
+        )
     }
 
-    fn client_first(&mut self) -> String {
-        self.client_first_bare = format!("n={},r={}", self.username, self.cnonce);
-        format!("{}{}", self.gs2, self.client_first_bare)
+    fn client_first(&self) -> String {
+        self.0.client_first()
     }
 
-    fn client_final(&self, server_first: &str) -> String {
-        use lattice_wire::crypto::{base64_encode, hmac_sha256, pbkdf2_hmac_sha256, sha256};
-        let mut salt = Vec::new();
-        let mut iterations = 0u32;
-        for part in server_first.split(',') {
-            let Some((k, v)) = part.split_once('=') else {
-                continue;
-            };
-            match k {
-                "s" => salt = lattice_wire::crypto::base64_decode(v).expect("salt b64"),
-                "i" => iterations = v.parse().expect("iterations"),
-                _ => {}
-            }
-        }
-        let full_r = server_first
-            .split_once("r=")
-            .map(|(_, v)| v.split(',').next().expect("r value").to_string())
-            .expect("r field");
-        let without_proof = format!("c={},r={}", base64_encode(self.gs2.as_bytes()), full_r);
-        let salted = pbkdf2_hmac_sha256(self.password.as_bytes(), &salt, iterations, 32);
-        let client_key = hmac_sha256(&salted, b"Client Key");
-        let stored_key = sha256(&client_key);
-        let auth_message = format!(
-            "{},{},{}",
-            self.client_first_bare, server_first, without_proof
-        );
-        let client_signature = hmac_sha256(&stored_key, auth_message.as_bytes());
-        let mut proof = [0u8; 32];
-        for (i, p) in proof.iter_mut().enumerate() {
-            *p = client_key[i] ^ client_signature[i];
-        }
-        format!("{without_proof},p={}", base64_encode(&proof))
+    fn client_final(&mut self, server_first: &str) -> String {
+        self.0
+            .client_final(server_first)
+            .expect("the client-final")
     }
 }
 

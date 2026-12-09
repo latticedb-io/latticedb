@@ -208,3 +208,16 @@ notes = [
   "**DEC-50's process check is shown at nine entries and at `close`; `authorize_watch` is not probed** (it carries the same one-line check; a `NodeId` is not at hand without a write). The check costs one read of `/proc/self/stat` a call — not measured against a workload (**T-514**'s WPT-1.1 is the first place it shows).",
   "**A pid reused by another process is not demonstrated**: the start time that tells the instances apart is pinned by one unit test (field 22 of `/proc/self/stat`); no test opens a database, exits, and meets its pid again.",
 ]
+
+[set."latticedb.wpt11_client"]
+notes = [
+  "**The same journal is shown for one workload:** two creates, two scalar sets, one action, a PING and a BYE, with the library leg acting as the grant-checked subject the wire legs authenticate as. Cursors, watches, transactions, appends and schema commands are not in the comparison (**T-514**'s remaining steps).",
+  "**The TLS leg is `verify_full` only.** `verify_ca` and `require` are built by the crate (a chain-only verifier and an unverified one, both checking the handshake's signatures) and no wire drives them; channel binding (`scram_sha_256_plus`) is written and not driven; RESUME and CANCEL are written and not driven.",
+  "**The library's reach is the kernel in this process**, as SPEC-02 §1's "library calls" says; the DEC-50 check is what separates it from a forked child, shown in `lattice-tx`'s `forked_child`.",
+]
+
+[set."lattice-client.lattice_client"]
+notes = [
+  "SCRAM against the wire crate's server half (the same repository), not an independent implementation: a wrong proof and another password are seen on both sides, but no RFC 7677 test vector is run (no task owns one).",
+  "The budget is the caller's in every test; no test shows what a budget of zero or of a day does.",
+]
