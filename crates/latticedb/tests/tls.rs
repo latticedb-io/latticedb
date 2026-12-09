@@ -163,19 +163,19 @@ fn a_command_pipelined_behind_a_fault_gets_its_error_then_the_end_of_the_stream(
     bytes.extend([0x3F, 0, 0, 0, 0]);
     bytes.extend(Frame::new(FrameType::Ping, tlv(&[]).encode()).encode());
     bytes.extend(Frame::new(FrameType::Ping, tlv(&[]).encode()).encode());
-    session.conn.write(&bytes);
+    session.conn().write(&bytes);
     let pong = session
-        .conn
+        .conn()
         .recv()
         .expect("the PING before the fault is answered");
     assert_eq!(pong.frame_type, FrameType::Pong, "{}", describe(&pong));
     let fault = session
-        .conn
+        .conn()
         .recv()
         .expect("the ERROR for the fault, not a silent close");
     assert_eq!(fault.frame_type, FrameType::Error, "{}", describe(&fault));
     assert!(
-        session.conn.ends_cleanly(Duration::from_secs(5)),
+        session.conn().ends_cleanly(Duration::from_secs(5)),
         "the stream was reset, not ended"
     );
     handle.shutdown().expect("kernel back");
@@ -400,7 +400,7 @@ fn wpt_4_1_scram_over_tcp_with_tls_establishes_a_session_and_the_wire_is_ciphert
         1,
     );
     assert_eq!(
-        session.conn.tls_version(),
+        session.conn().tls_version(),
         rustls::ProtocolVersion::TLSv1_3,
         "1.3 is preferred"
     );
@@ -409,7 +409,7 @@ fn wpt_4_1_scram_over_tcp_with_tls_establishes_a_session_and_the_wire_is_ciphert
         FrameType::Ack,
         "the session writes"
     );
-    let wire = session.conn.written();
+    let wire = session.conn().written();
     assert!(!wire.is_empty(), "the client sent ciphertext");
     for plain in ["s3cret-password", "alice", "scram_sha_256", "n=alice"] {
         assert!(
@@ -418,7 +418,7 @@ fn wpt_4_1_scram_over_tcp_with_tls_establishes_a_session_and_the_wire_is_ciphert
         );
     }
 
-    let legacy = match scram_after_hello(
+    let mut legacy = match scram_after_hello(
         tls_conn(
             addr,
             pki.client_config(None, &[&rustls::version::TLS12]),
@@ -434,14 +434,14 @@ fn wpt_4_1_scram_over_tcp_with_tls_establishes_a_session_and_the_wire_is_ciphert
         Reconnect::Expired { error, .. } => panic!("{}", describe(&error)),
     };
     assert_eq!(
-        legacy.conn.tls_version(),
+        legacy.conn().tls_version(),
         rustls::ProtocolVersion::TLSv1_2,
         "1.2 is the floor, and is served"
     );
     legacy.bye();
     // BYE ends the session, and the server says so in TLS: close_notify
     // before the socket closes.
-    let Session { mut conn, .. } = session;
+    let conn = session.conn();
     conn.send(FrameType::Bye, &tlv(&[(REQUEST_ID, u64le(4))]));
     conn.timeout(Some(Duration::from_secs(5)));
     assert_eq!(
@@ -926,7 +926,7 @@ fn a_resume_token_offered_inside_tls_reattaches_the_session() {
         Reconnect::Expired { error, .. } => panic!("{}", describe(&error)),
     };
     assert!(
-        !first.token.is_empty(),
+        !first.token().is_empty(),
         "a resumable session carries a token"
     );
     let token = first.crash();
@@ -937,7 +937,7 @@ fn a_resume_token_offered_inside_tls_reattaches_the_session() {
         Some(Tune::default().resume_ttl_s)
     );
     match scram_after_hello(conn, "alice", "a", Some(&token), 1) {
-        Reconnect::Attached(session) => assert_eq!(session.session_id, 1, "the same session"),
+        Reconnect::Attached(session) => assert_eq!(session.session_id(), 1, "the same session"),
         Reconnect::Expired { error, .. } => panic!("reattached: {}", describe(&error)),
     }
     handle.shutdown().expect("kernel back");
@@ -1250,7 +1250,7 @@ fn wpt_4_8_the_credential_resumes_the_session_from_the_poolers_address_and_certi
 
     // The client's own connection.
     let (mut session, ready) = scram_ready(tls_from(None, &front, Some(&pooler)), "alice", "a", 1);
-    let session_id = session.session_id;
+    let session_id = session.session_id();
     let token = ready.get(RESUME_TOKEN).expect("a token").to_vec();
     let credential = ready.get(POOLER_TOKEN).expect("the credential").to_vec();
     let sub = decode(&session.request(FrameType::WatchSub, TlvMap::new()));
@@ -1551,32 +1551,32 @@ fn over_tls_a_fault_close_says_the_end_first_and_is_bounded_by_the_budget() {
     bytes.extend([0x3F, 0, 0, 0, 0]);
     bytes.extend(Frame::new(FrameType::Ping, tlv(&[]).encode()).encode());
     bytes.extend(Frame::new(FrameType::Ping, tlv(&[]).encode()).encode());
-    session.conn.write(&bytes);
+    session.conn().write(&bytes);
     let pong = session
-        .conn
+        .conn()
         .recv()
         .expect("the PING before the fault is answered");
     assert_eq!(pong.frame_type, FrameType::Pong, "{}", describe(&pong));
-    let fault = session.conn.recv().expect("the ERROR for the fault");
+    let fault = session.conn().recv().expect("the ERROR for the fault");
     assert_eq!(fault.frame_type, FrameType::Error, "{}", describe(&fault));
     assert!(
-        session.conn.ends_cleanly(Duration::from_secs(5)),
+        session.conn().ends_cleanly(Duration::from_secs(5)),
         "close_notify, then the end of the stream — not a reset"
     );
     std::thread::sleep(Duration::from_millis(50));
     let ping = Frame::new(FrameType::Ping, tlv(&[]).encode()).encode();
     session
-        .conn
+        .conn()
         .try_write_socket(&ping)
         .expect("within the budget the listener still reads");
     session
-        .conn
+        .conn()
         .try_write_socket(&ping)
         .expect("within the budget the listener still reads");
     std::thread::sleep(Duration::from_millis(2_500));
     let mut refused = false;
     for _ in 0..5 {
-        if session.conn.try_write_socket(&ping).is_err() {
+        if session.conn().try_write_socket(&ping).is_err() {
             refused = true;
             break;
         }

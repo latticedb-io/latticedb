@@ -42,6 +42,20 @@ impl Scram {
         format!("{}{}", self.gs2, self.client_first_bare)
     }
 
+    /// Whether the exchange is bound to the TLS channel (`scram_sha_256_plus`).
+    pub fn is_bound(&self) -> bool {
+        self.gs2.starts_with("p=")
+    }
+
+    /// The method the exchange runs under (SPEC-02 §4).
+    pub fn method(&self) -> &'static str {
+        if self.is_bound() {
+            lattice_wire::auth::AuthMethod::ScramSha256Plus.name()
+        } else {
+            lattice_wire::auth::AuthMethod::ScramSha256.name()
+        }
+    }
+
     /// The answer to the server-first.
     pub fn client_final(&mut self, server_first: &str) -> Result<String, ClientError> {
         let (mut salt, mut iterations) = (Vec::new(), 0u32);
@@ -196,12 +210,16 @@ mod tests {
         let two = Scram::new("alice", "s3cret", false).expect("the client");
         assert_ne!(one.client_first(), two.client_first());
         assert!(one.client_first().starts_with("n,,n=alice,r="));
+        assert!(!one.is_bound());
+        assert_eq!(one.method(), "scram_sha_256");
         let bound = Scram::new("alice", "s3cret", true).expect("the client");
         assert!(
             bound
                 .client_first()
                 .starts_with("p=tls-server-end-point,,n=alice,r=")
         );
+        assert!(bound.is_bound());
+        assert_eq!(bound.method(), "scram_sha_256_plus");
     }
 
     /// A server-first whose nonce does not extend the client's is refused.

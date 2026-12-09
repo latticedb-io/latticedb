@@ -45,67 +45,78 @@ use std::time::Duration;
 
 // -- the wire contract, as the specs number it ----------------------------------
 
-const REQUEST_ID: u16 = 0x0001;
+const REQUEST_ID: u16 = c::REQUEST_ID;
 
-const DATABASE: u16 = 0x0002;
+const DATABASE: u16 = c::DATABASE;
 
-const PROTOCOL_VERSION: u16 = 0x0010;
+const PROTOCOL_VERSION: u16 = c::PROTOCOL_VERSION;
 
-const CAPABILITIES: u16 = 0x0011;
+const CAPABILITIES: u16 = c::CAPABILITIES;
 
-const MAX_FRAME: u16 = 0x0012;
+const MAX_FRAME: u16 = c::MAX_FRAME;
 
-const CREDIT: u16 = 0x0020;
-const CREDIT_BYTES: u16 = 0x0023;
+const CREDIT: u16 = c::CREDIT;
+const CREDIT_BYTES: u16 = c::CREDIT_BYTES;
 
-const SESSION_SECRET: u16 = 0x0021;
+const SESSION_SECRET: u16 = c::SESSION_SECRET;
 
-const NONCE: u16 = 0x0030;
+const NONCE: u16 = c::NONCE;
 
-const ERROR_CODE: u16 = 0x0003;
+const ERROR_CODE: u16 = c::ERROR_CODE;
 
-const ERROR_HINT: u16 = 0x0004;
+const ERROR_HINT: u16 = c::ERROR_HINT;
 
-const ERROR_DETAIL: u16 = 0x0005;
+const ERROR_DETAIL: u16 = c::ERROR_DETAIL;
 
-const SESSION_ID: u16 = 0x0024;
+const SESSION_ID: u16 = c::SESSION_ID;
 
-const AUTH_METHOD: u16 = 0x0080;
+const AUTH_METHOD: u16 = c::AUTH_METHOD;
 
-const AUTH_STEP: u16 = 0x0081;
+const AUTH_STEP: u16 = c::AUTH_STEP;
 
-const AUTH_DATA: u16 = 0x0082;
+const AUTH_DATA: u16 = c::AUTH_DATA;
 
-const NODE: u16 = 0x0090;
+const NODE: u16 = c::NODE;
 
-const FIRST_LSN: u16 = 0x0092;
+const FIRST_LSN: u16 = c::FIRST_LSN;
 
-const LAST_LSN: u16 = 0x0093;
+const LAST_LSN: u16 = c::LAST_LSN;
 
-const WATCH_ID: u16 = 0x0070;
+const WATCH_ID: u16 = wt::WATCH_ID;
 
-const CURRENT_EPOCH: u16 = 0x0071;
+const CURRENT_EPOCH: u16 = wt::CURRENT_EPOCH;
+
+/// The registries the tags below are named from (§12.22): a harness tag is
+/// the wire crate's own number, never a copy of it.
+use lattice_wire::control::tags as c;
+use lattice_wire::reads::arrow_tags as at;
+use lattice_wire::reads::cursor_tags as ct;
+use lattice_wire::reads::node_tags as nt;
+use lattice_wire::reads::read_tags as rt;
+use lattice_wire::reads::result_tags as xt;
+use lattice_wire::schema::schema_tags as st;
+use lattice_wire::watches::watch_tags as wt;
 
 /// WATCH_SUB: the epoch the client has seen.
-const MIN_EPOCH: u16 = 0x0074;
+const MIN_EPOCH: u16 = wt::MIN_EPOCH;
 
-const EVENT_EPOCH: u16 = 0x0075;
+const EVENT_EPOCH: u16 = wt::EVENT_EPOCH;
 
-const EVENT_KIND: u16 = 0x0076;
+const EVENT_KIND: u16 = wt::EVENT_KIND;
 
-const EVENT_NODE: u16 = 0x0077;
+const EVENT_NODE: u16 = wt::EVENT_NODE;
 
-const EVENT_TRANSITION: u16 = 0x0079;
+const EVENT_TRANSITION: u16 = wt::EVENT_TRANSITION;
 
-const KINDS: u16 = 0x0073;
+const KINDS: u16 = wt::KINDS;
 
-const RESUME_TOKEN: u16 = 0x0022;
+const RESUME_TOKEN: u16 = c::RESUME_TOKEN;
 
-const ROLE: u16 = 0x00A0;
+const ROLE: u16 = w::GRANT_ROLE;
 
-const GRANT_SUBJECT: u16 = 0x00A1;
+const GRANT_SUBJECT: u16 = w::GRANT_SUBJECT;
 
-const GRANT_TARGET: u16 = 0x00A2;
+const GRANT_TARGET: u16 = w::GRANT_TARGET;
 
 const PIPELINE: u64 = 1 << 6;
 
@@ -142,7 +153,7 @@ const STARTTLS_CAP: u64 = 1 << 7;
 /// `Capabilities::ARROW` (§3): the bulk reads' answers (§12.13).
 const ARROW_CAP: u64 = 1 << 0;
 
-const RESUME_TTL: u16 = 0x0006;
+const RESUME_TTL: u16 = c::RESUME_TTL;
 
 /// The listener's parameters a test may tune; the rest are fixed here.
 #[derive(Clone)]
@@ -383,11 +394,27 @@ fn try_start(
 }
 
 // -- a wire client ---------------------------------------------------------------
+//
+// The client half of the harness is the product's (`lattice-client`, T-514):
+// the handshake, the exchanges, a session's requests, replies and credit run
+// through the crate, on the harness's connection. What stays here is what a
+// test needs beside a client: raw reads and writes to probe the host, and a
+// record of what the crate read.
 
-enum Conn {
+/// The name the test PKI's server certificate carries (§12.25).
+const SERVER_NAME: &str = "localhost";
+
+/// The budget of every call the client crate makes on a harness connection.
+const BUDGET: Duration = Duration::from_secs(10);
+
+/// A connection that said no HELLO negotiated no clamp.
+const UNBOUNDED: u64 = u64::MAX;
+
+/// What the socket is: a Unix socket, TCP, or TCP under TLS — the test
+/// client's side (§12.25).
+enum Wire {
     Uds(UnixStream),
     Tcp(TcpStream),
-    /// A TCP connection under TLS, the test client's side (§12.25).
     Tls(Box<TlsClient>),
 }
 
@@ -436,15 +463,50 @@ impl Write for Tap {
     }
 }
 
+/// A connection: its socket, and what the client crate read through it.
+/// The crate speaks on it — it is the crate's `Transport` — and a test
+/// reads and writes raw on it. What a test reads raw is its own; what the
+/// crate read is kept whole, for a test that inspects what the host sent
+/// (the method an AUTH step names).
+struct Conn {
+    wire: Wire,
+    /// What PARAMS said of the frame clamp: the crate refuses above it.
+    max_frame: u64,
+    /// The frames the crate read, in order.
+    read: Vec<Frame>,
+    /// The bytes of a frame the crate began.
+    begun: Vec<u8>,
+}
+
 enum ReadOutcome {
     Filled,
     Eof,
     Idle,
 }
 
+/// What the client crate needs for a TLS handshake: the test's
+/// configuration, and the name the test PKI's certificate carries.
+fn client_tls(config: Arc<rustls::ClientConfig>) -> lattice_client::transport::Tls {
+    lattice_client::transport::Tls {
+        config,
+        server_name: SERVER_NAME.to_string(),
+    }
+}
+
 impl Conn {
+    fn plain(wire: Wire) -> Self {
+        Self {
+            wire,
+            max_frame: UNBOUNDED,
+            read: Vec::new(),
+            begun: Vec::new(),
+        }
+    }
+
     fn uds(path: &Path) -> Self {
-        Self::Uds(UnixStream::connect(path).expect("connect uds"))
+        Self::plain(Wire::Uds(
+            UnixStream::connect(path).expect("connect uds"),
+        ))
     }
 
     /// The same, from a given local address — a pooler's connection comes
@@ -496,7 +558,7 @@ impl Conn {
             Some(std::net::IpAddr::V6(_)) => panic!("the tests bind IPv4 loopback addresses"),
         };
         stream.set_nodelay(true).expect("TCP_NODELAY");
-        Self::Tcp(stream)
+        Self::plain(Wire::Tcp(stream))
     }
 
     /// A TCP client as §5 asks every client to be (DEC-36): no Nagle — a
@@ -504,82 +566,62 @@ impl Conn {
     fn tcp(addr: SocketAddr) -> Self {
         let stream = TcpStream::connect(addr).expect("connect tcp");
         stream.set_nodelay(true).expect("TCP_NODELAY");
-        Self::Tcp(stream)
+        Self::plain(Wire::Tcp(stream))
     }
 
     fn timeout(&self, d: Option<Duration>) {
-        match self {
-            Conn::Uds(s) => s.set_read_timeout(d).expect("timeout"),
-            Conn::Tcp(s) => s.set_read_timeout(d).expect("timeout"),
-            Conn::Tls(s) => s.stream.sock.sock.set_read_timeout(d).expect("timeout"),
+        match &self.wire {
+            Wire::Uds(s) => s.set_read_timeout(d).expect("timeout"),
+            Wire::Tcp(s) => s.set_read_timeout(d).expect("timeout"),
+            Wire::Tls(s) => s.stream.sock.sock.set_read_timeout(d).expect("timeout"),
         }
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        let written = match self {
-            Conn::Uds(s) => s.write_all(bytes),
-            Conn::Tcp(s) => s.write_all(bytes),
-            Conn::Tls(s) => s.write_frame(bytes),
+        let written = match &mut self.wire {
+            Wire::Uds(s) => s.write_all(bytes),
+            Wire::Tcp(s) => s.write_all(bytes),
+            Wire::Tls(s) => s.write_frame(bytes),
         };
         written.expect("write");
     }
 
-    /// STARTTLS as a test client does it (§12.25): the handshake follows
-    /// the frame, trusting `config`'s roots and presenting what it carries.
+    /// The TLS handshake of STARTTLS on this connection (§12.25): the
+    /// client crate's step, trusting `config`'s roots and presenting what
+    /// it carries. The STARTTLS frame itself was sent before.
     fn start_tls(self, config: Arc<rustls::ClientConfig>) -> Self {
-        let Conn::Tcp(sock) = self else {
-            panic!("STARTTLS on a connection that is not TCP");
-        };
-        let name = "localhost".try_into().expect("a server name");
-        let conn = rustls::ClientConnection::new(config, name).expect("a TLS client");
-        let mut stream = rustls::StreamOwned::new(
-            conn,
-            Tap {
-                sock,
-                written: Arc::new(std::sync::Mutex::new(Vec::new())),
-            },
-        );
-        stream
-            .conn
-            .complete_io(&mut stream.sock)
-            .expect("the TLS handshake");
-        Self::Tls(Box::new(TlsClient { stream }))
+        self.try_start_tls(config).expect("the TLS handshake")
     }
 
-    /// STARTTLS as a test client does it, refusing a handshake the server
-    /// does not complete: the error, and the connection is gone.
-    fn try_start_tls(self, config: Arc<rustls::ClientConfig>) -> Result<Self, String> {
-        let Conn::Tcp(sock) = self else {
-            return Err("STARTTLS on a connection that is not TCP".into());
-        };
-        let name = "localhost".try_into().expect("a server name");
-        let conn = rustls::ClientConnection::new(config, name).expect("a TLS client");
-        let mut stream = rustls::StreamOwned::new(
-            conn,
-            Tap {
-                sock,
-                written: Arc::new(std::sync::Mutex::new(Vec::new())),
-            },
-        );
-        stream
-            .conn
-            .complete_io(&mut stream.sock)
+    /// The same, refusing a handshake the server does not complete: the
+    /// error, and the connection is gone.
+    fn try_start_tls(mut self, config: Arc<rustls::ClientConfig>) -> Result<Self, String> {
+        lattice_client::Transport::upgrade_tls(&mut self, &client_tls(config), BUDGET)
             .map_err(|e| e.to_string())?;
-        Ok(Self::Tls(Box::new(TlsClient { stream })))
+        Ok(self)
     }
 
     /// The negotiated TLS version of a connection under TLS.
     fn tls_version(&self) -> rustls::ProtocolVersion {
-        let Conn::Tls(s) = self else {
+        let Wire::Tls(s) = &self.wire else {
             panic!("not a TLS connection");
         };
         s.stream.conn.protocol_version().expect("a negotiated version")
     }
 
+    /// The plain socket under a TCP connection — for a test that reads
+    /// what is not a frame (a TLS alert).
+    fn tcp_socket(&mut self) -> Option<&mut TcpStream> {
+        match &mut self.wire {
+            Wire::Tcp(sock) => Some(sock),
+            _ => None,
+        }
+    }
+
     /// Whether a TLS connection ended with the peer's close_notify: `None`
     /// on a connection that is not under TLS or has not ended.
     fn ends_with_close_notify(&mut self) -> Option<bool> {
-        let Conn::Tls(s) = self else {
+        let Wire::Tls(s) = &mut self.wire else {
             return None;
         };
         let mut byte = [0u8; 1];
@@ -594,7 +636,7 @@ impl Conn {
     /// Every byte that left the socket of a TLS connection — ciphertext,
     /// as the wire carried it.
     fn written(&self) -> Vec<u8> {
-        let Conn::Tls(s) = self else {
+        let Wire::Tls(s) = &self.wire else {
             panic!("not a TLS connection");
         };
         s.stream.sock.written.lock().map(|w| w.clone()).expect("the tap")
@@ -603,12 +645,12 @@ impl Conn {
     fn read(&mut self, buf: &mut [u8]) -> ReadOutcome {
         let mut filled = 0;
         while filled < buf.len() {
-            let got = match self {
-                Conn::Uds(s) => s.read(&mut buf[filled..]),
-                Conn::Tcp(s) => s.read(&mut buf[filled..]),
+            let got = match &mut self.wire {
+                Wire::Uds(s) => s.read(&mut buf[filled..]),
+                Wire::Tcp(s) => s.read(&mut buf[filled..]),
                 // A TLS connection that errored — the server's fatal
                 // alert, a missing close_notify — is over.
-                Conn::Tls(s) => s.stream.read(&mut buf[filled..]).map_err(|e| {
+                Wire::Tls(s) => s.stream.read(&mut buf[filled..]).map_err(|e| {
                     if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
                         e
                     } else {
@@ -689,10 +731,10 @@ impl Conn {
     fn ends_cleanly(&mut self, within: Duration) -> bool {
         self.timeout(Some(within));
         let mut byte = [0u8; 1];
-        let got = match self {
-            Conn::Uds(s) => s.read(&mut byte),
-            Conn::Tcp(s) => s.read(&mut byte),
-            Conn::Tls(s) => s.stream.read(&mut byte),
+        let got = match &mut self.wire {
+            Wire::Uds(s) => s.read(&mut byte),
+            Wire::Tcp(s) => s.read(&mut byte),
+            Wire::Tls(s) => s.stream.read(&mut byte),
         };
         matches!(got, Ok(0))
     }
@@ -700,10 +742,10 @@ impl Conn {
     /// Write, and say whether the socket took it — a write after the peer
     /// closed is refused by the socket, which `write` would panic on.
     fn try_write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        match self {
-            Conn::Uds(s) => s.write_all(bytes),
-            Conn::Tcp(s) => s.write_all(bytes),
-            Conn::Tls(s) => s.stream.write_all(bytes),
+        match &mut self.wire {
+            Wire::Uds(s) => s.write_all(bytes),
+            Wire::Tcp(s) => s.write_all(bytes),
+            Wire::Tls(s) => s.stream.write_all(bytes),
         }
     }
 
@@ -711,10 +753,10 @@ impl Conn {
     /// bytes: under TLS the bytes go out as they are, not as records — a
     /// fault close reads and discards them without decrypting (DEC-51).
     fn try_write_socket(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        match self {
-            Conn::Uds(s) => s.write_all(bytes),
-            Conn::Tcp(s) => s.write_all(bytes),
-            Conn::Tls(s) => s.stream.sock.write_all(bytes),
+        match &mut self.wire {
+            Wire::Uds(s) => s.write_all(bytes),
+            Wire::Tcp(s) => s.write_all(bytes),
+            Wire::Tls(s) => s.stream.sock.write_all(bytes),
         }
     }
 
@@ -723,6 +765,108 @@ impl Conn {
         self.timeout(Some(within));
         let mut byte = [0u8; 1];
         matches!(self.read(&mut byte), ReadOutcome::Eof)
+    }
+
+    /// A frame the client crate read whole is kept, in order.
+    fn record(&mut self, bytes: &[u8]) {
+        self.begun.extend_from_slice(bytes);
+        while self.begun.len() >= 5 {
+            let len =
+                u32::from_le_bytes([self.begun[1], self.begun[2], self.begun[3], self.begun[4]])
+                    as usize;
+            if self.begun.len() < 5 + len {
+                return;
+            }
+            let payload = self.begun[5..5 + len].to_vec();
+            let frame_type = FrameType::from_byte(self.begun[0]).expect("a known frame type");
+            self.begun.drain(..5 + len);
+            self.read.push(Frame::new(frame_type, payload));
+        }
+    }
+
+    /// A mark: how many frames the crate has read so far.
+    fn mark(&self) -> usize {
+        self.read.len()
+    }
+
+    /// The frames the client crate read since `mark`.
+    fn read_since(&self, mark: usize) -> Vec<Frame> {
+        self.read[mark..].to_vec()
+    }
+}
+
+/// The harness's connection is the client crate's transport (T-514): what
+/// it reads and writes is kept whole for a test, and STARTTLS is in place.
+impl lattice_client::Transport for Conn {
+    fn send(
+        &mut self,
+        bytes: &[u8],
+        _budget: Duration,
+    ) -> Result<(), lattice_client::ClientError> {
+        let sent = match &mut self.wire {
+            Wire::Uds(s) => std::io::Write::write_all(s, bytes),
+            Wire::Tcp(s) => std::io::Write::write_all(s, bytes),
+            // Written as the test client writes: out at once, and no
+            // waiting for the server to speak.
+            Wire::Tls(s) => s.write_frame(bytes),
+        };
+        sent.map_err(lattice_client::ClientError::Io)
+    }
+
+    fn receive_exact(
+        &mut self,
+        buf: &mut [u8],
+        budget: Duration,
+    ) -> Result<(), lattice_client::ClientError> {
+        self.timeout(Some(budget));
+        match self.read(buf) {
+            ReadOutcome::Filled => {
+                self.record(buf);
+                Ok(())
+            }
+            ReadOutcome::Eof => Err(lattice_client::ClientError::Eof),
+            ReadOutcome::Idle => Err(lattice_client::ClientError::Idle {
+                waiting_for: "a frame",
+            }),
+        }
+    }
+
+    fn upgrade_tls(
+        &mut self,
+        tls: &lattice_client::transport::Tls,
+        _budget: Duration,
+    ) -> Result<(), lattice_client::ClientError> {
+        let Wire::Tcp(sock) = &mut self.wire else {
+            return Err(lattice_client::ClientError::Unexpected {
+                wanted: "a TCP stream under STARTTLS",
+                got: "a stream that is not TCP".into(),
+            });
+        };
+        // A second descriptor of the same socket: the plain one stays until
+        // the TLS stream replaces it in place.
+        let second = sock
+            .try_clone()
+            .map_err(lattice_client::ClientError::Io)?;
+        let name: rustls::pki_types::ServerName<'static> = tls
+            .server_name
+            .clone()
+            .try_into()
+            .map_err(|e| lattice_client::ClientError::Tls(format!("the server name: {e}")))?;
+        let conn = rustls::ClientConnection::new(Arc::clone(&tls.config), name)
+            .map_err(|e| lattice_client::ClientError::Tls(e.to_string()))?;
+        let mut stream = rustls::StreamOwned::new(
+            conn,
+            Tap {
+                sock: second,
+                written: Arc::new(std::sync::Mutex::new(Vec::new())),
+            },
+        );
+        stream
+            .conn
+            .complete_io(&mut stream.sock)
+            .map_err(|e| lattice_client::ClientError::Tls(e.to_string()))?;
+        self.wire = Wire::Tls(Box::new(TlsClient { stream }));
+        Ok(())
     }
 }
 
@@ -762,31 +906,70 @@ fn decode(frame: &Frame) -> TlvMap {
     TlvMap::decode(&frame.payload).expect("the payload decodes as TLV")
 }
 
-/// One established session: `request` sends a frame with the next
-/// request_id and reads the next frame.
+/// One established session: the client crate's session over the harness's
+/// connection (T-514) — a request and its reply by request id, the credit
+/// renewed as it reads (§6), the host's PING answered — and what a test
+/// reads beside it.
 struct Session {
-    conn: Conn,
-    session_id: u64,
-    secret: Vec<u8>,
-    /// Empty unless the session negotiated RESUME.
-    token: Vec<u8>,
-    next: u64,
+    inner: lattice_client::Session<Conn>,
     /// EVENT frames that came ahead of a reply: the server pushes events
     /// the moment the kernel commits them, not at the client's next request.
     early: Vec<TlvMap>,
     /// NOTICE frames that came ahead of a reply (§6): the watch, and what
     /// happened to it — 1 paused, 2 resumed.
     notices: Vec<(u64, u16)>,
-    /// The frames the server may still send under the client's grant, and
-    /// the level under which the client renews (§6: "renews on consumption").
-    credit: u32,
-    credit_floor: u32,
-    /// Whether the client renews by itself; a test that pins the window
-    /// exactly turns it off and renews by hand.
-    auto_renew: bool,
+}
+
+/// A session the client crate made of a connection and its READY.
+fn session_over(
+    conn: Conn,
+    ready: &TlvMap,
+) -> Result<lattice_client::Session<Conn>, lattice_client::ClientError> {
+    let bound = conn.max_frame;
+    lattice_client::Session::from_ready(conn, ready, bound, BUDGET)
 }
 
 impl Session {
+    /// What the crate's session kept while it read — the events and the
+    /// notices that came ahead of a reply — moved into what the test reads.
+    fn absorb(&mut self) {
+        self.early.extend(self.inner.events());
+        for notice in self.inner.notices() {
+            self.notices.push(notice_of_map(&notice));
+        }
+    }
+
+    /// The connection under the session: a test reads and writes raw on it.
+    fn conn(&mut self) -> &mut Conn {
+        self.inner.transport()
+    }
+
+    fn session_id(&self) -> u64 {
+        self.inner.session_id()
+    }
+
+    /// The secret CANCEL proves a right with.
+    fn secret(&self) -> &[u8] {
+        self.inner.secret()
+    }
+
+    /// The token the session resumes by; empty when none was issued.
+    fn token(&self) -> &[u8] {
+        self.inner.token()
+    }
+
+    /// Whether the client renews by itself; a test that pins the window
+    /// exactly turns it off and renews by hand.
+    fn set_auto_renew(&mut self, on: bool) {
+        self.inner.set_auto_renew(on);
+    }
+
+    /// Flow control by hand: what the host may still send, as the session
+    /// counts it, and the level under which the session renews.
+    fn set_credit(&mut self, remaining: u32, floor: u32) {
+        self.inner.set_credit(remaining, floor);
+    }
+
     /// HELLO → PARAMS → AUTH (`uds_peer`) → READY, asserting each step. The
     /// client asks for twice the host's clamp and gets the clamp (WPT-10.1).
     fn connect_uds(fx: &Fixture, tune: &Tune, expected_id: u64) -> Self {
@@ -799,23 +982,9 @@ impl Session {
         let mut conn = Conn::uds(&fx.sock);
         let params = hello(&mut conn, PIPELINE | WATCH, tune.max_frame * 2);
         assert_eq!(params.get_u64(MAX_FRAME), Some(tune.max_frame));
-        auth(&mut conn, "uds_peer", 1, "");
-        let ready = conn.recv().expect("READY");
-        assert_eq!(ready.frame_type, FrameType::Ready);
-        let r = decode(&ready);
-        assert!(r.get_u64(SESSION_ID).is_some(), "a session id");
-        Self {
-            session_id: 0,
-            conn,
-            secret: r.get(SESSION_SECRET).unwrap_or(&[]).to_vec(),
-            token: r.get(RESUME_TOKEN).unwrap_or(&[]).to_vec(),
-            next: 1,
-            early: Vec::new(),
-            notices: Vec::new(),
-            credit: granted_credit(&r),
-            credit_floor: granted_credit(&r) / 2,
-            auto_renew: true,
-        }
+        let ready = auth_peer(&mut conn).unwrap_or_else(|e| panic!("READY: {e}"));
+        assert!(ready.get_u64(SESSION_ID).is_some(), "a session id");
+        Self::wrapped(session_over(conn, &ready))
     }
 
     /// The same with the capabilities the test chooses.
@@ -833,10 +1002,8 @@ impl Session {
             Some(tune.max_frame),
             "PARAMS clamps the frame size to the host's"
         );
-        auth(&mut conn, "uds_peer", 1, "");
-        let ready = conn.recv().expect("READY");
-        assert_eq!(ready.frame_type, FrameType::Ready);
-        Self::from_ready(conn, &decode(&ready), expected_id)
+        let ready = auth_peer(&mut conn).unwrap_or_else(|e| panic!("READY: {e}"));
+        Self::from_ready(conn, &ready, expected_id)
     }
 
     fn from_ready(conn: Conn, r: &TlvMap, expected_id: u64) -> Self {
@@ -849,62 +1016,49 @@ impl Session {
             "a resume token is issued whole or not at all"
         );
         assert_ne!(token, secret, "the token is not the secret");
-        let credit = granted_credit(r);
+        Self::wrapped(session_over(conn, r))
+    }
+
+    /// The crate's session, or why READY could not make one.
+    fn wrapped(
+        made: Result<lattice_client::Session<Conn>, lattice_client::ClientError>,
+    ) -> Self {
         Self {
-            conn,
-            session_id: expected_id,
-            secret: secret.to_vec(),
-            token,
-            next: 1,
+            inner: made.unwrap_or_else(|e| panic!("READY: {e}")),
             early: Vec::new(),
             notices: Vec::new(),
-            credit,
-            credit_floor: credit / 2,
-            auto_renew: true,
         }
     }
 
     /// End the connection without BYE — a crash, as the server sees it —
     /// and hand back the token the session was resumable by.
     fn crash(self) -> Vec<u8> {
-        self.token
+        self.inner.token().to_vec()
     }
 
     /// Every EVENT waiting for this session: those kept from ahead of a
-    /// reply, then those already on the connection — no renewal.
+    /// reply, then those already on the connection — read raw, with no
+    /// renewal (a test that holds a window renews by hand; the client
+    /// crate's `poll` renews as it reads, and is not what a stall test
+    /// reads through).
     fn events(&mut self) -> Vec<TlvMap> {
         let mut events = std::mem::take(&mut self.early);
-        events.extend(raw_events(&mut self.conn));
+        events.extend(raw_events(self.conn()));
         events
-    }
-
-    /// PING and read until its PONG: every frame before it is an EVENT.
-    fn ping_until_pong(&mut self) -> Vec<TlvMap> {
-        let id = self.send(FrameType::Ping, tlv(&[(NONCE, u64le(7))]));
-        let mut events = Vec::new();
-        loop {
-            let f = self.conn.recv().expect("a frame");
-            if f.frame_type == FrameType::Pong && decode(&f).get_u64(REQUEST_ID) == Some(id) {
-                return events;
-            }
-            if f.frame_type == FrameType::Notice {
-                self.notices.push(notice_of(&f));
-                continue;
-            }
-            assert_eq!(f.frame_type, FrameType::Event, "{}", describe(&f));
-            events.push(decode(&f));
-        }
     }
 
     /// Renew the credit like a consuming client must (§6, §12.21), then
     /// settle: the PONG of a PING sent after the WINDOW_UPDATE comes after
     /// everything the renewal released, so no frame of it leaks past here.
+    /// The events that came before the PONG are the answer.
     fn settle(&mut self) -> Vec<TlvMap> {
-        self.conn.send(
-            FrameType::WindowUpdate,
-            &tlv(&[(REQUEST_ID, u64le(0)), (CREDIT, u32le(64))]),
-        );
-        self.ping_until_pong()
+        let kept = std::mem::take(&mut self.early);
+        self.inner
+            .renew()
+            .unwrap_or_else(|e| panic!("the renewal: {e}"));
+        self.inner.ping().unwrap_or_else(|e| panic!("a PONG: {e}"));
+        self.absorb();
+        std::mem::replace(&mut self.early, kept)
     }
 
     /// Everything the session has waiting, then the credit renewed and
@@ -917,66 +1071,29 @@ impl Session {
 
     /// Send a request and read to its reply; EVENT frames pushed ahead of
     /// the reply are kept in `early`. Like a consuming client, the session
-    /// renews its credit as it reads (§6): every [`RENEW_EVERY`] replies.
+    /// renews its credit as it reads (§6).
     fn request(&mut self, ft: FrameType, mut map: TlvMap) -> Frame {
-        map.put_u64(REQUEST_ID, self.next);
-        self.next += 1;
-        self.conn.send(ft, &map);
+        self.inner
+            .send(ft, &mut map)
+            .unwrap_or_else(|e| panic!("send {ft:?}: {e}"));
         self.reply_of()
     }
 
     /// Frames until this session's next reply, EVENT and NOTICE frames kept.
     fn reply_of(&mut self) -> Frame {
-        loop {
-            let f = self.conn.recv().expect("a reply");
-            self.consumed();
-            match f.frame_type {
-                FrameType::Event => {
-                    self.early.push(decode(&f));
-                }
-                FrameType::Notice => self.notices.push(notice_of(&f)),
-                // The server's keepalive (§5): answered with its nonce, and
-                // the reply waited on.
-                FrameType::Ping => {
-                    let mut pong = TlvMap::new();
-                    pong.put_u64(REQUEST_ID, 0);
-                    pong.put_u64(NONCE, decode(&f).get_u64(NONCE).unwrap_or(0));
-                    self.conn.send(FrameType::Pong, &pong);
-                }
-                _ => return f,
-            }
-        }
-    }
-
-    /// A frame read is a frame of the grant spent: under the floor, the
-    /// client renews before the next one.
-    fn consumed(&mut self) {
-        self.credit = self.credit.saturating_sub(1);
-        if self.auto_renew && self.credit <= self.credit_floor {
-            self.renew();
-            self.credit += 64;
-        }
-    }
-
-    /// A credit renewal: frames and bytes, as §6's window has both.
-    fn renew(&mut self) {
-        self.conn.send(
-            FrameType::WindowUpdate,
-            &tlv(&[
-                (REQUEST_ID, u64le(0)),
-                (CREDIT, u32le(64)),
-                (CREDIT_BYTES, u64le(1 << 20)),
-            ]),
-        );
+        let frame = self
+            .inner
+            .reply_frame()
+            .unwrap_or_else(|e| panic!("a reply: {e}"));
+        self.absorb();
+        frame
     }
 
     /// Send now, read later (pipelining).
     fn send(&mut self, ft: FrameType, mut map: TlvMap) -> u64 {
-        map.put_u64(REQUEST_ID, self.next);
-        let id = self.next;
-        self.next += 1;
-        self.conn.send(ft, &map);
-        id
+        self.inner
+            .send(ft, &mut map)
+            .unwrap_or_else(|e| panic!("send {ft:?}: {e}"))
     }
 
     fn create(&mut self, node_type: &str, parent: Option<u32>) -> Frame {
@@ -1015,93 +1132,33 @@ impl Session {
     }
 
     fn bye(self) {
-        let mut map = TlvMap::new();
-        map.put_u64(REQUEST_ID, self.next);
-        let mut conn = self.conn;
-        conn.send(FrameType::Bye, &map);
+        self.inner.bye().expect("BYE");
     }
 }
 
 /// HELLO and PARAMS are the client crate's (T-514): the harness speaks on
-/// `Conn`, the crate runs the handshake.
+/// `Conn`, the crate runs the handshake. PARAMS as it came.
 fn hello(conn: &mut Conn, caps: u64, client_max_frame: u64) -> TlvMap {
-    lattice_client::handshake::hello(
+    hello_named(conn, "db", caps, client_max_frame)
+}
+
+/// The same naming a database; the connection remembers the clamp PARAMS
+/// carried — the client crate refuses a frame above it.
+fn hello_named(conn: &mut Conn, database: &str, caps: u64, client_max_frame: u64) -> TlvMap {
+    let params = lattice_client::handshake::hello(
         conn,
-        "db",
+        database,
         caps,
         client_max_frame,
-        Duration::from_secs(10),
+        BUDGET,
     )
-    .unwrap_or_else(|e| panic!("PARAMS: {e}"))
-    .raw
+    .unwrap_or_else(|e| panic!("PARAMS: {e}"));
+    conn.max_frame = params.max_frame.min(client_max_frame);
+    params.raw
 }
 
-/// The harness's connection is a transport the client crate speaks on
-/// (T-514): what it reads and writes, and STARTTLS in place.
-impl lattice_client::Transport for Conn {
-    fn send(
-        &mut self,
-        bytes: &[u8],
-        _budget: Duration,
-    ) -> Result<(), lattice_client::ClientError> {
-        let sent = match self {
-            Conn::Uds(s) => std::io::Write::write_all(s, bytes),
-            Conn::Tcp(s) => std::io::Write::write_all(s, bytes),
-            Conn::Tls(s) => std::io::Write::write_all(&mut s.stream, bytes),
-        };
-        sent.map_err(lattice_client::ClientError::Io)
-    }
-
-    fn receive_exact(
-        &mut self,
-        buf: &mut [u8],
-        budget: Duration,
-    ) -> Result<(), lattice_client::ClientError> {
-        self.timeout(Some(budget));
-        match self.read(buf) {
-            ReadOutcome::Filled => Ok(()),
-            ReadOutcome::Eof => Err(lattice_client::ClientError::Eof),
-            ReadOutcome::Idle => Err(lattice_client::ClientError::Idle {
-                waiting_for: "a frame",
-            }),
-        }
-    }
-
-    fn upgrade_tls(
-        &mut self,
-        tls: &lattice_client::transport::Tls,
-        _budget: Duration,
-    ) -> Result<(), lattice_client::ClientError> {
-        let Conn::Tcp(sock) = self else {
-            return Err(lattice_client::ClientError::Unexpected {
-                wanted: "a TCP stream under STARTTLS",
-                got: "a stream that is not TCP".into(),
-            });
-        };
-        // A second descriptor of the same socket: the plain one stays until
-        // the TLS stream replaces it in place.
-        let second = sock
-            .try_clone()
-            .map_err(lattice_client::ClientError::Io)?;
-        let name = "localhost".try_into().expect("a server name");
-        let conn = rustls::ClientConnection::new(Arc::clone(&tls.config), name)
-            .map_err(|e| lattice_client::ClientError::Tls(e.to_string()))?;
-        let mut stream = rustls::StreamOwned::new(
-            conn,
-            Tap {
-                sock: second,
-                written: Arc::new(std::sync::Mutex::new(Vec::new())),
-            },
-        );
-        stream
-            .conn
-            .complete_io(&mut stream.sock)
-            .map_err(|e| lattice_client::ClientError::Tls(e.to_string()))?;
-        *self = Conn::Tls(Box::new(TlsClient { stream }));
-        Ok(())
-    }
-}
-
+/// AUTH as a test sends it by hand — any method, a probe of the host's
+/// answer.
 fn auth(conn: &mut Conn, method: &str, step: u8, data: &str) {
     let map = tlv(&[
         (REQUEST_ID, u64le(2)),
@@ -1112,41 +1169,39 @@ fn auth(conn: &mut Conn, method: &str, step: u8, data: &str) {
     conn.send(FrameType::Auth, &map);
 }
 
+/// AUTH `uds_peer` on a connection that sent its HELLO — the client
+/// crate's step: READY's payload, or what came instead.
+fn auth_peer(conn: &mut Conn) -> Result<TlvMap, lattice_client::ClientError> {
+    use lattice_client::handshake::AuthEnd;
+    let bound = conn.max_frame;
+    match lattice_client::handshake::auth_peer(conn, bound, BUDGET)? {
+        AuthEnd::Ready(ready) => Ok(ready),
+        AuthEnd::Refused(refused) => Err(refused),
+    }
+}
+
 /// The ERROR's code, hint and detail — the frame must be an ERROR.
 fn error_of(frame: &Frame) -> (u16, String, String) {
     assert_eq!(frame.frame_type, FrameType::Error, "{}", describe(frame));
-    let t = decode(frame);
-    let code = t
-        .get(ERROR_CODE)
-        .and_then(|b| <[u8; 2]>::try_from(b).ok())
-        .map(u16::from_le_bytes)
-        .expect("code");
-    (
-        code,
-        t.get_str(ERROR_HINT).unwrap_or("").to_string(),
-        t.get_str(ERROR_DETAIL).unwrap_or("").to_string(),
-    )
-}
-
-/// The frames a READY grants (§6): the client's window.
-fn granted_credit(ready: &TlvMap) -> u32 {
-    ready
-        .get(CREDIT)
-        .and_then(|b| <[u8; 4]>::try_from(b).ok())
-        .map(u32::from_le_bytes)
-        .expect("the credit READY grants")
+    match lattice_client::handshake::refused(frame).expect("the ERROR decodes") {
+        lattice_client::ClientError::Refused { code, hint, detail } => (code, hint, detail),
+        other => panic!("an ERROR is a refusal: {other}"),
+    }
 }
 
 /// What a NOTICE says: the watch, and what happened to it.
 fn notice_of(frame: &Frame) -> (u64, u16) {
     assert_eq!(frame.frame_type, FrameType::Notice, "{}", describe(frame));
-    let t = decode(frame);
+    notice_of_map(&decode(frame))
+}
+
+fn notice_of_map(t: &TlvMap) -> (u64, u16) {
     let what = t
-        .get(0x0170)
+        .get(lattice_wire::reads::notice_tags::NOTICE)
         .and_then(|b| <[u8; 2]>::try_from(b).ok())
         .map(u16::from_le_bytes)
         .expect("a notice kind");
-    (t.get_u64(0x0171).expect("a watch id"), what)
+    (t.get_u64(lattice_wire::reads::notice_tags::WATCH_ID).expect("a watch id"), what)
 }
 
 fn describe(frame: &Frame) -> String {
@@ -1164,9 +1219,8 @@ fn describe(frame: &Frame) -> String {
 
 fn node_of(frame: &Frame) -> u32 {
     assert_eq!(frame.frame_type, FrameType::Ack, "{}", describe(frame));
-    get_u32(&decode(frame), NODE).expect("node id in the ACK")
+    lattice_client::request::node_of(frame).expect("node id in the ACK")
 }
-
 // -- state through the kernel the listener hands back ----------------------------
 
 fn nodes(kernel: &Kernel) -> usize {
@@ -1205,13 +1259,10 @@ fn connect_eventually(fx: &Fixture, expected_id: u64) -> Session {
     for _ in 0..200 {
         let mut conn = Conn::uds(&fx.sock);
         hello(&mut conn, PIPELINE | WATCH, 64 * 1024);
-        auth(&mut conn, "uds_peer", 1, "");
-        match conn.recv() {
-            Some(f) if f.frame_type == FrameType::Ready => {
-                return Session::from_ready(conn, &decode(&f), expected_id);
-            }
-            _ => std::thread::sleep(Duration::from_millis(20)),
+        if let Ok(ready) = auth_peer(&mut conn) {
+            return Session::from_ready(conn, &ready, expected_id);
         }
+        std::thread::sleep(Duration::from_millis(20));
     }
     panic!("the listener never admitted the session");
 }
@@ -1234,11 +1285,11 @@ fn raw_frames(conn: &mut Conn) -> (Vec<TlvMap>, Vec<(u64, u16)>) {
             FrameType::Notice => {
                 let t = decode(&f);
                 let what = t
-                    .get(0x0170)
+                    .get(lattice_wire::reads::notice_tags::NOTICE)
                     .and_then(|b| <[u8; 2]>::try_from(b).ok())
                     .map(u16::from_le_bytes)
                     .expect("a notice kind");
-                notices.push((t.get_u64(0x0171).expect("a watch id"), what));
+                notices.push((t.get_u64(lattice_wire::reads::notice_tags::WATCH_ID).expect("a watch id"), what));
             }
             other => panic!("{} on a watch stream", describe(&Frame::new(other, Vec::new())).split_whitespace().next().unwrap_or("a frame")),
         }
@@ -1291,49 +1342,44 @@ impl ScramClient {
     fn client_first(&self) -> String {
         self.0.client_first()
     }
-
-    fn client_final(&mut self, server_first: &str) -> String {
-        self.0
-            .client_final(server_first)
-            .expect("the client-final")
-    }
 }
 
-/// One SCRAM exchange on a connection that sent its HELLO; returns the
-/// frames the server sent after the first AUTH: the server-first (when
-/// there is one), then the server-final and READY, or an ERROR.
-fn scram(conn: &mut Conn, client: &mut ScramClient) -> Vec<Frame> {
-    let map = tlv(&[
-        (REQUEST_ID, u64le(2)),
-        (AUTH_METHOD, b"scram_sha_256".to_vec()),
-        (AUTH_STEP, vec![1]),
-        (AUTH_DATA, client.client_first().into_bytes()),
-    ]);
-    conn.send(FrameType::Auth, &map);
-    let mut out = Vec::new();
-    loop {
-        let f = conn.recv().expect("an AUTH step, READY or ERROR");
-        let last = f.frame_type != FrameType::Auth;
-        out.push(f);
-        if out.len() == 1 && !last {
-            // The server-first: answer it with the client-final.
-            let server_first = decode(&out[0])
-                .get_str(AUTH_DATA)
-                .expect("server-first")
-                .to_string();
-            let map = tlv(&[
-                (REQUEST_ID, u64le(3)),
-                (AUTH_METHOD, b"scram_sha_256".to_vec()),
-                (AUTH_STEP, vec![2]),
-                (AUTH_DATA, client.client_final(&server_first).into_bytes()),
-            ]);
-            conn.send(FrameType::Auth, &map);
-        }
-        if last {
-            break;
-        }
+/// One SCRAM exchange on a connection that sent its HELLO — the client
+/// crate's step (T-514): the server's proof is checked before READY is
+/// taken. Returns the frames the server sent after the first AUTH: the
+/// server-first (when there is one), then the server-final and READY, or an
+/// ERROR; and how it ended.
+fn scram_exchange(
+    conn: &mut Conn,
+    client: &mut ScramClient,
+) -> (
+    Vec<Frame>,
+    Result<lattice_client::handshake::AuthEnd, lattice_client::ClientError>,
+) {
+    use lattice_client::ClientError;
+    let mark = conn.mark();
+    let bound = conn.max_frame;
+    let method = client.0.method();
+    let end = lattice_client::handshake::auth_scram(
+        conn,
+        &mut client.0,
+        method,
+        false,
+        bound,
+        BUDGET,
+    );
+    let frames = conn.read_since(mark);
+    if let Err(e @ (ClientError::Io(_) | ClientError::Eof | ClientError::Idle { .. })) = &end {
+        panic!("an AUTH step, READY or ERROR: {e}");
     }
-    out
+    (frames, end)
+}
+
+/// The frames of one SCRAM exchange: the server-first (when there is one),
+/// then the server-final and READY, or an ERROR — what came, for the test
+/// to read.
+fn scram(conn: &mut Conn, client: &mut ScramClient) -> Vec<Frame> {
+    scram_exchange(conn, client).0
 }
 
 fn scram_session(fx: &Fixture, user: &str, password: &str, expected_id: u64) -> Session {
@@ -1365,26 +1411,24 @@ fn reconnect(fx: &Fixture, token: &[u8], expected_id: u64) -> Reconnect {
         Some(caps),
         "the host carries RESUME"
     );
-    conn.send(
-        FrameType::Resume,
-        &tlv(&[(REQUEST_ID, u64le(2)), (RESUME_TOKEN, token.to_vec())]),
-    );
-    auth(&mut conn, "uds_peer", 1, "");
+    lattice_client::handshake::resume(&mut conn, token, BUDGET).expect("RESUME");
     finish_reconnect(conn, expected_id)
 }
 
 fn finish_reconnect(mut conn: Conn, expected_id: u64) -> Reconnect {
-    let first = conn.recv().expect("READY, or RESUME_EXPIRED then READY");
-    if first.frame_type == FrameType::Ready {
-        return Reconnect::Attached(Session::from_ready(conn, &decode(&first), expected_id));
-    }
-    let (code, hint, _) = error_of(&first);
-    assert_eq!(code, codes::RESUME_EXPIRED, "{hint}");
-    let ready = conn.recv().expect("a fresh READY follows RESUME_EXPIRED");
-    assert_eq!(ready.frame_type, FrameType::Ready);
-    Reconnect::Expired {
-        error: first,
-        fresh: Session::from_ready(conn, &decode(&ready), expected_id),
+    // READY — or `RESUME_EXPIRED` and the fresh READY that follows it.
+    let mark = conn.mark();
+    let ready = auth_peer(&mut conn).unwrap_or_else(|e| panic!("READY, or RESUME_EXPIRED then READY: {e}"));
+    let frames = conn.read_since(mark);
+    match frames.iter().find(|f| f.frame_type == FrameType::Error) {
+        None => Reconnect::Attached(Session::from_ready(conn, &ready, expected_id)),
+        Some(error) => {
+            assert_eq!(error_of(error).0, codes::RESUME_EXPIRED);
+            Reconnect::Expired {
+                error: error.clone(),
+                fresh: Session::from_ready(conn, &ready, expected_id),
+            }
+        }
     }
 }
 
@@ -1423,68 +1467,64 @@ fn scram_with(
     offered: Option<&[u8]>,
     expected_id: u64,
 ) -> Reconnect {
+    use lattice_client::handshake::AuthEnd;
     let mut conn = conn;
     let mut client = client;
     if let Some(token) = offered {
-        conn.send(
-            FrameType::Resume,
-            &tlv(&[(REQUEST_ID, u64le(2)), (RESUME_TOKEN, token.to_vec())]),
-        );
+        lattice_client::handshake::resume(&mut conn, token, BUDGET).expect("RESUME");
     }
-    let mut frames = scram(&mut conn, &mut client);
-    let last = frames.pop().expect("READY or ERROR");
-    match last.frame_type {
-        FrameType::Ready => {
-            Reconnect::Attached(Session::from_ready(conn, &decode(&last), expected_id))
-        }
-        FrameType::Error => {
-            let ready = conn.recv().expect("a fresh READY follows RESUME_EXPIRED");
-            assert_eq!(ready.frame_type, FrameType::Ready);
-            Reconnect::Expired {
-                error: last,
-                fresh: Session::from_ready(conn, &decode(&ready), expected_id),
+    let (frames, end) = scram_exchange(&mut conn, &mut client);
+    match end.unwrap_or_else(|e| panic!("after AUTH: {e}")) {
+        AuthEnd::Refused(refused) => panic!("after AUTH: {refused}"),
+        AuthEnd::Ready(ready) => {
+            let fresh = Session::from_ready(conn, &ready, expected_id);
+            // `RESUME_EXPIRED` before the READY: the session restarts fresh.
+            match frames.iter().find(|f| f.frame_type == FrameType::Error) {
+                None => Reconnect::Attached(fresh),
+                Some(error) => Reconnect::Expired {
+                    error: error.clone(),
+                    fresh,
+                },
             }
         }
-        other => panic!("after AUTH: {other:?}"),
     }
 }
-
 // -- reads (SPEC-02 §8, §12.13, §12.32) -------------------------------------------
 
 /// The read plane's tags a client names.
-const OPS: u16 = 0x0120;
-const R_AT_EPOCH: u16 = 0x0060;
-const R_CURSOR: u16 = 0x0061;
-const R_GRAPH: u16 = 0x0062;
-const R_SUBTREE: u16 = 0x0063;
-const R_NODE: u16 = 0x0064;
-const R_ATTR: u16 = 0x0065;
-const R_INDEX: u16 = 0x0068;
-const R_K_FROM: u16 = 0x006E;
-const R_K_TO: u16 = 0x006F;
-const C_WINDOW_ROWS: u16 = 0x0140;
-const C_WINDOW_BYTES: u16 = 0x0141;
-const C_BUDGET_ROWS: u16 = 0x0142;
-const C_BUDGET_BYTES: u16 = 0x0143;
-const C_KERNEL: u16 = 0x0144;
-const C_KERNEL_K: u16 = 0x0145;
-const C_KERNEL_FN: u16 = 0x0147;
-const A_EPOCH: u16 = 0x0110;
-const A_REMAINING: u16 = 0x0111;
-const A_MORE: u16 = 0x0112;
-const X_ENTRY: u16 = 0x0152;
-const X_KIND: u16 = 0x0153;
-const X_TRANSITION: u16 = 0x0154;
-const X_DETAIL: u16 = 0x0155;
-const X_LSN: u16 = 0x0156;
-const X_AUTHOR: u16 = 0x0157;
-const N_SCALARS: u16 = 0x00B0;
-const N_VECTORS: u16 = 0x00B1;
-const N_VALUE: u16 = 0x00B4;
-const N_COUNT: u16 = 0x00B5;
-const N_HEAD: u16 = 0x00B8;
-const N_TAIL: u16 = 0x00B9;
-const N_K: u16 = 0x00BA;
+const OPS: u16 = st::OPS;
+const R_AT_EPOCH: u16 = rt::AT_EPOCH;
+const R_CURSOR: u16 = rt::CURSOR_ID;
+const R_GRAPH: u16 = rt::GRAPH;
+const R_SUBTREE: u16 = rt::SUBTREE;
+const R_NODE: u16 = rt::NODE;
+const R_ATTR: u16 = rt::ATTR;
+const R_INDEX: u16 = rt::INDEX;
+const R_K_FROM: u16 = rt::K_FROM;
+const R_K_TO: u16 = rt::K_TO;
+const C_WINDOW_ROWS: u16 = ct::WINDOW_ROWS;
+const C_WINDOW_BYTES: u16 = ct::WINDOW_BYTES;
+const C_BUDGET_ROWS: u16 = ct::BUDGET_ROWS;
+const C_BUDGET_BYTES: u16 = ct::BUDGET_BYTES;
+const C_KERNEL: u16 = ct::KERNEL;
+const C_KERNEL_K: u16 = ct::KERNEL_K;
+const C_KERNEL_FN: u16 = ct::KERNEL_FN;
+const A_EPOCH: u16 = at::EPOCH;
+const A_REMAINING: u16 = at::REMAINING;
+const A_MORE: u16 = at::MORE;
+const X_ENTRY: u16 = xt::ENTRY;
+const X_KIND: u16 = xt::KIND;
+const X_TRANSITION: u16 = xt::TRANSITION;
+const X_DETAIL: u16 = xt::DETAIL;
+const X_LSN: u16 = xt::LSN;
+const X_AUTHOR: u16 = xt::AUTHOR;
+const N_SCALARS: u16 = nt::SCALARS;
+const N_VECTORS: u16 = nt::VECTORS;
+const N_VALUE: u16 = nt::VALUE;
+const N_COUNT: u16 = nt::COUNT;
+const N_HEAD: u16 = nt::HEAD;
+const N_TAIL: u16 = nt::TAIL;
+const N_K: u16 = nt::K;
 
 /// A UDS session that asked for ARROW (reads' answers need it).
 fn arrow_session(fx: &Fixture, tune: &Tune, expected_id: u64) -> Session {
@@ -1579,28 +1619,21 @@ fn arrow_of(frame: &Frame) -> (TlvMap, Vec<Vec<RecordBatch>>) {
 
 impl Session {
     /// One read, read to its single answer.
-    fn read(&mut self, ft: FrameType, mut map: TlvMap) -> Answer {
-        map.put_u64(REQUEST_ID, self.next);
-        let id = self.next;
-        self.next += 1;
-        self.conn.send(ft, &map);
-        loop {
-            let f = self.conn.recv().expect("an answer");
-            match f.frame_type {
-                FrameType::Event => self.early.push(decode(&f)),
-                FrameType::Notice => self.notices.push(notice_of(&f)),
-                FrameType::Ack => {
-                    assert_eq!(decode(&f).get_u64(REQUEST_ID), Some(id), "{}", describe(&f));
-                    return Answer::Ack(decode(&f));
-                }
-                FrameType::DataArrow => {
-                    let (header, batches) = arrow_of(&f);
-                    assert_eq!(header.get_u64(REQUEST_ID), Some(id), "{}", describe(&f));
-                    return Answer::Arrow(header, batches);
-                }
-                FrameType::Error => return Answer::Refused(f),
-                other => panic!("{} to a read", describe(&Frame::new(other, Vec::new()))),
+    fn read(&mut self, ft: FrameType, map: TlvMap) -> Answer {
+        let id = self.send(ft, map);
+        let f = self.reply_of();
+        match f.frame_type {
+            FrameType::Ack => {
+                assert_eq!(decode(&f).get_u64(REQUEST_ID), Some(id), "{}", describe(&f));
+                Answer::Ack(decode(&f))
             }
+            FrameType::DataArrow => {
+                let (header, batches) = arrow_of(&f);
+                assert_eq!(header.get_u64(REQUEST_ID), Some(id), "{}", describe(&f));
+                Answer::Arrow(header, batches)
+            }
+            FrameType::Error => Answer::Refused(f),
+            other => panic!("{} to a read", describe(&Frame::new(other, Vec::new()))),
         }
     }
 
@@ -1623,11 +1656,8 @@ impl Session {
         let id = self.send(FrameType::CursorFetch, map);
         let mut pages = Vec::new();
         loop {
-            let f = self.conn.recv().expect("a page");
-            self.consumed();
+            let f = self.reply_of();
             match f.frame_type {
-                FrameType::Event => self.early.push(decode(&f)),
-                FrameType::Notice => self.notices.push(notice_of(&f)),
                 FrameType::DataArrow => {
                     let (header, batches) = arrow_of(&f);
                     assert_eq!(header.get_u64(REQUEST_ID), Some(id));
@@ -1688,7 +1718,6 @@ fn page_of(batch: &RecordBatch) -> (Vec<(u32, u64)>, Vec<String>) {
         .collect();
     (keys, batch.schema().fields().iter().map(|f| format!("{}:{:?}", f.name(), f.data_type())).collect())
 }
-
 // -- what a test asserts on disk ------------------------------------------------
 
 /// The journal's units as decoded records.
@@ -1853,8 +1882,8 @@ impl Pki {
 }
 
 /// A TLS client's handshake up to AUTH (§12.25): HELLO asking for STARTTLS
-/// → PARAMS → STARTTLS → the TLS handshake. PARAMS must grant `caps` and
-/// STARTTLS. Returns the connection and PARAMS.
+/// → PARAMS → STARTTLS → the TLS handshake — the client crate's steps.
+/// PARAMS must grant `caps` and STARTTLS. Returns the connection and PARAMS.
 fn tls_conn(
     addr: SocketAddr,
     config: Arc<rustls::ClientConfig>,
@@ -1867,8 +1896,9 @@ fn tls_conn(
         Some(caps | STARTTLS_CAP),
         "the host grants STARTTLS and what was asked"
     );
-    conn.send(FrameType::StartTls, &tlv(&[]));
-    (conn.start_tls(config), params)
+    lattice_client::handshake::start_tls(&mut conn, &client_tls(config), BUDGET)
+        .expect("STARTTLS");
+    (conn, params)
 }
 
 /// The same, then SCRAM over the TLS connection: an established session.
@@ -1951,16 +1981,14 @@ fn opened(fx: &Fixture) -> Kernel {
         .0
 }
 
-/// HELLO naming a database, PARAMS, AUTH (`uds_peer`), READY.
+/// HELLO naming a database, PARAMS, AUTH (`uds_peer`), READY — the client
+/// crate's steps.
 fn connect_key(fx: &Fixture, database: &str, expected_id: u64) -> Session {
     let mut conn = Conn::uds(&fx.sock);
-    hello_db(&mut conn, database);
-    let params = conn.recv().expect("PARAMS");
-    assert_eq!(params.frame_type, FrameType::Params);
-    auth(&mut conn, "uds_peer", 1, "");
-    let ready = conn.recv().expect("READY");
-    assert_eq!(ready.frame_type, FrameType::Ready);
-    Session::from_ready(conn, &decode(&ready), expected_id)
+    let params = hello_named(&mut conn, database, PIPELINE | WATCH, 64 * 1024);
+    assert_eq!(get_u32(&params, PROTOCOL_VERSION), Some(WIRE_PROTOCOL_VERSION));
+    let ready = auth_peer(&mut conn).unwrap_or_else(|e| panic!("READY: {e}"));
+    Session::from_ready(conn, &ready, expected_id)
 }
 
 fn hello_db(conn: &mut Conn, database: &str) {

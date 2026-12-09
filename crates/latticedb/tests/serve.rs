@@ -61,7 +61,7 @@ fn an_oversized_frame_is_refused_without_its_body() {
     assert!(hint.contains("FRAME_TOO_LARGE"), "{hint}");
     assert!(conn.closes_within(Duration::from_secs(2)));
     let s = Session::connect_uds(&fx, &tune, 1);
-    assert_eq!(s.session_id, 1, "the refused frame made no session");
+    assert_eq!(s.session_id(), 1, "the refused frame made no session");
     let kernel = handle.shutdown().expect("kernel back");
     assert_eq!(nodes(&kernel), 0);
 }
@@ -122,7 +122,7 @@ fn a_major_version_mismatch_creates_no_session() {
     );
     assert!(conn.closes_within(Duration::from_secs(2)));
     let s = Session::connect_uds(&fx, &tune, 1);
-    assert_eq!(s.session_id, 1);
+    assert_eq!(s.session_id(), 1);
     handle.shutdown().expect("kernel back");
 }
 
@@ -164,7 +164,7 @@ fn a_pipeline_of_mixed_commands_is_answered_in_order_with_its_request_ids() {
         ids.push((u64::from(i) + 100, ok));
         let mut map = map;
         map.put_u64(REQUEST_ID, u64::from(i) + 100);
-        s.conn
+        s.conn()
             .write(&Frame::new(FrameType::CreateNode, map.encode()).encode());
     }
     let mut acks = 0;
@@ -172,13 +172,13 @@ fn a_pipeline_of_mixed_commands_is_answered_in_order_with_its_request_ids() {
         if *id == 150 {
             // The READY credit (64 frames) runs out before the 100 replies:
             // a client renews it as it consumes (§12.19) — the rest follows.
-            s.conn.send(
+            s.conn().send(
                 FrameType::WindowUpdate,
                 &tlv(&[(REQUEST_ID, u64le(0)), (CREDIT, u32le(64))]),
             );
         }
         let reply = s
-            .conn
+            .conn()
             .recv()
             .unwrap_or_else(|| panic!("a reply per request: none for request {id}"));
         assert_eq!(
@@ -194,7 +194,7 @@ fn a_pipeline_of_mixed_commands_is_answered_in_order_with_its_request_ids() {
         }
     }
     assert_eq!(acks, 50);
-    assert!(s.conn.recv_within(Duration::from_millis(200)).is_none());
+    assert!(s.conn().recv_within(Duration::from_millis(200)).is_none());
     let kernel = handle.shutdown().expect("kernel back");
     assert_eq!(nodes(&kernel), 50);
 }
@@ -233,7 +233,7 @@ fn ping_pong_then_silence_reclaims_the_session() {
             Instant::now() < deadline,
             "the dead session was never reclaimed"
         );
-        match a.conn.recv_within(Duration::from_secs(1)) {
+        match a.conn().recv_within(Duration::from_secs(1)) {
             Some(f) => {
                 assert_eq!(
                     f.frame_type,
@@ -247,7 +247,7 @@ fn ping_pong_then_silence_reclaims_the_session() {
         }
     }
     assert!(pings >= 1, "the server pinged before giving up");
-    assert!(a.conn.closes_within(Duration::from_secs(1)));
+    assert!(a.conn().closes_within(Duration::from_secs(1)));
     // The place is free again.
     let mut b = connect_eventually(&fx, 2);
     assert_eq!(node_of(&b.create("project", None)), 0);
@@ -264,15 +264,15 @@ fn cancel_checks_the_session_secret() {
     let mut s = Session::connect_uds(&fx, &tune, 1);
     let ack = s.request(
         FrameType::Cancel,
-        tlv(&[(SESSION_SECRET, s.secret.clone())]),
+        tlv(&[(SESSION_SECRET, s.secret().to_vec())]),
     );
     assert_eq!(ack.frame_type, FrameType::Ack);
     // A forged secret, then a PING in the same write: only the PONG comes.
-    let mut wrong = s.secret.clone();
+    let mut wrong = s.secret().to_vec();
     wrong[0] ^= 0xFF;
     s.send(FrameType::Cancel, tlv(&[(SESSION_SECRET, wrong.to_vec())]));
     let ping_id = s.send(FrameType::Ping, tlv(&[(NONCE, u64le(5))]));
-    let next = s.conn.recv().expect("a reply");
+    let next = s.conn().recv().expect("a reply");
     assert_eq!(
         next.frame_type,
         FrameType::Pong,
@@ -280,7 +280,7 @@ fn cancel_checks_the_session_secret() {
         describe(&next)
     );
     assert_eq!(decode(&next).get_u64(REQUEST_ID), Some(ping_id));
-    assert!(s.conn.recv_within(Duration::from_millis(200)).is_none());
+    assert!(s.conn().recv_within(Duration::from_millis(200)).is_none());
     handle.shutdown().expect("kernel back");
 }
 
@@ -297,7 +297,7 @@ fn a_reply_is_held_until_the_credit_is_renewed() {
     let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let mut s = Session::connect_uds(&fx, &tune, 1);
     // The window is pinned here: the client renews by hand.
-    s.auto_renew = false;
+    s.set_auto_renew(false);
     assert_eq!(node_of(&s.create("project", None)), 0);
     s.send(
         FrameType::CreateNode,
@@ -307,15 +307,15 @@ fn a_reply_is_held_until_the_credit_is_renewed() {
         ]),
     );
     assert!(
-        s.conn.recv_within(Duration::from_millis(300)).is_none(),
+        s.conn().recv_within(Duration::from_millis(300)).is_none(),
         "no credit, no reply"
     );
-    s.conn.send(
+    s.conn().send(
         FrameType::WindowUpdate,
         &tlv(&[(REQUEST_ID, u64le(0)), (CREDIT, u32le(1))]),
     );
     let held = s
-        .conn
+        .conn()
         .recv_within(Duration::from_secs(2))
         .expect("the held ACK");
     assert_eq!(node_of(&held), 1);
@@ -504,12 +504,12 @@ fn a_subscriber_stalls_on_its_credit_and_is_told_only_when_the_cache_moved_on() 
         b.settle();
         node_of(&b.create("project", None));
     }
-    a.conn.send(
+    a.conn().send(
         FrameType::WindowUpdate,
         &tlv(&[(REQUEST_ID, u64le(0)), (CREDIT, u32le(64))]),
     );
     let mut frames = Vec::new();
-    while let Some(f) = a.conn.recv_within(Duration::from_millis(300)) {
+    while let Some(f) = a.conn().recv_within(Duration::from_millis(300)) {
         frames.push(f);
     }
     let error = frames
@@ -663,7 +663,7 @@ fn shutdown_rolls_back_the_open_txn_and_returns_the_kernel() {
     node_of(&a.create("project", None));
     let kernel = handle.shutdown().expect("kernel back");
     assert_eq!(nodes(&kernel), 1, "only the committed node survives");
-    assert!(!kernel.in_txn(a.session_id), "the open txn rolled back");
+    assert!(!kernel.in_txn(a.session_id()), "the open txn rolled back");
     assert!(!fx.sock.exists());
 }
 
@@ -812,14 +812,14 @@ fn a_pong_answering_the_keepalive_is_taken_and_leaves_nothing_on_the_stream() {
     let by = Instant::now() + Duration::from_secs(2);
     loop {
         assert!(Instant::now() < by, "the PING is answered");
-        let f = a.conn.recv().expect("a frame, the stream in sync");
+        let f = a.conn().recv().expect("a frame, the stream in sync");
         match f.frame_type {
             FrameType::Ping => {
                 pings += 1;
                 let mut pong = TlvMap::new();
                 pong.put_u64(REQUEST_ID, 0);
                 pong.put_u64(NONCE, decode(&f).get_u64(NONCE).unwrap_or(0));
-                a.conn.send(FrameType::Pong, &pong);
+                a.conn().send(FrameType::Pong, &pong);
             }
             FrameType::Pong => {
                 assert_eq!(decode(&f).get_u64(REQUEST_ID), Some(id), "the whole PING");
@@ -884,7 +884,7 @@ fn a_tcp_reply_and_the_frames_behind_it_go_out_back_to_back() {
             "one project a create"
         );
         let mut gap = None;
-        while let Some(f) = a.conn.recv_within(Duration::from_secs(2)) {
+        while let Some(f) = a.conn().recv_within(Duration::from_secs(2)) {
             if f.frame_type == FrameType::Event {
                 gap = Some(acked.elapsed());
                 break;
@@ -1175,7 +1175,7 @@ fn a_reconnect_with_its_token_reattaches_the_session_and_delivers_exactly_what_w
     let caps = PIPELINE | WATCH | RESUME_CAP;
     let mut a = Session::connect_cap(&fx, &tune, 1, caps);
     assert!(
-        !a.token.is_empty(),
+        !a.token().is_empty(),
         "READY issues a token to a RESUME client"
     );
     let sub = decode(&a.request(FrameType::WatchSub, TlvMap::new()));
@@ -1197,7 +1197,7 @@ fn a_reconnect_with_its_token_reattaches_the_session_and_delivers_exactly_what_w
     let _ = unit_events(&mut c, reference);
 
     // The crash: no BYE.
-    let old_secret = a.secret.clone();
+    let old_secret = a.secret().to_vec();
     let token = a.crash();
     settle();
     for _ in 0..20 {
@@ -1208,9 +1208,9 @@ fn a_reconnect_with_its_token_reattaches_the_session_and_delivers_exactly_what_w
         Reconnect::Attached(session) => session,
         Reconnect::Expired { error, .. } => panic!("the token was fresh: {}", describe(&error)),
     };
-    assert_eq!(a2.session_id, 1, "the same session");
-    assert_ne!(a2.token, token, "a fresh token");
-    assert_ne!(a2.secret, old_secret, "a fresh secret");
+    assert_eq!(a2.session_id(), 1, "the same session");
+    assert_ne!(a2.token(), token.as_slice(), "a fresh token");
+    assert_ne!(a2.secret(), old_secret.as_slice(), "a fresh secret");
     let missed = units_of(a2.events(), watch);
     // The backlog spent nearly all of READY's credit: renew, settled.
     a2.settle();
@@ -1236,7 +1236,7 @@ fn a_reconnect_with_its_token_reattaches_the_session_and_delivers_exactly_what_w
     match reconnect(&fx, &token, 4) {
         Reconnect::Expired { error, fresh } => {
             assert_eq!(error_of(&error).0, codes::RESUME_EXPIRED);
-            assert_eq!(fresh.session_id, 4, "the session restarts fresh");
+            assert_eq!(fresh.session_id(), 4, "the session restarts fresh");
         }
         Reconnect::Attached(_) => panic!("a token is single-use"),
     }
@@ -1244,7 +1244,7 @@ fn a_reconnect_with_its_token_reattaches_the_session_and_delivers_exactly_what_w
         Reconnect::Attached(session) => session,
         Reconnect::Expired { error, .. } => panic!("the READY's token: {}", describe(&error)),
     };
-    assert_eq!(a3.session_id, 1, "the same session, a third time");
+    assert_eq!(a3.session_id(), 1, "the same session, a third time");
     a3.bye();
     handle.shutdown().expect("kernel back");
 }
@@ -1322,7 +1322,7 @@ fn a_watch_that_sent_nothing_resumes_from_its_start() {
     let project = node_of(&b.create("project", None));
     let mut a = Session::connect_cap(&fx, &tune, 2, caps);
     // The window is pinned here: the client renews by hand.
-    a.auto_renew = false;
+    a.set_auto_renew(false);
     let sub = decode(&a.request(FrameType::WatchSub, TlvMap::new()));
     let watch = sub.get_u64(WATCH_ID).expect("watch id");
     // READY granted 3 frames and the ACK spent one; two PINGs spend the
@@ -1333,7 +1333,7 @@ fn a_watch_that_sent_nothing_resumes_from_its_start() {
     }
     let task = node_of(&b.create("task", Some(project)));
     assert!(
-        a.conn.recv_within(Duration::from_millis(300)).is_none(),
+        a.conn().recv_within(Duration::from_millis(300)).is_none(),
         "no credit: the unit is held, and nothing of it is sent"
     );
     let token = a.crash();
@@ -1435,8 +1435,12 @@ fn a_token_past_its_ttl_expires_and_frees_the_session() {
             let (code, hint, _) = error_of(&error);
             assert_eq!(code, codes::RESUME_EXPIRED);
             assert_eq!(hint, "RESUME", "the refusal names the frame");
-            assert_eq!(fresh.session_id, 2, "admitted: the expired slot was freed");
-            assert!(fresh.token != token, "a fresh token");
+            assert_eq!(
+                fresh.session_id(),
+                2,
+                "admitted: the expired slot was freed"
+            );
+            assert!(fresh.token() != token.as_slice(), "a fresh token");
         }
         Reconnect::Attached(_) => panic!("the token expired"),
     }
@@ -1472,7 +1476,7 @@ fn a_token_belongs_to_its_subject_and_its_transport() {
         Reconnect::Attached(session) => session,
         Reconnect::Expired { error, .. } => panic!("{}", describe(&error)),
     };
-    assert!(!alice.token.is_empty());
+    assert!(!alice.token().is_empty());
     let token = alice.crash();
     settle();
 
@@ -1490,7 +1494,7 @@ fn a_token_belongs_to_its_subject_and_its_transport() {
         scram_connect(Conn::uds(&fx.sock), "bob", "b", caps, Some(&token), 2),
         "bob resumed alice's session",
     );
-    assert_eq!(bob.session_id, 2, "bob gets a session of his own");
+    assert_eq!(bob.session_id(), 2, "bob gets a session of his own");
     let (over_tcp, _) = refused(
         scram_connect(Conn::tcp(tcp), "alice", "a", caps, Some(&token), 3),
         "a UDS token resumed over TCP",
@@ -1512,7 +1516,7 @@ fn a_token_belongs_to_its_subject_and_its_transport() {
             )
         }
     };
-    assert_eq!(back.session_id, 1);
+    assert_eq!(back.session_id(), 1);
     assert_eq!(
         node_of(&back.create("project", None)),
         0,
@@ -1533,14 +1537,15 @@ fn a_bye_ends_the_session_and_its_token() {
     let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let caps = PIPELINE | WATCH | RESUME_CAP;
     let a = Session::connect_cap(&fx, &tune, 1, caps);
-    let token = a.token.clone();
+    let token = a.token().to_vec();
     a.bye();
     settle();
     match reconnect(&fx, &token, 2) {
         Reconnect::Expired { error, fresh } => {
             assert_eq!(error_of(&error).0, codes::RESUME_EXPIRED);
             assert_eq!(
-                fresh.session_id, 2,
+                fresh.session_id(),
+                2,
                 "the cap's one place was freed by the BYE"
             );
         }
@@ -1557,7 +1562,7 @@ fn resume_needs_the_capability() {
     let tune = Tune::default();
     let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
     let a = Session::connect_uds(&fx, &tune, 1);
-    assert!(a.token.is_empty(), "no RESUME capability, no token");
+    assert!(a.token().is_empty(), "no RESUME capability, no token");
     a.bye();
     let mut conn = Conn::uds(&fx.sock);
     hello(&mut conn, PIPELINE | WATCH, 64 * 1024);
@@ -1605,7 +1610,7 @@ fn a_watch_the_cache_no_longer_holds_is_told_so_on_resume() {
         Reconnect::Attached(session) => session,
         Reconnect::Expired { error, .. } => panic!("{}", describe(&error)),
     };
-    let told = a2.conn.recv().expect("the watch is named");
+    let told = a2.conn().recv().expect("the watch is named");
     let (code, _, detail) = error_of(&told);
     assert_eq!(code, codes::RESUME_EXPIRED, "{detail}");
     assert_eq!(
@@ -1757,7 +1762,7 @@ fn an_idle_subscriber_is_woken_by_the_kernel() {
 
     let started = Instant::now();
     node_of(&b.create("project", None));
-    let frame = a.conn.recv().expect("the event, pushed by the kernel");
+    let frame = a.conn().recv().expect("the event, pushed by the kernel");
     assert_eq!(frame.frame_type, FrameType::Event, "{}", describe(&frame));
     assert_eq!(decode(&frame).get_u64(WATCH_ID), Some(watch));
     assert!(
@@ -1798,12 +1803,12 @@ fn a_frame_in_two_parts_survives_a_wake_in_between() {
         tlv(&[(REQUEST_ID, u64le(77)), (NONCE, u64le(9))]).encode(),
     );
     let bytes = ping.encode();
-    a.conn.write(&bytes[..3]);
+    a.conn().write(&bytes[..3]);
     node_of(&b.create("project", None));
     // Past one keepalive interval, inside the budget: no tick may cut the
     // begun frame.
     std::thread::sleep(Duration::from_millis(150));
-    a.conn.write(&bytes[3..]);
+    a.conn().write(&bytes[3..]);
     // The PONG is answered whole, and the event arrives — in either order:
     // a wake that lands at the boundary before the half frame was even seen
     // delivers the event first.
@@ -1812,7 +1817,7 @@ fn a_frame_in_two_parts_survives_a_wake_in_between() {
     let by = Instant::now() + Duration::from_secs(2);
     while pong.is_none() || event.is_none() {
         assert!(Instant::now() < by, "the PONG and the EVENT both arrive");
-        let f = a.conn.recv().expect("a frame, the stream in sync");
+        let f = a.conn().recv().expect("a frame, the stream in sync");
         match f.frame_type {
             FrameType::Pong => {
                 assert_eq!(decode(&f).get_u64(REQUEST_ID), Some(77), "the whole PING");
@@ -1828,7 +1833,7 @@ fn a_frame_in_two_parts_survives_a_wake_in_between() {
                 let mut answer = TlvMap::new();
                 answer.put_u64(REQUEST_ID, 0);
                 answer.put_u64(NONCE, decode(&f).get_u64(NONCE).unwrap_or(0));
-                a.conn.send(FrameType::Pong, &answer);
+                a.conn().send(FrameType::Pong, &answer);
             }
             other => panic!("nothing else: {other:?}"),
         }
@@ -1854,10 +1859,10 @@ fn a_frame_that_never_completes_ends_the_connection_within_the_budget() {
         tlv(&[(REQUEST_ID, u64le(1)), (NONCE, u64le(1))]).encode(),
     );
     let bytes = ping.encode();
-    a.conn.write(&bytes[..4]);
+    a.conn().write(&bytes[..4]);
     // Budget = interval × misses = 150 ms; EOF is the very first byte back.
     assert!(
-        a.conn.closes_within(Duration::from_secs(5)),
+        a.conn().closes_within(Duration::from_secs(5)),
         "the connection ends, and nothing came before the end"
     );
     handle.shutdown().expect("kernel back");
@@ -1941,11 +1946,11 @@ fn a_silent_tcp_client_is_reclaimed_after_the_keepalive_misses() {
     // Its connection ends too: nothing but the keepalive PINGs it never
     // answered came before the end.
     let mut last = Vec::new();
-    while let Some(f) = dead.conn.recv_within(Duration::from_secs(2)) {
+    while let Some(f) = dead.conn().recv_within(Duration::from_secs(2)) {
         assert_eq!(f.frame_type, FrameType::Ping, "{}", describe(&f));
         last.push(f);
     }
-    assert!(dead.conn.closes_within(Duration::from_secs(2)));
+    assert!(dead.conn().closes_within(Duration::from_secs(2)));
     alive.bye();
     let kernel = handle.shutdown().expect("kernel back");
     assert_eq!(

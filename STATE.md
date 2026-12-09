@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-09 (after DEC-52; T-514 in progress) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-09 (after `t514f-harness-session`; T-514 in progress) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,51 +10,77 @@
 
 ## Where we are
 
-- **START HERE: T-514 is in progress — its core is done, three pieces remain,
-  then T-525.** The owner's standing instruction (2026-12-09): *go on with the
-  rest, auto-approving minor decisions where the option is clear, until faced
-  with a real decision; do not stop for any other reason.* The plan is TASKS.md
-  §"The client/server plan (2026-12-08)": T-521 ✓ → T-517 ✓ → T-513 ✓
-  (`review`) → T-524 ✓ (`review`) → **T-514** → T-525 → T-515 → T-516 → T-520 →
-  T-519 → T-518 → T-522 → T-523.
-  **Done in T-514** (tags `t514a-dec50`, `t514b-client-core`, `t514c-driven`,
-  `t514d-harness-transport`, `t514e-dec52`; HEAD `6e451bd`; 827 green ×3):
-  DEC-50 (the kernel's process check, the holder in `LOCK`); the fences; the
-  crate `lattice-client` — `connect`, `error`, `transport` (the `Transport`
-  trait, `Stream`, a scripted transport for tests), `frame`, `scram` (the
-  server's proof checked), `handshake`, `session`, `request` (CreateNode,
-  AttrSet, Action), `client::open`; WPT-1.1 in its full form
-  (`crates/latticedb/tests/wpt11_client.rs`, 12 tests); DEC-52 (channel
-  binding by the offer). The harness's SCRAM client is the crate's, its `Conn`
-  implements the crate's `Transport`, and its `hello` is the crate's.
+- **START HERE: T-514 is in progress — the harness speaks on the crate; four
+  pieces remain, then T-525.** The owner's standing instruction (2026-12-09):
+  *go on with the rest, auto-approving minor decisions where the option is
+  clear, until faced with a real decision; do not stop for any other reason.*
+  The plan is TASKS.md §"The client/server plan (2026-12-08)": T-521 ✓ →
+  T-517 ✓ → T-513 ✓ (`review`) → T-524 ✓ (`review`) → **T-514** → T-525 →
+  T-515 → T-516 → T-520 → T-519 → T-518 → T-522 → T-523.
+  **Done in T-514** (tags `t514a-dec50` … `t514f-harness-session`; 833 green
+  ×3): DEC-50 (the kernel's process check, the holder in `LOCK`); the
+  fences; the crate `lattice-client` — `connect`, `error`, `transport` (the
+  `Transport` trait, `Stream`, a scripted transport for tests), `frame`,
+  `scram` (the server's proof checked), `handshake`, `session`, `request`
+  (CreateNode, AttrSet, Action), `client::open`; WPT-1.1
+  (`crates/latticedb/tests/wpt11_client.rs`, **7** tests — not 8 or 12 as
+  the docs said); DEC-52 (channel binding by the offer).
+  **The harness on the crate (`t514f`, 2026-12-09):** its `Conn` is a struct
+  now — the wire, the clamp PARAMS carried, and the frames the crate read
+  through it (`mark` / `read_since` hand a test what the host sent, so
+  `scram()` still returns the frames the tests inspect while the crate's
+  `auth_scram` runs the exchange and checks the server's proof); its
+  `Session` wraps `lattice_client::Session<Conn>` (`conn()`, `secret()`,
+  `token()`, `session_id()`, `set_auto_renew`, `set_credit` — the tests'
+  field reads became calls, every assertion untouched: 126 tests, ten
+  binaries); READY, RESUME and STARTTLS are the crate's steps; a bound
+  harness client offers `scram_sha_256_plus` (`Scram::method`); 65 harness
+  tags are aliases of the wire crate's numbers, none a copy. The crate
+  gained `reply_frame` (a refusal as the frame, its request id kept),
+  `reply_waiting`, `transport`, `set_credit`, `credit`; 9/9 mutants
+  (`tools/mutation/mutants_t514f.py`).
+  **A lesson with two red tests to show for it:** the harness's `events()`
+  reads what is on the wire RAW, with no renewal — `serve.rs`'s two
+  credit-stall tests assert exactly what arrives before anyone renews.
+  Reading them through the crate's `poll` (it renews under the floor, as a
+  consuming client must) failed both. `poll`'s own coverage stays in
+  `wpt11_client`.
   **Remaining in T-514, in this order:**
-  1. The harness's `scram()` (harness.rs, after `ScramClient`): it returns the
-     frames the tests inspect, the crate's `auth_scram` returns only the end —
-     give the crate what returns the frames too, or change what the tests
-     read; then the harness's `Session::request / reply_of / consumed /
-     renew` on the crate's `Session`, then reads, RESUME, STARTTLS.
-  2. Typed reads: SNAPSHOT and NODE_READ — the reply decoders are in
-     `lattice_wire::reads` / `commands` (`decode_row_append`,
-     `decode_cells_append`, …) and the harness's `Session::read` (harness.rs
-     ~1550–1640) is the working client of them.
-  3. CANCEL driven: it needs a request slow enough to be cancelled.
-  **Then T-525** (test scratch: names that cannot repeat, removed on success,
-  kept on failure — the leftover of ED-87, the owner's "3- approved"
-  2026-12-09): one helper in `tests/src` (the crate `latticedb-tests`),
-  18 test files' own copies replaced (71 call sites, 121 tests), a guard that
-  removes on a normal end and keeps on unwinding; the kernel crates' tests
-  take `latticedb-tests` as a dev-dependency unless the layout fence objects
-  (then a small test-only crate).
-  **Rules the owner set this session, beyond AGENTS.md:** a problem is brought
-  as options with pros and cons and one recommendation, one problem at a time;
-  the TODO list is kept current; a stop needs a real decision.
-  **Working notes.** Write a mutant file from the TREE (a heredoc written with
-  the tool's workdir on the copy lands there and the next sync deletes it).
-  The harness's reader maps a reset to EOF: use `ends_cleanly` / `try_write` /
-  `try_write_socket` to say what TCP says. After any ERROR the host closes
-  the connection (DEC-51). `lattice_wire::tls::TlsStream::read` answers
-  `WouldBlock` when a record carries no plaintext. Tests that fork for real go
-  in a binary of their own (`lattice-tx`'s `forked_child`).
+  1. Typed reads — SNAPSHOT and NODE_READ in the crate (`Request::Snapshot`,
+     `Request::NodeRead`, a DATA_ARROW frame decoded), the mirror of
+     `lattice_wire::reads`' encoders (`node_read_payload`).
+  2. The three-distance workload in its full form: appends (ROW_APPEND,
+     CELLS_APPEND), a transaction, schema commands and grants beside the
+     creates, the sets and the action — each a typed request in the crate —
+     and the same journal at three distances (`tools/test-evidence/gaps.toml`
+     names what the comparison lacks).
+  3. The server BINARY driven by the crate (the plan's step 6): `latticedb
+     init` → `latticedb serve` → `lattice_client::open` over the real
+     socket, the same workload, the same journal; no test server in process.
+  4. CANCEL driven through the crate (WPT-5.5): a fetch stalled on its
+     window is the slow request; `Session::cancel` from a control connection
+     and a CANCEL on the session's own connection.
+  Then the gate, the ledgers, `review`.
+  **Then T-525** (test scratch: names that cannot repeat, removed on
+  success, kept on failure — the leftover of ED-87, the owner's "3-
+  approved" 2026-12-09): one helper in `tests/src` (the crate
+  `latticedb-tests`), 18 test files' own copies replaced (71 call sites, 121
+  tests), a guard that removes on a normal end and keeps on unwinding; the
+  kernel crates' tests take `latticedb-tests` as a dev-dependency unless
+  the layout fence objects (then a small test-only crate).
+  **Rules the owner set this session, beyond AGENTS.md:** a problem is
+  brought as options with pros and cons and one recommendation, one problem
+  at a time; the TODO list is kept current; a stop needs a real decision.
+  **Working notes.** Write a mutant file from the TREE (a heredoc written
+  with the tool's workdir on the copy lands there and the next sync deletes
+  it). The harness's reader maps a reset to EOF: use `ends_cleanly` /
+  `try_write` / `try_write_socket` to say what TCP says. After any ERROR
+  the host closes the connection (DEC-51). `lattice_wire::tls::TlsStream::
+  read` answers `WouldBlock` when a record carries no plaintext. Tests that
+  fork for real go in a binary of their own (`lattice-tx`'s `forked_child`).
+  The harness is `include!`d, so `cargo fmt` never touches it; a test that
+  needs the socket under a session reads it through `Session::conn()`, and
+  one that needs bytes that are not frames through `Conn::tcp_socket()`.
 - **2026-12-09 — SQ-80 → DEC-52: channel binding is negotiated by the offer.** The
   owner's direction, with my three corrections accepted (the host cannot choose
   plain inside a bound exchange; the refusal of a binding is named apart from a

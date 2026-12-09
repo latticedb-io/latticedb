@@ -271,49 +271,19 @@ fn portable_socket(runtime: &Path, data: &Path) -> PathBuf {
     runtime.join(layout::portable_socket_name(data))
 }
 
-// -- a client of the wire, on the harness's own client code ----------------------
+// -- a client of the wire: the harness's, and under it the client crate's --------
 
 fn hello_as(conn: &mut Conn, database: &str, caps: u64) -> TlvMap {
-    conn.send(
-        FrameType::Hello,
-        &tlv(&[
-            (REQUEST_ID, u64le(1)),
-            (DATABASE, database.as_bytes().to_vec()),
-            (PROTOCOL_VERSION, u32le(WIRE_PROTOCOL_VERSION)),
-            (CAPABILITIES, u64le(caps)),
-            (MAX_FRAME, u64le(64 * 1024)),
-        ]),
-    );
-    let params = conn.recv().expect("PARAMS");
-    assert_eq!(
-        params.frame_type,
-        FrameType::Params,
-        "{}",
-        describe(&params)
-    );
-    decode(&params)
+    hello_named(conn, database, caps, 64 * 1024)
 }
 
 /// READY from a connection that sent its HELLO — or the refusal.
 fn session_on(conn: Conn, user: &str, password: &str) -> Session {
     let mut conn = conn;
-    let mut frames = scram(&mut conn, &mut ScramClient::new(user, password));
-    let last = frames.pop().expect("READY or ERROR");
-    assert_eq!(last.frame_type, FrameType::Ready, "{}", describe(&last));
-    let r = decode(&last);
-    let credit = granted_credit(&r);
-    Session {
-        conn,
-        session_id: r.get_u64(SESSION_ID).expect("a session id"),
-        secret: r.get(SESSION_SECRET).expect("the session secret").to_vec(),
-        token: r.get(RESUME_TOKEN).unwrap_or(&[]).to_vec(),
-        next: 1,
-        early: Vec::new(),
-        notices: Vec::new(),
-        credit,
-        credit_floor: credit / 2,
-        auto_renew: true,
-    }
+    let frames = scram(&mut conn, &mut ScramClient::new(user, password));
+    let last = frames.last().expect("READY or ERROR");
+    assert_eq!(last.frame_type, FrameType::Ready, "{}", describe(last));
+    Session::wrapped(session_over(conn, &decode(last)))
 }
 
 fn uds_session(socket: &Path, database: &str, user: &str, password: &str) -> Session {
@@ -833,7 +803,10 @@ fn a_tcp_listener_asked_for_gets_a_development_certificate_and_requires_tls() {
     );
     conn.send(FrameType::StartTls, &tlv(&[]));
     let mut session = session_on(conn.start_tls(trusting(&cert)), "admin", PASSWORD);
-    assert_eq!(session.conn.tls_version(), rustls::ProtocolVersion::TLSv1_3);
+    assert_eq!(
+        session.conn().tls_version(),
+        rustls::ProtocolVersion::TLSv1_3
+    );
     let Answer::Ack(_) = session.read(FrameType::SchemaTxn, ops_frame(&schema())) else {
         panic!("SCHEMA_TXN is answered with an ACK");
     };

@@ -274,7 +274,7 @@ fn wpt_5_7_a_lost_upstream_is_replaced_and_the_client_never_learns() {
     // The client's next request is answered — on the connection it has.
     assert_eq!(client.ping().frame_type, FrameType::Pong);
     let task = node_of(&client.create("task", Some(project)));
-    assert_eq!(client.session_id, 1, "the same session");
+    assert_eq!(client.session_id(), 1, "the same session");
 
     let after = epochs(&client.drain(), watch);
     let truth = epochs(&witness.drain(), witness_watch);
@@ -313,8 +313,8 @@ fn a_client_that_comes_back_after_an_upstream_loss_resumes_by_its_own_token() {
     let sub = decode(&client.request(FrameType::WatchSub, TlvMap::new()));
     let watch = sub.get_u64(WATCH_ID).expect("watch id");
     let project = node_of(&client.create("project", None));
-    let token = client.token.clone();
-    let secret = client.secret.clone();
+    let token = client.token().to_vec();
+    let secret = client.secret().to_vec();
 
     // The churn; then a CANCEL with the secret the client holds.
     assert_eq!(pooler.drop_upstreams(), 1);
@@ -328,7 +328,7 @@ fn a_client_that_comes_back_after_an_upstream_loss_resumes_by_its_own_token() {
         ]),
     );
     let reply = client
-        .conn
+        .conn()
         .recv_within(Duration::from_secs(2))
         .expect("the CANCEL is answered: the secret the client holds is translated");
     assert_eq!(reply.frame_type, FrameType::Ack, "{}", describe(&reply));
@@ -355,7 +355,7 @@ fn a_client_that_comes_back_after_an_upstream_loss_resumes_by_its_own_token() {
 
     // It comes back with the token it holds.
     let mut back = back(&pooler, &token, 1);
-    assert_eq!(back.session_id, 1, "its own session");
+    assert_eq!(back.session_id(), 1, "its own session");
     assert_eq!(back.ping().frame_type, FrameType::Pong);
     let events = back.drain();
     assert!(
@@ -398,7 +398,7 @@ fn a_host_that_stays_away_ends_the_clients_connection() {
     let started = Instant::now();
     client.send(FrameType::Ping, tlv(&[(NONCE, u64le(1))]));
     assert!(
-        client.conn.closes_within(Duration::from_secs(5)),
+        client.conn().closes_within(Duration::from_secs(5)),
         "the client's connection ends"
     );
     let waited = started.elapsed();
@@ -562,7 +562,7 @@ fn a_client_with_one_keepalive_unanswered_is_still_resumed() {
     let by = Instant::now() + Duration::from_secs(5);
     loop {
         let frame = client
-            .conn
+            .conn()
             .recv_within(Duration::from_millis(200))
             .expect("the server's keepalive reaches the client");
         if frame.frame_type == FrameType::Ping {
@@ -708,7 +708,7 @@ fn the_pooler_on_one_address_absorbs_the_churn() {
         "on the same connection"
     );
     let task = node_of(&client.create("task", Some(project)));
-    assert_eq!(client.session_id, 1, "the same session");
+    assert_eq!(client.session_id(), 1, "the same session");
     let after = epochs(&client.drain(), watch);
     assert_eq!(after.len(), 1, "the second unit, after: {after:?}");
     assert_eq!(pooler.upstream_replacements(), 1);

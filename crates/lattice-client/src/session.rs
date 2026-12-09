@@ -139,6 +139,36 @@ impl<T: Transport> Session<T> {
         self.auto_renew = on;
     }
 
+    /// Flow control by hand (§6): `remaining` is what the host may still
+    /// send under the client's grant, as the session counts it — set it
+    /// after a WINDOW_UPDATE sent outside the session — and `floor` the
+    /// level under which the session renews by itself (READY's grant,
+    /// halved, until said).
+    pub fn set_credit(&mut self, remaining: u32, floor: u32) {
+        self.credit = remaining;
+        self.credit_floor = floor;
+    }
+
+    /// What the host may still send under the client's grant, as the
+    /// session counts it.
+    pub fn credit(&self) -> u32 {
+        self.credit
+    }
+
+    /// The wire the session speaks on. What goes through it is the
+    /// caller's own: a frame sent or read here is not a frame of the grant
+    /// as the session counts it, and none of its events or notices are
+    /// kept.
+    pub fn transport(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
+    /// Whether a reply is waiting — one that came while nothing was asked
+    /// ([`Session::poll`]); the next [`Session::reply`] answers with it.
+    pub fn reply_waiting(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// Send now, read later: the request's id (pipelining).
     pub fn send(&mut self, frame_type: FrameType, map: &mut TlvMap) -> Result<u64, ClientError> {
         let id = self.next_request_id;
@@ -167,15 +197,27 @@ impl<T: Transport> Session<T> {
         self.reply()
     }
 
-    /// Frames until the next reply: EVENT and NOTICE are kept, the server's
-    /// PING is answered at once, an ERROR is the refusal.
+    /// A reply, or the server's refusal as the error.
     pub fn reply(&mut self) -> Result<Frame, ClientError> {
+        let frame = self.reply_frame()?;
+        if frame.frame_type == FrameType::Error {
+            return Err(refused(&frame)?);
+        }
+        Ok(frame)
+    }
+
+    /// Frames until the next reply, as it came: EVENT and NOTICE are kept,
+    /// the server's PING is answered at once — and an ERROR frame is
+    /// returned, not made an error: for a caller that reads the refusal
+    /// itself, its request id included. [`Session::reply`] is this with the
+    /// refusal made the error.
+    pub fn reply_frame(&mut self) -> Result<Frame, ClientError> {
         if let Some(frame) = self.pending.pop_front() {
-            return self.checked(frame);
+            return Ok(frame);
         }
         loop {
             if let Some(frame) = self.take()? {
-                return self.checked(frame);
+                return Ok(frame);
             }
         }
     }
@@ -232,13 +274,6 @@ impl<T: Transport> Session<T> {
             _ => return Ok(Some(frame)),
         }
         Ok(None)
-    }
-
-    fn checked(&self, frame: Frame) -> Result<Frame, ClientError> {
-        if frame.frame_type == FrameType::Error {
-            return Err(refused(&frame)?);
-        }
-        Ok(frame)
     }
 
     /// The EVENT payloads that came ahead of replies.
@@ -333,5 +368,168 @@ impl<T: Transport> Session<T> {
             frame if frame.frame_type == FrameType::Error => Err(refused(&frame)?),
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::scripted::Scripted;
+    use lattice_wire::commands::codes;
+
+    const BUDGET: Duration = Duration::from_secs(5);
+
+    /// READY's payload: a session, its grant of 64 frames.
+    fn ready() -> TlvMap {
+        let mut ready = TlvMap::new();
+        ready.put_u64(c::SESSION_ID, 7);
+        ready.put(c::SESSION_SECRET, vec![9; 32]);
+        ready.put(c::CREDIT, 64u32.to_le_bytes().to_vec());
+        ready
+    }
+
+    /// A session over a script.
+    fn session() -> Session<Scripted> {
+        over(Scripted::default())
+    }
+
+    fn over(wire: Scripted) -> Session<Scripted> {
+        Session::from_ready(wire, &ready(), 64 * 1024, BUDGET).expect("the session")
+    }
+
+    fn event() -> Frame {
+        let mut map = TlvMap::new();
+        map.put_u64(lattice_wire::watches::watch_tags::WATCH_ID, 1);
+        Frame::new(FrameType::Event, map.encode())
+    }
+
+    /// A refusal is the frame for a caller that reads it itself — its
+    /// request id included — and the error for one that calls `reply`.
+    #[test]
+    fn a_refusal_is_the_frame_or_the_error() {
+        let mut error = TlvMap::new();
+        error.request_id(41);
+        error.put(c::ERROR_CODE, codes::NOT_FOUND.to_le_bytes().to_vec());
+        error.put_str(c::ERROR_HINT, "no such node");
+        error.put_str(c::ERROR_DETAIL, "node 9");
+        let refused_frame = Frame::new(FrameType::Error, error.encode());
+
+        let mut wire = Scripted::default();
+        wire.push(&refused_frame);
+        let mut s = over(wire);
+        let frame = s.reply_frame().expect("the frame");
+        assert_eq!(frame.frame_type, FrameType::Error);
+        assert_eq!(
+            TlvMap::decode(&frame.payload)
+                .expect("TLV")
+                .request_id_value(),
+            Some(41)
+        );
+
+        let mut wire = Scripted::default();
+        wire.push(&refused_frame);
+        let mut s = over(wire);
+        match s.reply().expect_err("the refusal") {
+            ClientError::Refused { code, hint, detail } => {
+                assert_eq!(code, codes::NOT_FOUND);
+                assert_eq!(hint, "no such node");
+                assert_eq!(detail, "node 9");
+            }
+            other => panic!("{other}"),
+        }
+    }
+
+    /// The wire is the caller's: a frame sent through it goes out, and the
+    /// session counts none of it.
+    #[test]
+    fn the_wire_is_the_callers() {
+        let mut s = session();
+        let before = s.credit();
+        let frame = Frame::new(FrameType::Ping, TlvMap::new().encode());
+        Transport::send(s.transport(), &frame.encode(), BUDGET).expect("sent");
+        assert_eq!(s.transport().sent, vec![frame]);
+        assert_eq!(s.credit(), before, "nothing of the grant was spent");
+    }
+
+    /// A reply that came while nothing was asked waits for the next reply.
+    #[test]
+    fn a_reply_that_came_unasked_waits() {
+        let mut s = session();
+        let mut pong = TlvMap::new();
+        pong.request_id(3);
+        pong.put_u64(c::NONCE, 3);
+        s.transport()
+            .push(&Frame::new(FrameType::Pong, pong.encode()));
+        assert!(!s.reply_waiting());
+        assert_eq!(s.poll(Duration::from_millis(10)).expect("poll"), 0);
+        assert!(s.reply_waiting(), "a reply is held");
+        assert_eq!(
+            s.reply_frame().expect("the held reply").frame_type,
+            FrameType::Pong
+        );
+        assert!(!s.reply_waiting());
+    }
+
+    /// The floor is the caller's, either way from READY's half: said lower,
+    /// a frame read above it renews nothing; said higher, one frame read
+    /// under it renews — with what was left, and the grant.
+    #[test]
+    fn the_floor_is_the_callers() {
+        let mut s = session();
+        s.set_credit(3, 0);
+        assert_eq!(s.credit(), 3, "what the caller said was left");
+        s.transport().push(&event());
+        s.poll(Duration::from_millis(10)).expect("poll");
+        assert!(
+            s.transport().sent.is_empty(),
+            "above the floor: nothing renewed"
+        );
+        assert_eq!(s.credit(), 2, "one frame spent");
+
+        let mut s = session();
+        s.set_credit(40, 39);
+        s.transport().push(&event());
+        s.poll(Duration::from_millis(10)).expect("poll");
+        let renewed = s
+            .transport()
+            .sent
+            .iter()
+            .filter(|f| f.frame_type == FrameType::WindowUpdate)
+            .count();
+        assert_eq!(renewed, 1, "under the floor the caller set: renewed once");
+        assert_eq!(s.credit(), 39 + 64, "what was left, and the grant");
+        assert_eq!(s.events().len(), 1, "the event is kept");
+    }
+
+    /// Unsaid, the floor is READY's grant halved: a frame read well above
+    /// it renews nothing.
+    #[test]
+    fn unsaid_the_floor_is_the_grants_half() {
+        let mut s = session();
+        s.transport().push(&event());
+        s.poll(Duration::from_millis(10)).expect("poll");
+        assert_eq!(s.credit(), 63);
+        assert!(s.transport().sent.is_empty(), "nothing was renewed");
+    }
+
+    /// A peer that ended is an error, never silence — and what came before
+    /// its end is kept.
+    #[test]
+    fn the_peers_end_is_an_error_and_what_came_before_it_is_kept() {
+        let mut s = session();
+        s.transport().close();
+        assert!(matches!(
+            s.poll(Duration::from_millis(10)),
+            Err(ClientError::Eof)
+        ));
+
+        let mut s = session();
+        s.transport().push(&event());
+        s.transport().close();
+        assert!(matches!(
+            s.poll(Duration::from_millis(10)),
+            Err(ClientError::Eof)
+        ));
+        assert_eq!(s.events().len(), 1);
     }
 }

@@ -22,8 +22,13 @@ and, where a contract decision is involved, its DEC.
   says. While nothing is asked, `poll` answers the host's keepalive. Every
   error is a value; no timeout, port or default is invented. WPT-1.1 in its
   full form: the same workload through library calls, a Unix socket and TCP
-  with TLS leaves the same journal, the wire's two legs driven by this crate;
-  the test harness's SCRAM client, transport and HELLO are the crate's.
+  with TLS leaves the same journal, the wire's two legs driven by this crate.
+  A caller that sits beside a session reads a refusal as the frame it came
+  as (`reply_frame`), asks whether a reply is waiting (`reply_waiting`),
+  reaches the session's wire (`transport`) and sets the credit by hand
+  (`set_credit`); a SCRAM exchange names the method it runs under. The test
+  harness speaks on the crate: its handshake, SCRAM, RESUME and STARTTLS,
+  and every session's requests, replies and credit.
 
 - **T-514, step 0: a database belongs to the process that opened it —
   DEC-50 (SPEC-03 §8).** The kernel records the identity of the process that

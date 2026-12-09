@@ -166,7 +166,9 @@ impl Transport for Stream {
 #[cfg(test)]
 pub(crate) mod scripted {
     //! A transport that is a script: what it receives is pushed ahead, what
-    //! is sent is kept, and a hook may answer a frame as it goes out.
+    //! is sent is kept, and a hook may answer a frame as it goes out. A
+    //! script with nothing left stays silent — `Idle` — until it is told
+    //! to end ([`Scripted::close`]).
     use super::Transport;
     use crate::error::ClientError;
     use lattice_wire::frame::{Frame, HEADER_LEN};
@@ -178,6 +180,7 @@ pub(crate) mod scripted {
         incoming: VecDeque<u8>,
         pub sent: Vec<Frame>,
         last: Vec<u8>,
+        closed: bool,
     }
 
     impl Scripted {
@@ -191,6 +194,11 @@ pub(crate) mod scripted {
 
         pub fn push(&mut self, frame: &Frame) {
             self.incoming.extend(frame.encode());
+        }
+
+        /// The peer ends the stream once the script has run.
+        pub fn close(&mut self) {
+            self.closed = true;
         }
     }
 
@@ -259,7 +267,16 @@ pub(crate) mod scripted {
 
         fn take_in(&mut self, buf: &mut [u8]) -> Result<(), ClientError> {
             for slot in buf.iter_mut() {
-                *slot = self.incoming.pop_front().ok_or(ClientError::Eof)?;
+                let Some(next) = self.incoming.pop_front() else {
+                    return Err(if self.closed {
+                        ClientError::Eof
+                    } else {
+                        ClientError::Idle {
+                            waiting_for: "a frame",
+                        }
+                    });
+                };
+                *slot = next;
             }
             Ok(())
         }

@@ -1194,7 +1194,7 @@ fn a_column(fx: &Fixture, tune: &Tune, cells: u64) -> u32 {
 /// will hold to exactly two frames.
 fn pinned_reader(fx: &Fixture, tune: &Tune, id: u64) -> (Session, u64) {
     let mut s = arrow_session(fx, tune, id);
-    s.auto_renew = false;
+    s.set_auto_renew(false);
     // The ACK of CURSOR_OPEN spent one of the two frames READY granted.
     let (cursor, _) = s.open_column("log", None);
     s.renew_credit(1);
@@ -1204,7 +1204,7 @@ fn pinned_reader(fx: &Fixture, tune: &Tune, id: u64) -> (Session, u64) {
 impl Session {
     /// Renew exactly `frames` frames of credit (and a megabyte).
     fn renew_credit(&mut self, frames: u32) {
-        self.conn.send(
+        self.conn().send(
             FrameType::WindowUpdate,
             &tlv(&[
                 (REQUEST_ID, u64le(0)),
@@ -1216,7 +1216,7 @@ impl Session {
 
     /// The next frame, if one comes within `within`.
     fn within(&mut self, within: std::time::Duration) -> Option<Frame> {
-        self.conn.recv_within(within)
+        self.conn().recv_within(within)
     }
 }
 
@@ -1268,7 +1268,7 @@ fn wpt_6_1_the_server_sends_exactly_what_the_window_allows_until_renewal() {
     s.renew_credit(64);
     s.renew_credit(16);
     loop {
-        let f = s.conn.recv().expect("a frame");
+        let f = s.conn().recv().expect("a frame");
         assert_eq!(f.frame_type, FrameType::DataArrow, "{}", describe(&f));
         let (page, more, _) = keys_of(&f);
         keys.extend(page);
@@ -1318,8 +1318,8 @@ fn wpt_5_5_a_cancel_from_another_connection_ends_a_long_fetch() {
     let mut control = Conn::uds(&fx.sock);
     let cancel = tlv(&[
         (REQUEST_ID, u64le(1)),
-        (SESSION_ID, u64le(s.session_id)),
-        (SESSION_SECRET, s.secret.clone()),
+        (SESSION_ID, u64le(s.session_id())),
+        (SESSION_SECRET, s.secret().to_vec()),
         (TARGET_REQUEST, u64le(target)),
     ]);
     let started = Instant::now();
@@ -1353,8 +1353,7 @@ fn wpt_5_5_a_cancel_from_another_connection_ends_a_long_fetch() {
     s.renew_credit(64);
     let pong = s.ping();
     assert_eq!(pong.frame_type, FrameType::Pong, "{}", describe(&pong));
-    s.credit = 64;
-    s.credit_floor = 8;
+    s.set_credit(64, 8);
     let pages = s.fetch(cursor, None, None).expect("the rest of the column");
     let mut rest = Vec::new();
     for (_, batch) in &pages {
@@ -1379,7 +1378,7 @@ fn wpt_5_5_a_cancel_from_another_connection_ends_a_long_fetch() {
     let cancel_id = own.send(
         FrameType::Cancel,
         tlv(&[
-            (SESSION_SECRET, own.secret.clone()),
+            (SESSION_SECRET, own.secret().to_vec()),
             (TARGET_REQUEST, u64le(target)),
         ]),
     );
@@ -1405,7 +1404,7 @@ fn wpt_5_5_a_cancel_from_another_connection_ends_a_long_fetch() {
     let mut stranger = Conn::uds(&fx.sock);
     let cancel = tlv(&[
         (REQUEST_ID, u64le(1)),
-        (SESSION_ID, u64le(s.session_id)),
+        (SESSION_ID, u64le(s.session_id())),
         (SESSION_SECRET, vec![0u8; 32]),
         (TARGET_REQUEST, u64le(99)),
     ]);
@@ -1453,7 +1452,7 @@ fn a_stalled_subscriber_is_told_it_paused_and_when_it_resumes() {
     }
     // Units are delivered whole: the first unit's three events fill the
     // window's frames; the next unit cannot fit, and the watch stalls.
-    let (events, notices) = raw_frames(&mut s.conn);
+    let (events, notices) = raw_frames(s.conn());
     let epochs = |events: &[TlvMap]| -> Vec<u64> {
         events
             .iter()
@@ -1474,10 +1473,10 @@ fn a_stalled_subscriber_is_told_it_paused_and_when_it_resumes() {
     let mut all = events;
     // Credit: the rest arrives — the resumption notice first.
     s.renew_credit(64);
-    let first = s.conn.recv().expect("a frame");
+    let first = s.conn().recv().expect("a frame");
     assert_eq!(first.frame_type, FrameType::Notice);
     assert_eq!(notice_of(&first), (watch, 2), "WATCH_RESUMED");
-    let (events, notices) = raw_frames(&mut s.conn);
+    let (events, notices) = raw_frames(s.conn());
     assert_eq!(notices, Vec::<(u64, u16)>::new(), "told once");
     all.extend(events);
     // Every event of the eight units, in epoch order, none lost: the epochs

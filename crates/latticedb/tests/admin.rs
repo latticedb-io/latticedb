@@ -487,7 +487,7 @@ fn the_admin_listener_is_tls_with_a_mandatory_client_certificate() {
         let mut conn = Conn::tcp(host.admin);
         conn.write(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
         conn.timeout(Some(Duration::from_secs(5)));
-        let Conn::Tcp(sock) = &mut conn else {
+        let Some(sock) = conn.tcp_socket() else {
             panic!("the plaintext connection")
         };
         let mut alert = [0u8; 8];

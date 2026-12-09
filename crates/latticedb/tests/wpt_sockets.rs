@@ -250,9 +250,9 @@ fn wpt_5_1_a_thousand_pipelined_writes_equal_the_serial_replay() {
         }
         sent.push(i as u64 + 1);
     }
-    s.conn.write(&bytes);
+    s.conn().write(&bytes);
     for id in &sent {
-        let reply = s.conn.recv().expect("a reply per request");
+        let reply = s.conn().recv().expect("a reply per request");
         assert_eq!(
             decode(&reply).get_u64(REQUEST_ID),
             Some(*id),
@@ -266,7 +266,7 @@ fn wpt_5_1_a_thousand_pipelined_writes_equal_the_serial_replay() {
         );
     }
     assert!(
-        s.conn.recv_within(Duration::from_millis(300)).is_none(),
+        s.conn().recv_within(Duration::from_millis(300)).is_none(),
         "nothing more"
     );
     let served = handle.shutdown().expect("kernel back");
@@ -351,14 +351,14 @@ fn wpt_5_2_the_middle_command_invalid_applies_none_of_the_three() {
         ]),
     );
     push(FrameType::TxnCommit, TlvMap::new());
-    s.conn.write(&bytes);
-    let begin = s.conn.recv().expect("BEGIN");
+    s.conn().write(&bytes);
+    let begin = s.conn().recv().expect("BEGIN");
     assert_eq!(begin.frame_type, FrameType::Ack, "{}", describe(&begin));
-    let first = s.conn.recv().expect("command 1");
+    let first = s.conn().recv().expect("command 1");
     assert_eq!(first.frame_type, FrameType::Ack, "{}", describe(&first));
     let task = node_of(&first);
     // The failing command: named by code and by its alternatives.
-    let failed = s.conn.recv().expect("command 2");
+    let failed = s.conn().recv().expect("command 2");
     let (code, hint, _) = error_of(&failed);
     assert_eq!(code, codes::NOT_FOUND);
     assert!(
@@ -367,7 +367,7 @@ fn wpt_5_2_the_middle_command_invalid_applies_none_of_the_three() {
     );
     assert_eq!(decode(&failed).get_u64(REQUEST_ID), Some(ids[2]));
     // Command 3 never runs.
-    let third = s.conn.recv().expect("command 3");
+    let third = s.conn().recv().expect("command 3");
     let (code, hint, detail) = error_of(&third);
     assert_eq!(code, codes::NO_OPEN_TXN, "{detail}");
     assert!(
@@ -375,7 +375,7 @@ fn wpt_5_2_the_middle_command_invalid_applies_none_of_the_three() {
         "and says which command aborted the txn: {hint} {detail}"
     );
     // COMMIT: nothing was committed.
-    let commit = s.conn.recv().expect("COMMIT");
+    let commit = s.conn().recv().expect("COMMIT");
     let (code, _, detail) = error_of(&commit);
     assert_eq!(code, codes::NO_OPEN_TXN, "{detail}");
     assert!(detail.contains("nothing was committed"), "{detail}");
@@ -738,13 +738,13 @@ fn read_struct_events(mut s: Session, watch: u64, expected: usize) -> Vec<(u64, 
             "only {} of {expected} events arrived",
             got.len()
         );
-        let Some(f) = s.conn.recv_within(Duration::from_millis(500)) else {
+        let Some(f) = s.conn().recv_within(Duration::from_millis(500)) else {
             continue;
         };
         let t = decode(&f);
         if f.frame_type == FrameType::Ping {
             // The PONG echoes the nonce (§12.19).
-            s.conn
+            s.conn()
                 .write(&Frame::new(FrameType::Pong, t.encode()).encode());
             continue;
         }
@@ -765,7 +765,7 @@ fn read_struct_events(mut s: Session, watch: u64, expected: usize) -> Vec<(u64, 
         since_renew += 1;
         if since_renew == 32 {
             since_renew = 0;
-            renew(&mut s.conn, 512);
+            renew(s.conn(), 512);
         }
     }
     got
@@ -937,9 +937,9 @@ fn wpt_6_2_a_stalled_watch_consumer_slows_no_one_and_resumes_on_credit() {
     for _ in 0..100 {
         let started = Instant::now();
         // The foreground is a consuming client: it renews its window.
-        renew(&mut active.conn, 16);
+        renew(active.conn(), 16);
         active.send(FrameType::Ping, tlv(&[(NONCE, u64le(7))]));
-        match active.conn.recv_within(Duration::from_secs(3)) {
+        match active.conn().recv_within(Duration::from_secs(3)) {
             Some(reply) => {
                 assert_eq!(reply.frame_type, FrameType::Pong, "{}", describe(&reply));
                 latencies.push(started.elapsed());
@@ -964,12 +964,12 @@ fn wpt_6_2_a_stalled_watch_consumer_slows_no_one_and_resumes_on_credit() {
     );
 
     // Credit renewed: everything the consumer missed arrives, in order.
-    renew(&mut stalled.conn, 4096);
+    renew(stalled.conn(), 4096);
     let mut missed = Vec::new();
     let by = Instant::now() + Duration::from_secs(10);
     while missed.len() < 100 && Instant::now() < by {
         assert!(Instant::now() < by, "only {} of 100 arrived", missed.len());
-        let Some(f) = stalled.conn.recv_within(Duration::from_millis(500)) else {
+        let Some(f) = stalled.conn().recv_within(Duration::from_millis(500)) else {
             continue;
         };
         if f.frame_type != FrameType::Event {
@@ -1019,7 +1019,7 @@ fn wpt_6_2_a_stalled_watch_consumer_slows_no_one_and_resumes_on_credit() {
 /// time — what a client of the smallest legal window must do.
 fn ask(s: &mut Session, ft: FrameType, map: TlvMap, credit_frames: u32) -> Frame {
     if credit_frames == 1 {
-        renew(&mut s.conn, 8);
+        renew(s.conn(), 8);
     }
     s.request(ft, map)
 }
@@ -1123,10 +1123,10 @@ fn wpt_10_3_every_tunable_at_its_legal_extremes_changes_no_result() {
 fn reclaimed_within(mut dead: Session) -> Duration {
     let started = Instant::now();
     loop {
-        match dead.conn.recv_within(Duration::from_millis(50)) {
+        match dead.conn().recv_within(Duration::from_millis(50)) {
             Some(_) => continue, // a PING, unread
             None => {
-                if dead.conn.closes_within(Duration::from_millis(50)) {
+                if dead.conn().closes_within(Duration::from_millis(50)) {
                     return started.elapsed();
                 }
                 if started.elapsed() > Duration::from_secs(30) {
