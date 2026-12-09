@@ -782,8 +782,8 @@ reported to the owner — they are not guesses left in code.
 - **[S]** A Unix socket is `host=<path>`; a host with no `/` is TCP. No port has
   a default. No host named means the layout's socket (DEC-49 D8).
 - **[S]** `tls` is `disable`, `require`, `verify_ca` or `verify_full` — no
-  `prefer`. A Unix socket carries no TLS. TCP the string said no `tls` for is
-  `require`: fail-closed.
+  `prefer`. A Unix socket carries no TLS. A TCP host has no default `tls`: a
+  string that names one and says none is refused by name.
 - **[S]** Every malformed string is refused by name; a connection prints back
   canonically and reads back to itself.
 - **[S]** `--connect`, else `LATTICEDB_URL`, is read before any command; a

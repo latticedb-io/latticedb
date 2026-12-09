@@ -14,8 +14,9 @@ and, where a contract decision is involved, its DEC.
   names a database: `latticedb://[user@][host][:port][/database][?key=value…]`
   or `key=value` words; a Unix socket is `host=<path>`; no port has a default;
   no host named means the layout's socket; `tls` is `disable`, `require`,
-  `verify_ca` or `verify_full` — no `prefer` — and TCP the string said no `tls`
-  for fails closed as `require`; every malformed string is refused by name.
+  `verify_ca` or `verify_full` — no `prefer`; a TCP host has no default `tls`
+  (a string that says none is refused by name); every malformed string is
+  refused by name.
   The crate `lattice-client` opens with it (`lattice_client::connect`). The
   tool reads `--connect "<string>"`, else `LATTICEDB_URL`, before any command
   and **refuses a password in the string**, naming where it goes instead; the

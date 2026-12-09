@@ -76,7 +76,8 @@ GLOBAL:
                         latticedb://[user@][host][:port][/database][?key=value…] or
                         key=value words; LATTICEDB_URL when the flag is absent. A password
                         in the string is refused: a prompt, LATTICEDB_PASSWORD, a password
-                        file
+                        file. A TCP host has its tls said — disable, require, verify_ca,
+                        verify_full — or the string is refused: there is no default
     --help              this text
 
 THE CONFIGURATION AND THE DATA. Every command that creates or opens a database —

@@ -26,6 +26,11 @@
   read first: ED-85 (a writer lock outlives its owner in a process that forks —
   fixed for the tests, open for the product) and ED-86 (a protocol-error close
   can reset the peer before it reads the ERROR — open, a DEC under rule 14).
+- **2026-12-09 — the owner confirmed DEC-43's four readings, one changed: a TCP
+  host has no default `tls`** — refused by name, the four states in the message (was:
+  `require`). The parser, both test files, DEC-43 (e), MODEL §8b, `docs/CLI.md`, the
+  tool's usage and the CHANGELOG follow; 800 green, 74 mutants killed; tag
+  `t513b-tls-said`.
 - **2026-12-09 — T-513, the connection string (DEC-43): `review`.** SPEC-02
   §12.43 is the record: R6 verbatim, and the readings R6 left open decided by
   the lead agent under rule 14 — **tell the owner**: the userinfo is the user

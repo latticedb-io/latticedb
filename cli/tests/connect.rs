@@ -97,7 +97,7 @@ fn the_tool_refuses_a_password_on_its_command_line() {
         &dir,
         &[
             "--connect",
-            "latticedb://bob@db.example.com/demo?password=s3cret%2Dhunter2",
+            "latticedb://bob@db.example.com/demo?password=s3cret%2Dhunter2&tls=require",
         ],
     );
     assert_password_refused(code, &out, &err);
@@ -200,8 +200,13 @@ fn a_well_formed_string_is_answered_with_what_it_names() {
         "{err}"
     );
     assert!(err.contains("tls verify_ca"), "{err}");
-    // No port named: none is invented, and TCP fails closed.
+    // A TCP host with no `tls` said: refused by name — there is no default.
     let (code, out, err) = tool_in(&[], &dir, &["--connect", "host=db.example.com"]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(err.contains("a TCP host names no TLS state"), "{err}");
+    assert!(err.contains("verify_full"), "{err}");
+    // No port named: none is invented.
+    let (code, out, err) = tool_in(&[], &dir, &["--connect", "host=db.example.com tls=require"]);
     assert_eq!(code, 2, "{out}{err}");
     assert!(
         err.contains("db.example.com over TCP, the port left to the configuration"),

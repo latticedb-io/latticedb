@@ -548,21 +548,25 @@ fn set_key(
     Ok(())
 }
 
-/// What a parsed string must satisfy beyond its parts — and the one state
-/// the host settles (DEC-43): a Unix socket carries no TLS, and a TCP host
-/// the string said no `tls` for is `require` — fail-closed: the client asks
-/// for STARTTLS and closes when it is not granted (SPEC-02 §12.31). `prefer`
-/// is refused; a fallback never happens.
+/// What a parsed string must satisfy beyond its parts (DEC-43): a Unix
+/// socket carries no TLS; a TCP host has no default TLS state — the string
+/// says one or it is refused by name. `prefer` is refused; a default is
+/// never chosen for the user.
 fn check(connection: &mut Connection, tls_said: bool) -> Result<(), ConnectError> {
     if matches!(&connection.host, Host::Tcp { host, .. } if host.is_empty()) {
         return Err(value_err("port", "a port with no host: name `host=<name>`"));
     }
     let tcp = matches!(connection.host, Host::Tcp { .. });
-    let effective = if tcp && !tls_said {
-        Tls::Require
-    } else {
-        connection.tls
-    };
+    // A TCP host has no default TLS state (DEC-43 (e), confirmed by the
+    // owner): the string says one, or it is refused by name.
+    if tcp && !tls_said {
+        return Err(ConnectError::Tls(
+            "a TCP host names no TLS state — say one: tls = disable, tls = require, \
+             tls = verify_ca or tls = verify_full (there is no default)"
+                .into(),
+        ));
+    }
+    let effective = connection.tls;
     let files = connection.tls_ca.is_some()
         || connection.tls_cert.is_some()
         || connection.tls_key.is_some();
@@ -582,8 +586,7 @@ fn check(connection: &mut Connection, tls_said: bool) -> Result<(), ConnectError
     } else if effective == Tls::Require && connection.tls_ca.is_some() {
         return Err(ConnectError::TlsFiles(
             "tls_ca verifies the server's certificate — say tls = verify_ca or tls = \
-             verify_full; require, the state a TCP host takes when the string says \
-             nothing, encrypts and verifies nothing"
+             verify_full; require encrypts and verifies nothing"
                 .into(),
         ));
     }

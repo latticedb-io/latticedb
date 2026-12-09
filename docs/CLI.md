@@ -111,7 +111,7 @@ to stdout.
 latticedb-cli --connect "latticedb://alice@/demo" …            # the layout's socket
 latticedb-cli --connect "latticedb:///demo?host=/run/latticedb/latticedb.sock" …
 latticedb-cli --connect "latticedb://db.example.com:5432/demo?tls=verify_full&tls_ca=/etc/ca.pem" …
-latticedb-cli --connect "host=db.example.com port=5432 dbname=demo user=alice" …
+latticedb-cli --connect "host=db.example.com port=5432 dbname=demo user=alice tls=verify_full" …
 LATTICEDB_URL="latticedb:///demo" latticedb-cli …               # the variable when the flag is absent
 ```
 
@@ -127,9 +127,10 @@ The string is read before any command. Its keys are `host`, `port`, `dbname`,
   else `$XDG_RUNTIME_DIR/latticedb/latticedb.sock`.
 - **No port has a default:** name it, or leave the decision to the server.
 - **`tls` is a choice:** `disable`, `require`, `verify_ca` or `verify_full` —
-  there is no `prefer`. A Unix socket carries no TLS. TCP the string said no
-  `tls` for is `require`: the client closes rather than fall back to
-  plaintext; say `tls=disable` to ask for plaintext.
+  there is no `prefer`, and no default: a TCP host must have its `tls` said,
+  or the string is refused with the four states. A Unix socket carries no
+  TLS. With `require` the client closes rather than fall back to plaintext
+  when the server offers none; `disable` asks for plaintext.
 - **A malformed string is refused by name** — the key, the value, the escape.
 
 **The client mode itself arrives with T-516.** Until then a well-formed string

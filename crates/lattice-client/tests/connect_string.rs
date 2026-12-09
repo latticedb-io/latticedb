@@ -62,11 +62,12 @@ fn the_url_form_reads_every_setting() {
     .expect("a well-formed URL form");
     assert_eq!(shuffled, full());
     // The scheme is a scheme: its case is not a setting.
-    let upper = parse("LATTICEDB://bob@db.example.com:5432/demo").expect("a scheme in caps");
+    let upper =
+        parse("LATTICEDB://bob@db.example.com:5432/demo?tls=require").expect("a scheme in caps");
     assert_eq!(upper.user.as_deref(), Some("bob"));
     assert_eq!(upper.host, tcp("db.example.com", Some(5432)));
     // Values are percent-decoded.
-    let decoded = parse("latticedb://b%20ob@[::1]:5432/d%2Femo").expect("decoded");
+    let decoded = parse("latticedb://b%20ob@[::1]:5432/d%2Femo?tls=require").expect("decoded");
     assert_eq!(decoded.user.as_deref(), Some("b ob"));
     assert_eq!(decoded.dbname.as_deref(), Some("d/emo"));
     assert_eq!(decoded.host, tcp("::1", Some(5432)));
@@ -95,8 +96,8 @@ fn the_url_form_reads_every_setting() {
             "{text}: {refused}"
         );
     }
-    let encoded =
-        parse("latticedb://bob@db.example.com/demo?password=p%40ss").expect("an encoded `@`");
+    let encoded = parse("latticedb://bob@db.example.com/demo?password=p%40ss&tls=require")
+        .expect("an encoded `@`");
     assert_eq!(
         encoded.password.clone().map(|p| p.expose().to_string()),
         Some("p@ss".into())
@@ -113,11 +114,12 @@ fn the_keyword_form_reads_every_setting() {
     .expect("a well-formed keyword form");
     assert_eq!(c, full());
     // Any run of whitespace separates the words.
-    let tabs = parse("host=db.example.com\t port=5432\n  dbname=demo user=bob").expect("tabs");
+    let tabs =
+        parse("host=db.example.com\t port=5432\n  dbname=demo user=bob tls=require").expect("tabs");
     assert_eq!(tabs.user.as_deref(), Some("bob"));
     assert_eq!(tabs.dbname.as_deref(), Some("demo"));
     // A port before its host: the order of the words is not a setting.
-    let late = parse("port=5432 host=db.example.com").expect("port first");
+    let late = parse("port=5432 host=db.example.com tls=require").expect("port first");
     assert_eq!(late.host, tcp("db.example.com", Some(5432)));
     assert_eq!(late.tls, Tls::Require);
     // A port given twice is refused whichever way it comes.
@@ -153,9 +155,9 @@ fn the_round_trip_through_both_forms_is_the_identity() {
     let strings = [
         "latticedb:///demo",
         "latticedb://bob@/demo",
-        "latticedb://bob@db.example.com:5432/demo?password=p%40ss%3Aword",
-        "latticedb://[::1]:5432/demo",
-        "latticedb://[2001:db8::1]/demo",
+        "latticedb://bob@db.example.com:5432/demo?password=p%40ss%3Aword&tls=require",
+        "latticedb://[::1]:5432/demo?tls=require",
+        "latticedb://[2001:db8::1]/demo?tls=require",
         "latticedb:///my%20db?host=/run/latticedb/latticedb.sock",
         "latticedb://bob@db.example.com/d%2Fb?tls=require&connect_timeout_ms=0",
         "latticedb://b%20ob@/demo",
@@ -270,7 +272,7 @@ fn a_string_that_names_no_host_means_the_layouts_socket() {
     assert_eq!(choose_socket(&system, &user), Some(user.clone()));
     assert_eq!(c.socket(&system, &user).expect("the user's"), user);
     // A TCP host is not a socket.
-    let tcp_host = parse("host=db.example.com").expect("tcp");
+    let tcp_host = parse("host=db.example.com tls=require").expect("tcp");
     assert!(matches!(
         tcp_host.socket(&system, &user),
         Err(ConnectError::Value { ref key, .. }) if key == "host"
@@ -280,21 +282,27 @@ fn a_string_that_names_no_host_means_the_layouts_socket() {
 
 #[test]
 fn no_port_is_invented() {
-    let c = parse("latticedb://db.example.com/demo").expect("no port");
+    let c = parse("latticedb://db.example.com/demo?tls=require").expect("no port");
     assert_eq!(c.host, tcp("db.example.com", None));
     assert_eq!(c.to_url(), "latticedb://db.example.com/demo?tls=require");
     for (text, host) in [
         (
-            "latticedb://db.example.com:1/demo",
+            "latticedb://db.example.com:1/demo?tls=require",
             tcp("db.example.com", Some(1)),
         ),
         (
-            "latticedb://db.example.com:65535/demo",
+            "latticedb://db.example.com:65535/demo?tls=require",
             tcp("db.example.com", Some(65535)),
         ),
-        ("latticedb://[::1]:5432/demo", tcp("::1", Some(5432))),
-        ("host=db.example.com port=1", tcp("db.example.com", Some(1))),
-        ("host=[::1] port=1", tcp("::1", Some(1))),
+        (
+            "latticedb://[::1]:5432/demo?tls=require",
+            tcp("::1", Some(5432)),
+        ),
+        (
+            "host=db.example.com port=1 tls=require",
+            tcp("db.example.com", Some(1)),
+        ),
+        ("host=[::1] port=1 tls=require", tcp("::1", Some(1))),
     ] {
         assert_eq!(parse(text).expect("a port").host, host, "{text}");
     }
@@ -361,16 +369,31 @@ fn tls_is_a_choice_never_a_fallback() {
         assert_eq!(parse(&text).expect("a TLS state").tls, tls, "{word}");
         assert_eq!(parse(&text).expect("a TLS state").to_keywords(), text);
     }
-    // A TCP host the string said no `tls` for fails closed: `require`.
+    // A TCP host has no default TLS state: a string that names one and says
+    // none is refused by name, and the message names the four states.
     for text in [
         "host=db.example.com",
+        "host=db.example.com port=5432",
         "latticedb://db.example.com:5432/demo",
+        "latticedb://[::1]/demo?connect_timeout_ms=5",
+        "host=db.example.com tls_ca=/etc/ca.pem",
+        "host=db.example.com tls_cert=/etc/c.pem tls_key=/etc/k.key",
     ] {
-        assert_eq!(
-            parse(text).expect("well-formed").tls,
-            Tls::Require,
-            "{text}"
+        let refused = parse(text).expect_err(text);
+        let message = refused.to_string();
+        assert!(
+            matches!(&refused, ConnectError::Tls(_)),
+            "{text}: {refused}"
         );
+        for word in [
+            "disable",
+            "require",
+            "verify_ca",
+            "verify_full",
+            "no default",
+        ] {
+            assert!(message.contains(word), "{text}: {message} lacks {word}");
+        }
     }
     // `prefer` is refused by name, as the silent fallback it is.
     let prefer = parse("host=db.example.com tls=prefer").expect_err("prefer");
@@ -428,10 +451,6 @@ fn tls_is_a_choice_never_a_fallback() {
     assert_eq!(pair.tls_key.as_deref(), Some(Path::new("/etc/k.key")));
     // `require` encrypts and verifies nothing: a CA named with it is refused,
     // not ignored — as are files with `disable`.
-    assert!(matches!(
-        parse("host=db.example.com tls_ca=/etc/ca.pem"),
-        Err(ConnectError::TlsFiles(ref m)) if m.contains("verify_ca")
-    ));
     assert!(matches!(
         parse("host=db.example.com tls=require tls_ca=/etc/ca.pem"),
         Err(ConnectError::TlsFiles(ref m)) if m.contains("verifies nothing")
@@ -697,13 +716,13 @@ fn every_malformed_string_is_refused_by_name() {
     }
     // Zero is a timeout: none at all, said.
     assert_eq!(
-        parse("host=a connect_timeout_ms=0")
+        parse("host=a tls=require connect_timeout_ms=0")
             .expect("zero")
             .connect_timeout_ms,
         Some(0)
     );
     assert_eq!(
-        parse("host=a connect_timeout_ms=18446744073709551615")
+        parse("host=a tls=require connect_timeout_ms=18446744073709551615")
             .expect("the largest")
             .connect_timeout_ms,
         Some(u64::MAX)
@@ -712,7 +731,8 @@ fn every_malformed_string_is_refused_by_name() {
 
 #[test]
 fn the_library_takes_a_password_and_keeps_it_out_of_its_prints() {
-    let c = parse("latticedb://bob@db.example.com/demo?password=sec%72et").expect("a password");
+    let c = parse("latticedb://bob@db.example.com/demo?password=sec%72et&tls=require")
+        .expect("a password");
     let password = c.password.clone().expect("the password");
     assert_eq!(password.expose(), "secret");
     assert_eq!(password.to_string(), "***");

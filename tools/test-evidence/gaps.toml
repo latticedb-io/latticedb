@@ -187,7 +187,7 @@ notes = [
 
 [set."lattice-client.connect_string"]
 notes = [
-  "The parser alone (SPEC-02 §12.43, DEC-43): no connection is made. What a parsed string does on the wire — HELLO with STARTTLS, the fail-closed close when the server did not grant it, the certificate states — is **T-514** (WPT-1.1 in its full form).",
+  "The parser alone (SPEC-02 §12.43, DEC-43): no connection is made. What a parsed string does on the wire — HELLO with STARTTLS, the close when the server did not grant STARTTLS, the certificate states — is **T-514** (WPT-1.1 in its full form).",
   "The layout's socket is chosen between two paths the test names: the DEFAULT places (`/run/latticedb/latticedb.sock`, `$XDG_RUNTIME_DIR/latticedb/latticedb.sock`) are never written by a test — the suite runs unprivileged.",
 ]
 

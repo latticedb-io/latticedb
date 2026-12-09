@@ -69,7 +69,7 @@ MUTANTS = [
     ("P37", P, '            Self::VerifyCa => "verify_ca",', '            Self::VerifyCa => "verify",', LIB),
     ("P38", P, '            "prefer" => Err(ConnectError::Tls(', '            "preferX" => Err(ConnectError::Tls(', LIB),
     ("P39", P, "            *tls_said = true;", "            *tls_said = false;", LIB),
-    ("P40", P, "    let effective = if tcp && !tls_said {", "    let effective = if false && tcp && !tls_said {", LIB),
+    ("P40", P, "    if tcp && !tls_said {", "    if false && tcp && !tls_said {", LIB),
     ("P41", P, "        if effective != Tls::Disable {", "        if false && effective != Tls::Disable {", LIB),
     ("P42", P, "    } else if effective == Tls::Require && connection.tls_ca.is_some() {", "    } else if effective == Tls::Require && false {", LIB),
     ("P43", P, "    if matches!(effective, Tls::VerifyCa | Tls::VerifyFull) && connection.tls_ca.is_none() {", "    if matches!(effective, Tls::VerifyCa | Tls::VerifyFull) && false {", LIB),
