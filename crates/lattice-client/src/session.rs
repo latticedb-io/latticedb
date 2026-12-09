@@ -351,8 +351,11 @@ impl<T: Transport> Session<T> {
         )
     }
 
-    /// Cancel a request of this session on a connection of its own (§5):
-    /// named by id, proved by the secret.
+    /// Cancel a request of this session on a connection of its own (§5,
+    /// §12.32 h): named by id, the session named and proved by its secret.
+    /// The CANCEL is the control connection's first frame; its ACK is read
+    /// here. A CANCEL with another session's secret is never answered —
+    /// the host closes the connection, and that end is the error.
     pub fn cancel(
         &self,
         control: &mut impl Transport,
@@ -370,9 +373,41 @@ impl<T: Transport> Session<T> {
             budget,
         )?;
         match read_frame(control, self.max_frame, budget)? {
+            frame if frame.frame_type == FrameType::Ack => {
+                let echoed = TlvMap::decode(&frame.payload)?.request_id_value();
+                if echoed == Some(0) {
+                    Ok(())
+                } else {
+                    Err(ClientError::Unexpected {
+                        wanted: "the CANCEL's own ACK",
+                        got: format!("an ACK of request {echoed:?}"),
+                    })
+                }
+            }
             frame if frame.frame_type == FrameType::Error => Err(refused(&frame)?),
-            _ => Ok(()),
+            frame => Err(ClientError::Unexpected {
+                wanted: "the CANCEL's ACK",
+                got: format!("{:?}", frame.frame_type),
+            }),
         }
+    }
+
+    /// Cancel a request of this session on the session's own connection
+    /// (§5): the target is answered first — `CANCELLED` — then the CANCEL
+    /// itself, whose ACK waits for credit like any reply. The CANCEL's
+    /// request id is the answer: the id its ACK echoes.
+    pub fn cancel_here(&mut self, request_id: u64) -> Result<u64, ClientError> {
+        let id = self.reserve_id();
+        let mut map = TlvMap::new();
+        map.request_id(id);
+        map.put(c::SESSION_SECRET, self.secret.clone());
+        map.put_u64(c::TARGET_REQUEST_ID, request_id);
+        send_frame(
+            &mut self.transport,
+            &Frame::new(FrameType::Cancel, map.encode()),
+            self.budget,
+        )?;
+        Ok(id)
     }
 }
 
@@ -515,6 +550,73 @@ mod tests {
         s.poll(Duration::from_millis(10)).expect("poll");
         assert_eq!(s.credit(), 63);
         assert!(s.transport().sent.is_empty(), "nothing was renewed");
+    }
+
+    /// A CANCEL on a control connection names the session, proves the right
+    /// with its secret and names its target; only its own ACK — echoing the
+    /// id it was sent with — acknowledges it.
+    #[test]
+    fn a_cancel_on_a_control_connection_is_acknowledged_by_its_own_ack_only() {
+        let session = session();
+        let mut wire = Scripted::default();
+        let mut ack = TlvMap::new();
+        ack.request_id(0);
+        wire.push(&Frame::new(FrameType::Ack, ack.encode()));
+        session.cancel(&mut wire, 41, BUDGET).expect("acknowledged");
+        let sent = &wire.sent;
+        assert_eq!(sent.len(), 1, "the CANCEL is the connection's first frame");
+        assert_eq!(sent[0].frame_type, FrameType::Cancel);
+        let cancel = TlvMap::decode(&sent[0].payload).expect("TLV");
+        assert_eq!(cancel.request_id_value(), Some(0));
+        assert_eq!(cancel.get_u64(c::SESSION_ID), Some(7));
+        assert_eq!(cancel.get(c::SESSION_SECRET), Some(&[9u8; 32][..]));
+        assert_eq!(cancel.get_u64(c::TARGET_REQUEST_ID), Some(41));
+
+        let mut wire = Scripted::default();
+        let mut other = TlvMap::new();
+        other.request_id(9);
+        wire.push(&Frame::new(FrameType::Ack, other.encode()));
+        assert!(matches!(
+            session.cancel(&mut wire, 41, BUDGET),
+            Err(ClientError::Unexpected {
+                wanted: "the CANCEL's own ACK",
+                ..
+            })
+        ));
+
+        let mut wire = Scripted::default();
+        let mut error = TlvMap::new();
+        error.request_id(0);
+        error.put(c::ERROR_CODE, codes::NOT_FOUND.to_le_bytes().to_vec());
+        wire.push(&Frame::new(FrameType::Error, error.encode()));
+        assert!(matches!(
+            session.cancel(&mut wire, 41, BUDGET),
+            Err(ClientError::Refused {
+                code,
+                ..
+            }) if code == codes::NOT_FOUND
+        ));
+    }
+
+    /// A CANCEL on the session's own connection carries the session's
+    /// secret and the target, under an id of its own — one the session
+    /// never hands out twice.
+    #[test]
+    fn a_cancel_on_the_session_has_an_id_of_its_own() {
+        let mut s = session();
+        let id = s.cancel_here(41).expect("sent");
+        assert_eq!(id, 1, "the session's first request id");
+        let sent = &s.transport().sent;
+        let cancel = TlvMap::decode(&sent[0].payload).expect("TLV");
+        assert_eq!(cancel.request_id_value(), Some(1));
+        assert_eq!(cancel.get(c::SESSION_SECRET), Some(&[9u8; 32][..]));
+        assert_eq!(cancel.get_u64(c::TARGET_REQUEST_ID), Some(41));
+        assert!(
+            cancel.get(c::SESSION_ID).is_none(),
+            "the connection is the session's"
+        );
+        let next = s.cancel_here(42).expect("sent");
+        assert_eq!(next, 2, "never the same id twice");
     }
 
     /// A peer that ended is an error, never silence — and what came before

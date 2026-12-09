@@ -1297,3 +1297,146 @@ fn a_stray_file_in_either_root_refuses_and_the_other_root_is_not_made() {
     );
     assert!(!data_dir.exists(), "the other root was not made");
 }
+
+// -- WPT-1.1 at the distance of the shipped binary (TASKS.md T-514) ------------------
+
+mod workload {
+    include!("support/workload.rs");
+}
+
+/// What the client crate asks of a Host: the watches, the pipeline and the
+/// Arrow answers; a frame clamp of 64 KiB; ten seconds a call.
+fn client_options() -> lattice_client::Options {
+    lattice_client::Options {
+        capabilities: lattice_wire::handshake::Capabilities::WATCH
+            | lattice_wire::handshake::Capabilities::PIPELINE
+            | lattice_wire::handshake::Capabilities::ARROW,
+        client_max_frame: 64 * 1024,
+        budget: Duration::from_secs(10),
+        resume: None,
+        layout_sockets: None,
+    }
+}
+
+/// The first subject, as the crate takes a password.
+fn admin() -> lattice_client::Credentials<'static> {
+    lattice_client::Credentials::Password {
+        username: "admin",
+        password: PASSWORD,
+        binding: None,
+    }
+}
+
+/// Open a session until the Host takes it: its listeners answer one after
+/// the other.
+fn open_eventually(string: &str) -> lattice_client::Session<lattice_client::Stream> {
+    let connection = lattice_client::connect::parse(string).expect("the connection string");
+    let by = Instant::now() + Duration::from_secs(30);
+    loop {
+        match lattice_client::open(&connection, &admin(), &client_options()) {
+            Ok(session) => return session,
+            Err(lattice_client::ClientError::Io(_)) if Instant::now() < by => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("{string}: {e}"),
+        }
+    }
+}
+
+/// The way to a Host.
+#[derive(Debug, Clone, Copy)]
+enum Way {
+    /// Its Unix socket, by SCRAM.
+    Socket,
+    /// Its TCP listener: STARTTLS, and the exchange bound to the channel.
+    Tls,
+}
+
+/// A Host that `init` made and `serve` runs, driven once by the client
+/// crate: what the workload read back, and the journal the Host left.
+fn driven(name: &str, way: Way) -> (workload::Facts, Vec<Vec<(u64, String)>>) {
+    let bases = Bases::new(name);
+    let data = bases.data.join("host");
+    let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let address = addr.to_string();
+    let mut init_args: Vec<&str> = vec!["--dir", data.to_str().expect("utf8")];
+    if matches!(way, Way::Tls) {
+        init_args.extend(["--tcp", &address]);
+    }
+    let (code, _, err) = init(&bases.env(), &init_args, PASSWORD);
+    assert_eq!(code, 0, "{err}");
+    let socket = portable_socket(&bases.runtime, &data);
+    let child = start_host(
+        &bases.env(),
+        &["--dir", data.to_str().expect("utf8")],
+        &socket,
+    );
+
+    let string = match way {
+        Way::Socket => format!("host={} dbname=demo", socket.display()),
+        Way::Tls => format!(
+            "latticedb://localhost:{}/demo?tls=verify_full&tls_ca={}",
+            addr.port(),
+            data.join("tls/server-cert.pem").display()
+        ),
+    };
+    let mut session = open_eventually(&string);
+    assert_eq!(
+        session.channel_binding(),
+        match way {
+            Way::Socket => lattice_client::ChannelBinding::NotApplicable,
+            Way::Tls => lattice_client::ChannelBinding::Bound,
+        },
+        "{way:?}: {string}"
+    );
+    workload::install_catalog(&mut session);
+    let got = workload::by_wire(&mut session);
+    session.bye().expect("BYE");
+    stop(child);
+    (got, workload::shape(&data.join("demo")))
+}
+
+/// WPT-1.1 at its fourth distance (the plan's step 6): the server BINARY —
+/// `latticedb init --dir` makes a Host, `latticedb serve` runs it — driven
+/// by the client crate over its Unix socket and over its TCP listener
+/// under STARTTLS. No test server is in process and no test code sits
+/// between the client and the host. The catalog goes in over the wire;
+/// the workload leaves the journal that library calls leave on the
+/// database `init` makes, and reads the same state back.
+///
+/// The Host is an author too: its clock writes an `ADVANCE_TIME` unit
+/// between a client's (SPEC-03 §9.12), so its LSNs are not a library
+/// caller's. What is asserted is exact: the same units in the same order,
+/// each moved by what the Host's own units took — three LSNs a one of
+/// them — and never a time record inside a command's unit.
+#[test]
+fn the_server_binary_is_driven_by_the_client_crate() {
+    let _alone = alone();
+    let library = Bases::new("wpt-1-1-binary-library");
+    let dir = library.root.join("library");
+    let wanted_facts = workload::by_library_installed(&dir, options());
+    let wanted = workload::shape(&dir);
+    assert_eq!(
+        wanted.len(),
+        22,
+        "init's two units, the catalog, then the workload's nineteen"
+    );
+
+    for (name, way) in [
+        ("wpt-1-1-binary-socket", Way::Socket),
+        ("wpt-1-1-binary-tls", Way::Tls),
+    ] {
+        let (got, left) = driven(name, way);
+        let clock_units = workload::same_commands(&left, &wanted)
+            .unwrap_or_else(|what| panic!("{way:?}: {what}"));
+        assert_eq!(
+            left.len() - wanted.len(),
+            clock_units,
+            "{way:?}: the Host wrote nothing else of its own"
+        );
+        assert!(
+            got.same_state(&wanted_facts),
+            "{way:?}: the Host reads what the library reads\n  host:    {got:?}\n  library: {wanted_facts:?}"
+        );
+    }
+}

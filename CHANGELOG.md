@@ -22,14 +22,16 @@ and, where a contract decision is involved, its DEC.
   the typed reads `SNAPSHOT` (its three Arrow batches and the epoch) and
   `NODE_READ` (the scalars and a preview of every vector). It renews its
   credit, answers the server's keepalive, keeps events and notices, pings,
-  says BYE, cancels. SCRAM checks the server's proof. A session resumes by
+  says BYE, and cancels a request — from a connection of its own, or on the
+  session's own connection. SCRAM checks the server's proof. A session resumes by
   its token. `verify_full`, `verify_ca` and `require` each verify what DEC-43
   says. While nothing is asked, `poll` answers the host's keepalive. Every
   error is a value; no timeout, port or default is invented. WPT-1.1 in its
   full form: the same workload through library calls, a Unix socket and TCP
   with TLS leaves the same journal — every command class in it, twenty-two
   units — and reads the same node and the same snapshot back, the wire's two
-  legs driven by this crate.
+  legs driven by this crate — and so is the shipped server binary:
+  `latticedb init`, `latticedb serve`, and this crate over its sockets.
   A caller that sits beside a session reads a refusal as the frame it came
   as (`reply_frame`), asks whether a reply is waiting (`reply_waiting`),
   reaches the session's wire (`transport`) and sets the credit by hand

@@ -684,7 +684,14 @@ checkpoint makes a stream seek again.
   and a tick that fired deadlines is a committed unit like any other — its
   events reach the watches at once. `latticedb serve` runs one clock loop per
   database on `engine.timer_wheel_tick_ms`; SIGINT or SIGTERM stop it
-  cleanly. The Host directory must be a Host before the auth files go into it
+  cleanly. **The Host is a journal author** (found 2026-12-09, on T-514's
+  binary distance): every tick commits an `ADVANCE_TIME` unit, three LSNs
+  a one, so a running Host's LSNs are not a library caller's for the same
+  commands — WPT-1.1's LSN identity is the command units', each moved by
+  what the Host's own took (`init_serve`, `workload::same_commands`). A
+  tick that lands inside an open explicit txn refuses its commit
+  `ORDER_CONFLICT`: whether time is "another writer" is BACKLOG SQ-82,
+  open. The Host directory must be a Host before the auth files go into it
   (the registry's law, §4); their relative paths resolve against it.
 - **[S] The admin plane's listener** (§11, §12.41 — DEC-41; T-401):
   `network.listen_admin` — empty in every profile, so none; an address starts
@@ -877,6 +884,7 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-205 wheel | one index slot per (node, transition) — a transition with BOTH a lag and a deadline could not arm the second | SPEC-01 §9: `timing: {lag_ms?, deadline_ms?, on_deadline?}` — both may be present | fixed in T-317: `TimerClass` in the index; test `a_transition_may_carry_both_a_lag_and_a_deadline`; ED-38 |
 | T-204/T-205 engine | an engine-fired transition executes no effects — state motion only | never written down: SPEC-01 §9 defines effects on the transition, not on who fires it | DEC-11: effects apply to every firing; fixed in T-324 (`fire_engine` = the invocation's check minus the actor gate + the same apply); tests `dec_11_*` |
 | T-315 propagation | a guard on a τ whose lag had not elapsed was raised as a propagation error — a kernel invariant, so the link poisoned the database | DEC-10: an armed guard blocked at arming waits; the lag is one more block, and its elapsing is an evaluation point | fixed in T-317 (DEC-12, ED-39); test `a_guard_fired_transition_respects_its_lag_and_fires_when_the_lag_elapses` |
+| T-514 WPT-1.1 | "the same journal LSN sequence" read as holding against a running Host | the Host is a journal author: its clock commits an `ADVANCE_TIME` unit every tick (SPEC-03 §9.12), three LSNs a one | `init_serve`'s `the_server_binary_is_driven_by_the_client_crate` asserts the exact relation — the same units, each moved by the Host's own; MODEL §8a says it |
 | T-319 listener | `trust` as the UDS method — "the host vouches for its subject" | SPEC-02 §4: `trust` is library mode only; UDS is `uds_peer` | fixed before the slice landed; `SO_PEERCRED` → the host map |
 | T-319 listener | a CANCEL with a wrong secret answered `AUTH_FAILED` | §5: another session's secret is ignored + security log | fixed; `security.cancel_secret_mismatch`, no reply |
 | T-319 listener | node ids read as `u64`; `min_epoch = 0` read as "from the journal's start"; "strictly epoch-ordered" read as strictly increasing LSNs | the wire crate reads `u32`; absent means now; a unit's events share its epoch | fixed; one test pins each |

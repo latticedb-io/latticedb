@@ -96,6 +96,7 @@ notes = [
   "The system layout's DEFAULT roots (`/etc/latticedb`, `/var/lib/latticedb`, `/run/latticedb`) are not written by any test: the suite runs unprivileged, so the system form is driven with `--config-dir`, `--data-dir` and `--socket` under the temp directory, and the default names are pinned by the unit tests of `latticedb::layout` and the search order. A run as root (a container) is where `init` and `serve` refuse root — refused in code, exercised by no test that is root.",
   "The tty password prompt (`password:`, `again:`, echo off) is exercised by no test — the harness has no pty, as for `user_cli`. Every launch uses `--password-stdin`.",
   "The admin listener is never generated, so nothing here starts it; `admin` does, from files written by hand.",
+  "**The client crate drives the real binaries** (`the_server_binary_is_driven_by_the_client_crate`, T-514): `init --dir` (and `--tcp`), `serve`, then `lattice_client::open` over the Unix socket by SCRAM and over TCP under STARTTLS with channel binding; the catalog goes in over the wire; the workload's units are the library's, each moved by exactly what the Host's own `ADVANCE_TIME` units took (SPEC-03 §9.12 — a running Host's LSNs are not a library caller's), and the state read back is equal. **Known, open:** the explicit txn is refused at COMMIT when the Host's clock tick lands inside it (BACKLOG SQ-82); the workload retries, bounded, and how many times is not asserted.",
 ]
 
 [set."latticedb-cli.layout"]
@@ -211,13 +212,15 @@ notes = [
 
 [set."latticedb.wpt11_client"]
 notes = [
-  "**The same journal is shown for one workload:** two creates, two scalar sets, one action, a PING and a BYE, with the library leg acting as the grant-checked subject the wire legs authenticate as. Cursors, watches, transactions, appends and schema commands are not in the comparison (**T-514**'s remaining steps).",
-  "**CANCEL is written and not driven** (it needs a request long enough to be cancelled); **a `poll` that keeps events and notices is not shown** — the one driven answers the host's PINGs and nothing else arrives. The three TLS states are each driven over a wire (`verify_full` refuses an address the certificate does not carry; `verify_ca` takes the chain alone and refuses a chain to another CA; `require` needs no CA), and so are RESUME by a token, a fresh session after `RESUME_EXPIRED`, and channel binding.",
-  "**The library's reach is the kernel in this process**, as SPEC-02 §1's "library calls" says; the DEC-50 check is what separates it from a forked child, shown in `lattice-tx`'s `forked_child`.",
+  "**The same journal is shown for every command class:** creates with a parent, scalar sets, the two appends, edges of two kinds, two actions, a transaction that commits and one that fails, a grant and its revoke, a schema txn, a delete and an unlink — twenty-two units, pinned unit by unit — and a node's detail and a snapshot read back typed, at three distances; the library leg acts as the grant-checked subject the wire legs authenticate as. Not in the comparison: a write sent BEHIND a failed command inside an explicit txn — refused over the wire, auto-commit through library calls (BACKLOG SQ-81, open); a watch's events are not collected through the crate.",
+  "**CANCEL is driven** (WPT-5.5): a fetch stalled on a one-frame grant is ended from a control connection in under 100 ms and on the session's own connection, and the cursor continues from the page that left. **A `poll` that keeps EVENTS and NOTICES is not shown** — the one driven answers the host's PINGs and parks a reply. The three TLS states are each driven over a wire (`verify_full` refuses an address the certificate does not carry; `verify_ca` takes the chain alone and refuses a chain to another CA; `require` needs no CA), and so are RESUME by a token, a fresh session after `RESUME_EXPIRED`, and channel binding.",
+  "**The library's reach is the kernel in this process**, as SPEC-02 §1's \"library calls\" says; the DEC-50 check is what separates it from a forked child, shown in `lattice-tx`'s `forked_child`.",
+  "**The listener here runs in the test process, without the Host's clock loop:** LSNs match the library's exactly. The shipped binary — with its clock writing `ADVANCE_TIME` units of its own — is driven in `latticedb.init_serve`.",
 ]
 
 [set."lattice-client.lattice_client"]
 notes = [
   "SCRAM against the wire crate's server half (the same repository), not an independent implementation: a wrong proof and another password are seen on both sides, but no RFC 7677 test vector is run (no task owns one).",
   "The budget is the caller's in every test; no test shows what a budget of zero or of a day does.",
+  "The typed encoders are read back by the wire crate's own decoders — the ones the host runs, from the same repository, not an independent implementation; the typed reads' decoders are driven against the real listener in `latticedb.wpt11_client`.",
 ]
