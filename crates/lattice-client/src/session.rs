@@ -31,6 +31,7 @@ pub struct Session<T> {
     auto_renew: bool,
     max_frame: u64,
     budget: Duration,
+    binding: crate::client::ChannelBinding,
 }
 
 impl<T: Transport> Session<T> {
@@ -84,6 +85,7 @@ impl<T: Transport> Session<T> {
             auto_renew: true,
             max_frame,
             budget,
+            binding: crate::client::ChannelBinding::NotApplicable,
         })
     }
 
@@ -107,6 +109,15 @@ impl<T: Transport> Session<T> {
             self.budget,
         )?;
         self.reply()
+    }
+
+    /// How the exchange was bound to the session's TLS channel (DEC-52).
+    pub fn channel_binding(&self) -> crate::client::ChannelBinding {
+        self.binding
+    }
+
+    pub(crate) fn set_channel_binding(&mut self, binding: crate::client::ChannelBinding) {
+        self.binding = binding;
     }
 
     pub fn session_id(&self) -> u64 {

@@ -31,23 +31,105 @@ pub struct Options {
 pub enum Credentials<'a> {
     /// A Unix socket: the kernel's credentials of the peer.
     Peer,
-    /// SCRAM-SHA-256. `channel_binding`: the exchange binds the TLS channel
-    /// (`scram_sha_256_plus`, `p=tls-server-end-point`) — under TLS only.
+    /// SCRAM-SHA-256. `binding`: what the caller requires of channel
+    /// binding (DEC-52) — a policy, never a guess; unsaid is the default.
     Password {
         username: &'a str,
         password: &'a str,
-        channel_binding: bool,
+        binding: Option<Binding>,
     },
     /// The certificate presented under TLS.
     Certificate,
 }
 
 /// Connect and authenticate; the session is established.
+/// What the caller requires of channel binding (DEC-52 D5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Binding {
+    /// A host that will not run the bound exchange is not used.
+    Require,
+    /// The bound exchange is never offered.
+    Disable,
+}
+
+/// How the session's exchange stands to its TLS channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelBinding {
+    /// `SCRAM-SHA-256-PLUS`: the exchange is bound to the channel.
+    Bound,
+    /// TLS, and an exchange not bound to it.
+    NotBound,
+    /// No TLS channel, or not a password's exchange.
+    NotApplicable,
+}
+
+/// What one connection established.
+enum Established {
+    Session(Session<Stream>),
+    /// The host refused the bound exchange by name (DEC-52 D3).
+    BindingRefused(ClientError),
+}
+
+/// Connect and authenticate; the session is established. Channel binding
+/// follows DEC-52: under TLS, unless the caller disabled it, the bound
+/// exchange is offered first; a host that refuses it by name gets one plain
+/// attempt on a new connection when the caller did not require binding and
+/// the TLS peer was verified — otherwise the refusal is the answer.
 pub fn open(
     connection: &Connection,
     credentials: &Credentials<'_>,
     options: &Options,
 ) -> Result<Session<Stream>, ClientError> {
+    let binding = match credentials {
+        Credentials::Password { binding, .. } => *binding,
+        _ => None,
+    };
+    let verified = matches!(connection.tls, TlsState::VerifyCa | TlsState::VerifyFull);
+    let mut offer = tls_on(connection) && binding != Some(Binding::Disable);
+    let mut fallbacks = 0;
+    loop {
+        match establish(connection, credentials, options, offer)? {
+            Established::Session(session) => return Ok(session),
+            Established::BindingRefused(error) => {
+                if !retry_plain(binding, verified) || fallbacks == 1 {
+                    return Err(error);
+                }
+                fallbacks += 1;
+                offer = false;
+            }
+        }
+    }
+}
+
+/// Whether one plain attempt may follow the host's refusal of the bound
+/// exchange: not under `require`, and only when the TLS peer was verified.
+/// Under `tls = require` the one who refused could be anyone terminating
+/// TLS — the relay that channel binding exists to stop.
+pub(crate) fn retry_plain(binding: Option<Binding>, verified: bool) -> bool {
+    binding != Some(Binding::Require) && verified
+}
+
+fn tls_on(connection: &Connection) -> bool {
+    connection.tls != TlsState::Disable && matches!(connection.host, Host::Tcp { .. })
+}
+
+/// The host's refusal of the bound exchange, by name (D3).
+fn is_binding_refusal(error: &ClientError) -> bool {
+    match error {
+        ClientError::Refused { code, hint, .. } => {
+            *code == lattice_wire::commands::codes::CAPABILITY_MISMATCH
+                && hint.contains("SCRAM-SHA-256-PLUS")
+        }
+        _ => false,
+    }
+}
+
+fn establish(
+    connection: &Connection,
+    credentials: &Credentials<'_>,
+    options: &Options,
+    offer_binding: bool,
+) -> Result<Established, ClientError> {
     let database = connection
         .dbname
         .as_deref()
@@ -111,18 +193,13 @@ pub fn open(
         Credentials::Password {
             username,
             password,
-            channel_binding,
+            binding: _,
         } => {
-            if *channel_binding && tls.is_none() {
-                return Err(ClientError::Config(
-                    "channel binding asks for TLS: the string says tls = disable".into(),
-                ));
-            }
-            let mut scram = Scram::new(username, password, *channel_binding)?;
+            let mut scram = Scram::new(username, password, offer_binding)?;
             handshake::auth_scram(
                 &mut stream,
                 &mut scram,
-                if *channel_binding {
+                if offer_binding {
                     "scram_sha_256_plus"
                 } else {
                     "scram_sha_256"
@@ -134,7 +211,18 @@ pub fn open(
         }
     };
     match end {
-        AuthEnd::Ready(ready) => Session::from_ready(stream, &ready, max_frame, budget),
+        AuthEnd::Ready(ready) => {
+            let mut session = Session::from_ready(stream, &ready, max_frame, budget)?;
+            session.set_channel_binding(match credentials {
+                Credentials::Password { .. } if offer_binding => ChannelBinding::Bound,
+                Credentials::Password { .. } if tls_on(connection) => ChannelBinding::NotBound,
+                _ => ChannelBinding::NotApplicable,
+            });
+            Ok(Established::Session(session))
+        }
+        AuthEnd::Refused(error) if offer_binding && is_binding_refusal(&error) => {
+            Ok(Established::BindingRefused(error))
+        }
         AuthEnd::Refused(error) => Err(error),
     }
 }
@@ -377,4 +465,52 @@ fn private_key(
     rustls_pemfile::private_key(&mut text.as_bytes())
         .map_err(|e| ClientError::Config(format!("{}: {e}", path.display())))?
         .ok_or_else(|| ClientError::Config(format!("{}: no private key", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The plain attempt after a refused bound exchange (DEC-52 D4): never
+    /// under `require`, never when the TLS peer was not verified.
+    #[test]
+    fn the_plain_attempt_follows_the_policy_and_the_verification() {
+        assert!(
+            retry_plain(None, true),
+            "unsaid, verified: one plain attempt"
+        );
+        assert!(!retry_plain(None, false), "unsaid, tls = require: abort");
+        assert!(!retry_plain(Some(Binding::Require), true));
+        assert!(!retry_plain(Some(Binding::Require), false));
+        assert!(
+            retry_plain(Some(Binding::Disable), true),
+            "said plainly: the bound exchange was never offered"
+        );
+    }
+
+    /// Only the named refusal of the bound exchange is one.
+    #[test]
+    fn the_refusal_is_known_by_its_code_and_its_name() {
+        let named = ClientError::Refused {
+            code: lattice_wire::commands::codes::CAPABILITY_MISMATCH,
+            hint: "SCRAM-SHA-256-PLUS".into(),
+            detail: String::new(),
+        };
+        assert!(is_binding_refusal(&named));
+        let starttls = ClientError::Refused {
+            code: lattice_wire::commands::codes::CAPABILITY_MISMATCH,
+            hint: "STARTTLS".into(),
+            detail: String::new(),
+        };
+        assert!(!is_binding_refusal(&starttls));
+        let password = ClientError::Refused {
+            code: lattice_wire::commands::codes::AUTH_FAILED,
+            hint: "SCRAM-SHA-256-PLUS".into(),
+            detail: String::new(),
+        };
+        assert!(
+            !is_binding_refusal(&password),
+            "a failed password is never a refused binding"
+        );
+    }
 }

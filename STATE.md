@@ -27,6 +27,21 @@
   read first: ED-85 (a writer lock outlives its owner in a process that forks —
   fixed for the tests, open for the product) and ED-86 (a protocol-error close
   can reset the peer before it reads the ERROR — open, a DEC under rule 14).
+- **2026-12-09 — SQ-80 → DEC-52: channel binding is negotiated by the offer.** The
+  owner's direction, with my three corrections accepted (the host cannot choose
+  plain inside a bound exchange; the refusal of a binding is named apart from a
+  failed password; the plain attempt follows only under a verified TLS peer).
+  Server: `refused_binding` in `serve.rs` (CAPABILITY_MISMATCH, hint
+  `SCRAM-SHA-256-PLUS`), the decision and the AUTH frames name the bound variant
+  (`ScramServer::is_channel_bound`), a bound decision asks the rule for either
+  variant. Client: `Binding::{Require, Disable}` as an `Option` on the password
+  credentials; `open` offers the bound exchange under TLS unless disabled, and
+  on the named refusal aborts or makes one plain attempt on a NEW connection
+  (the host closes after an ERROR — DEC-51 — so a restart cannot stay on it);
+  `Session::channel_binding()` says Bound / NotBound / NotApplicable.
+  Two tests followed the change: `tls` (two refusals are CAPABILITY_MISMATCH
+  now) and `auth_wpt4` (the decision says the bound variant). 827 green ×3;
+  8/8 mutants (`mutants_dec52.py`).
 - **2026-12-09 — T-514: the harness speaks on the crate.** The harness's
   `Conn` implements `lattice_client::Transport` (send, receive_exact,
   upgrade_tls in place through a second descriptor), and the harness's

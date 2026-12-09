@@ -757,11 +757,14 @@ fn scram_sha_256_plus_takes_only_a_client_bound_to_the_channel() {
     let (conn, _) = tls_conn(addr, config.clone(), PIPELINE | WATCH);
     let mut frames = scram(&mut { conn }, &mut ScramClient::new("alice", "a"));
     let last = frames.pop().expect("ERROR");
+    // DEC-52 (D3): refused by name, apart from a failed password.
+    let (code, hint, _) = error_of(&last);
     assert_eq!(
-        error_of(&last).0,
-        codes::AUTH_FAILED,
+        code,
+        codes::CAPABILITY_MISMATCH,
         "an unbound client under a binding rule"
     );
+    assert!(hint.contains("SCRAM-SHA-256-PLUS"), "{hint}");
     let (conn, _) = tls_conn(addr, config, PIPELINE | WATCH);
     match scram_with(conn, ScramClient::bound("alice", "a"), None, 1) {
         Reconnect::Attached(session) => session.bye(),
@@ -775,11 +778,14 @@ fn scram_sha_256_plus_takes_only_a_client_bound_to_the_channel() {
     hello(&mut conn, PIPELINE | WATCH, 64 * 1024);
     let mut frames = scram(&mut conn, &mut ScramClient::bound("alice", "a"));
     let last = frames.pop().expect("ERROR");
+    // DEC-52 (D3): refused by name here too.
+    let (code, hint, _) = error_of(&last);
     assert_eq!(
-        error_of(&last).0,
-        codes::AUTH_FAILED,
+        code,
+        codes::CAPABILITY_MISMATCH,
         "no channel to bind on a plaintext connection"
     );
+    assert!(hint.contains("SCRAM-SHA-256-PLUS"), "{hint}");
     plain.shutdown().expect("kernel back");
 }
 

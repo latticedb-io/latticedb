@@ -2822,6 +2822,29 @@ fn authenticate(
         );
         format!("AUTH_FAILED: {hint}")
     };
+    // DEC-52 (D3): an exchange bound, or to be bound, that the host will not
+    // run is refused apart from a failed password — CAPABILITY_MISMATCH,
+    // naming the mechanism, as a STARTTLS not granted is named (§12.31).
+    let refused_binding = |stream: &mut Stream, request_id: u64, client_first: &str| {
+        let detail = if client_first.starts_with("p=") {
+            "the host runs no SCRAM-SHA-256-PLUS on this connection: there is no TLS channel to bind"
+        } else {
+            "the policy admits SCRAM-SHA-256-PLUS only: bind the exchange to the TLS channel"
+        };
+        let _ = send(
+            stream,
+            &Frame::new(
+                FrameType::Error,
+                error_payload(
+                    request_id,
+                    codes::CAPABILITY_MISMATCH,
+                    "SCRAM-SHA-256-PLUS",
+                    detail,
+                ),
+            ),
+        );
+        format!("CAPABILITY_MISMATCH: SCRAM-SHA-256-PLUS — {detail}")
+    };
     if frame.frame_type != FrameType::Auth {
         return Err(refused(stream, 0, "expected AUTH"));
     }
@@ -2896,13 +2919,26 @@ fn authenticate(
             "scram_sha_256" | "scram_sha_256_plus" if step == 1 => {
                 let (server_first, server) = engine
                     .authenticate_scram(listener, &database, source, tls, &data, None)
-                    .map_err(|_| refused(stream, auth_id, ""))?;
+                    .map_err(|e| {
+                        if matches!(e, lattice_wire::auth::AuthError::ChannelBinding) {
+                            refused_binding(stream, auth_id, &data)
+                        } else {
+                            refused(stream, auth_id, "")
+                        }
+                    })?;
                 // The engine is released while the client computes: a
                 // sibling connection authenticates meanwhile.
                 drop(engine);
                 let mut r = TlvMap::new();
                 r.put_u64(REQUEST_ID, auth_id);
-                r.put_str(AUTH_METHOD, "scram_sha_256");
+                // DEC-52 (D6): the frames name what runs — the bound variant
+                // for an exchange the client bound to the TLS channel.
+                let method_run = if server.is_channel_bound() {
+                    "scram_sha_256_plus"
+                } else {
+                    "scram_sha_256"
+                };
+                r.put_str(AUTH_METHOD, method_run);
                 r.put(AUTH_STEP, vec![2]);
                 r.put_str(AUTH_DATA, &server_first);
                 send(stream, &Frame::new(FrameType::Auth, r.encode()))?;
@@ -2953,10 +2989,14 @@ fn authenticate(
                 &decision.subject,
                 source,
                 state,
-                // What the rule admitted (§12.40): a SCRAM decision says
-                // `scram_sha_256` for a bound exchange too, so either variant
-                // is asked for, as the exchange's own steps were.
-                if decision.method == lattice_wire::auth::AuthMethod::ScramSha256 {
+                // What the rule admitted (§12.40, DEC-52): either SCRAM variant
+                // is asked for whatever ran — a rule naming the plain method
+                // alone takes a bound exchange too: binding is optional.
+                if matches!(
+                    decision.method,
+                    lattice_wire::auth::AuthMethod::ScramSha256
+                        | lattice_wire::auth::AuthMethod::ScramSha256Plus
+                ) {
                     &[
                         lattice_wire::auth::AuthMethod::ScramSha256,
                         lattice_wire::auth::AuthMethod::ScramSha256Plus,
@@ -2972,10 +3012,16 @@ fn authenticate(
     };
     if let Some(server_final) = server_final {
         // The server-final lets the client verify the server (RFC 5802):
-        // an AUTH frame, step 3.
+        // an AUTH frame, step 3, naming what ran (DEC-52 D6) — the decision
+        // says the bound variant for an exchange the client bound.
+        let method_run = if decision.method == lattice_wire::auth::AuthMethod::ScramSha256Plus {
+            "scram_sha_256_plus"
+        } else {
+            "scram_sha_256"
+        };
         let mut r = TlvMap::new();
         r.put_u64(REQUEST_ID, auth_id);
-        r.put_str(AUTH_METHOD, "scram_sha_256");
+        r.put_str(AUTH_METHOD, method_run);
         r.put(AUTH_STEP, vec![3]);
         r.put_str(AUTH_DATA, &server_final);
         send(stream, &Frame::new(FrameType::Auth, r.encode()))?;

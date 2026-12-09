@@ -731,7 +731,8 @@ fn scram_plus_binds_the_exchange_to_the_tls_channel() {
         .complete_scram("tcp", "db", "10.0.0.1", tls, &server, &final_msg)
         .expect("the bound exchange completes");
     assert_eq!(decision.subject, "alice");
-    assert_eq!(decision.method, AuthMethod::ScramSha256);
+    // DEC-52 (D6): the decision names the variant that ran.
+    assert_eq!(decision.method, AuthMethod::ScramSha256Plus);
 
     // A client that does not bind meets a binding rule: refused before any
     // exchange — the server-first never leaves.

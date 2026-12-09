@@ -366,6 +366,18 @@ and, where a contract decision is involved, its DEC.
 
 ### Changed
 
+- **Channel binding is negotiated by the offer — DEC-52 (SPEC-02 §4;
+  BACKLOG SQ-80).** A client under TLS offers `scram_sha_256_plus` unless the
+  caller disabled binding. A host that will not run an exchange because of
+  binding refuses it by name — `CAPABILITY_MISMATCH` with the hint
+  `SCRAM-SHA-256-PLUS` — where before every SCRAM failure at the first step
+  left as the same unnamed `AUTH_FAILED`. The caller states a policy
+  (`lattice_client::Binding::Require` or `Disable`, or nothing): `require`
+  aborts on that refusal, otherwise one plain attempt follows under a verified
+  TLS peer and none under `tls = require`. The session reports whether it is
+  bound (`Session::channel_binding`), and the host's decision and AUTH frames
+  name the variant that ran.
+
 - `schema dump` prints `required` and `deprecated` as JSON booleans.
 - `status` reports `logical_us`; `verify`'s state digest carries journal time and
   every cell's place on it.

@@ -111,6 +111,12 @@ pub struct ScramServer {
 
 impl ScramServer {
     /// The username from client-first (proof-validated by handle_client_final).
+    /// Whether the client bound the exchange to its TLS channel (the gs2
+    /// header's `p=` flag, DEC-52 D6).
+    pub fn is_channel_bound(&self) -> bool {
+        self.gs2_header.starts_with("p=")
+    }
+
     pub fn username(&self) -> &str {
         self.client_first_bare
             .strip_prefix("n=")

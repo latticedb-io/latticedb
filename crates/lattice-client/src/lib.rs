@@ -23,7 +23,7 @@ pub mod scram;
 pub mod session;
 pub mod transport;
 
-pub use client::{Credentials, Options, open};
+pub use client::{Binding, ChannelBinding, Credentials, Options, open};
 pub use error::ClientError;
 pub use request::Request;
 pub use session::Session;

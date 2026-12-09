@@ -678,7 +678,13 @@ impl AuthEngine {
                     server_final,
                     AuthDecision {
                         subject,
-                        method: AuthMethod::ScramSha256,
+                        // DEC-52 (D6): the bound variant for an exchange the
+                        // client bound to the TLS channel.
+                        method: if server.is_channel_bound() {
+                            AuthMethod::ScramSha256Plus
+                        } else {
+                            AuthMethod::ScramSha256
+                        },
                         scope_ceiling: scopes,
                         cooldown: false,
                     },

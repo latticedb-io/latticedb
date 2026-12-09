@@ -773,6 +773,21 @@ checkpoint makes a stream seek again.
   refused — at the export and at the import alike — by event and field. The
   names are `audit::SECRET_FIELDS`; a name added is a decision.
 
+**Channel binding is negotiated by the offer — DEC-52 (SPEC-02 §4).**
+
+- **[S]** Nothing advertises `scram_plus`. Under TLS, unless the caller disabled
+  binding, the client offers `scram_sha_256_plus` (`p=tls-server-end-point`);
+  without TLS, or disabled, `scram_sha_256`.
+- **[S]** The host completes the exchange offered or refuses it by name:
+  `CAPABILITY_MISMATCH` with the hint `SCRAM-SHA-256-PLUS`, apart from
+  `AUTH_FAILED`. A plain-only rule takes a bound exchange; a bound-only rule
+  takes nothing else. The host cannot choose plain inside a bound exchange.
+- **[S]** `require` aborts on that refusal. Otherwise one plain attempt follows
+  on a new connection, under a verified TLS peer only; under `tls = require`
+  the client aborts. The session says whether it is bound.
+- **[S]** The caller states a policy — `require`, `disable`, or nothing — never
+  a guess. The host's decision and AUTH frames name the variant that ran.
+
 **A fault close is graceful — DEC-51 (SPEC-02 §4).**
 
 - **[S]** After an ERROR that ends the session the listener half-closes its

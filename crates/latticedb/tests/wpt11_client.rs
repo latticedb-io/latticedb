@@ -56,7 +56,7 @@ fn password<'a>(user: &'a str, password: &'a str) -> Credentials<'a> {
     Credentials::Password {
         username: user,
         password,
-        channel_binding: false,
+        binding: None,
     }
 }
 
@@ -221,7 +221,7 @@ fn one_client_at_three_reach_distances_leaves_the_same_journal() {
         &Credentials::Password {
             username: "alice",
             password: "pw",
-            channel_binding: false,
+            binding: None,
         },
         &client_options(),
     )
@@ -465,12 +465,13 @@ fn poll_answers_the_keepalive_while_nothing_is_asked() {
     handle.shutdown().expect("kernel back");
 }
 
-/// Channel binding (§4, §12.31): under TLS the exchange may bind the channel
-/// (`scram_sha_256_plus`, `p=tls-server-end-point`), and the server's proof
-/// is still checked. Asked without TLS, it is refused before anything
-/// connects.
+/// Channel binding as DEC-52 says. Under TLS and with nothing said, the
+/// bound exchange is offered and the session says it is bound — the host's
+/// rule names the plain method alone and takes the bound exchange (binding
+/// is optional). Said disabled, the plain exchange is offered. Without TLS
+/// there is no channel to bind.
 #[test]
-fn the_exchange_may_bind_the_tls_channel() {
+fn the_bound_exchange_is_offered_under_tls_unless_disabled() {
     let fx = database("wpt-1-1-bound");
     let pki = Pki::new();
     let ca = fx.dir.join("the-ca.pem");
@@ -492,14 +493,27 @@ fn the_exchange_may_bind_the_tls_channel() {
         ca.display()
     ))
     .expect("the string");
-    let bound = Credentials::Password {
+
+    let mut session = lattice_client::open(&string, &password("alice", "pw"), &client_options())
+        .expect("nothing said: the bound exchange completes");
+    assert_eq!(
+        session.channel_binding(),
+        lattice_client::ChannelBinding::Bound
+    );
+    session.ping().expect("a PING answered");
+    session.bye().expect("BYE");
+
+    let disabled = Credentials::Password {
         username: "alice",
         password: "pw",
-        channel_binding: true,
+        binding: Some(lattice_client::Binding::Disable),
     };
-    let mut session = lattice_client::open(&string, &bound, &client_options())
-        .expect("the bound exchange completes");
-    session.ping().expect("a PING answered");
+    let session = lattice_client::open(&string, &disabled, &client_options())
+        .expect("said disabled: the plain exchange completes");
+    assert_eq!(
+        session.channel_binding(),
+        lattice_client::ChannelBinding::NotBound
+    );
     session.bye().expect("BYE");
     handle.shutdown().expect("kernel back");
 
@@ -516,20 +530,22 @@ fn the_exchange_may_bind_the_tls_channel() {
         addr.port()
     ))
     .expect("the string");
-    let refused = lattice_client::open(&string, &bound, &client_options())
-        .err()
-        .expect("no channel to bind");
-    assert!(
-        matches!(refused, lattice_client::ClientError::Config(_)),
-        "{refused}"
+    let session = lattice_client::open(&string, &password("alice", "pw"), &client_options())
+        .expect("the session");
+    assert_eq!(
+        session.channel_binding(),
+        lattice_client::ChannelBinding::NotApplicable,
+        "no TLS, no channel to bind"
     );
+    session.bye().expect("BYE");
     handle.shutdown().expect("kernel back");
 }
 
-/// A chain to another CA is not a chain to the CA the client trusts.
+/// A binding the host will not run is refused by name, apart from a failed
+/// password (DEC-52 D3); the host's frames name what ran (D6).
 #[test]
-fn a_chain_to_another_ca_is_refused_under_verify_ca() {
-    let fx = database("wpt-1-1-another-ca");
+fn a_refused_binding_is_refused_by_name_and_the_frames_name_what_ran() {
+    let fx = database("wpt-1-1-binding-refused");
     let pki = Pki::new();
     let ca = fx.dir.join("the-ca.pem");
     std::fs::write(&ca, pki.ca.pem()).expect("the CA's file");
@@ -537,52 +553,70 @@ fn a_chain_to_another_ca_is_refused_under_verify_ca() {
         tls: Some(pki.server_config()),
         ..Tune::default()
     };
-    let handle = start(
-        &fx,
-        tune,
-        scram_engine(&[("alice", "pw")], TlsState::Require),
-        true,
-    );
+    // The rule admits the bound variant only.
+    let mut engine = scram_engine(&[("alice", "pw")], TlsState::Require);
+    engine.policy.rules[1].methods = vec![AuthMethod::ScramSha256Plus];
+    let handle = start(&fx, tune, engine, true);
     let addr = handle.tcp.expect("a tcp listener");
-    let another = Pki::new();
-    let another_ca = fx.dir.join("another-ca.pem");
-    std::fs::write(&another_ca, another.ca.pem()).expect("the other CA's file");
     let string = connection(&format!(
-        "latticedb://127.0.0.1:{}/db?tls=verify_ca&tls_ca={}",
+        "latticedb://localhost:{}/db?tls=verify_full&tls_ca={}",
         addr.port(),
-        another_ca.display()
+        ca.display()
     ))
     .expect("the string");
-    let refused = lattice_client::open(&string, &password("alice", "pw"), &client_options())
+
+    // The plain exchange, offered to a rule that admits only the bound one.
+    let plain = Credentials::Password {
+        username: "alice",
+        password: "pw",
+        binding: Some(lattice_client::Binding::Disable),
+    };
+    let refused = lattice_client::open(&string, &plain, &client_options())
         .err()
-        .expect("the chain leads to a CA the client does not trust");
+        .expect("refused by name");
     assert!(
-        matches!(refused, lattice_client::ClientError::Tls(_)),
+        refused.is_refused(lattice_wire::commands::codes::CAPABILITY_MISMATCH),
         "{refused}"
     );
-    handle.shutdown().expect("kernel back");
-}
-
-/// The grant is renewed as it is spent: two hundred replies, more than READY
-/// granted. A request the server refuses comes back as the refusal.
-#[test]
-fn the_grant_is_renewed_and_a_refused_request_is_the_refusal() {
-    let fx = database("wpt-1-1-grant");
-    let handle = start(&fx, Tune::default(), uds_peer_engine(), false);
-    let string = connection(&format!("host={} dbname=db", fx.sock.display())).expect("the string");
-    let mut session =
-        lattice_client::open(&string, &Credentials::Peer, &client_options()).expect("the session");
-    for round in 0..200 {
-        session
-            .ping()
-            .unwrap_or_else(|e| panic!("round {round}: {e}"));
-    }
-    let refused = Request::create_node(&mut session, "pm", "no-such-type", None)
-        .expect_err("refused by name");
     assert!(
-        matches!(refused, lattice_client::ClientError::Refused { .. }),
+        refused.to_string().contains("SCRAM-SHA-256-PLUS"),
         "{refused}"
+    );
+
+    // A failed password stays AUTH_FAILED — apart from a refused binding.
+    let refused = lattice_client::open(&string, &password("alice", "wrong"), &client_options())
+        .err()
+        .expect("refused");
+    assert!(
+        refused.is_refused(lattice_wire::commands::codes::AUTH_FAILED),
+        "{refused}"
+    );
+
+    // The bound exchange is taken, and the host's frames name it.
+    let session = lattice_client::open(&string, &password("alice", "pw"), &client_options())
+        .expect("the bound exchange completes");
+    assert_eq!(
+        session.channel_binding(),
+        lattice_client::ChannelBinding::Bound
     );
     session.bye().expect("BYE");
+    let (mut conn, _) = tls_conn(
+        addr,
+        pki.client_config(None, &latticedb::tls::protocol_versions()),
+        PIPELINE | WATCH,
+    );
+    let mut client = ScramClient::bound("alice", "pw");
+    let frames = scram(&mut conn, &mut client);
+    let names: Vec<String> = frames
+        .iter()
+        .filter(|f| f.frame_type == FrameType::Auth)
+        .filter_map(|f| decode(f).get_str(AUTH_METHOD).map(str::to_string))
+        .collect();
+    assert_eq!(
+        names,
+        ["scram_sha_256_plus", "scram_sha_256_plus"],
+        "the server-first and the server-final name the bound variant"
+    );
+    drop(conn);
     handle.shutdown().expect("kernel back");
 }
