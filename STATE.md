@@ -37,8 +37,18 @@
   test in its own binary (a forked child of a process whose other threads sit
   in an allocator can wait for a lock never released); everything the child
   needs is made before the fork; nine probes + `close`. 811 green ×3; 15/15
-  mutants (`mutants_t514a.py`). Next: T-514 steps 1–5 (read the row and the
-  plan's list first).
+  mutants (`mutants_t514a.py`).
+  **Step 1 done:** `lattice-client` is in the layout fence (`skeleton.rs`) and
+  in the async-free fence (`KERNEL_CRATES`, seven now).
+  **Steps 2–5 — where to start:** read `crates/latticedb/tests/support/harness.rs`
+  (about 1 900 lines: `Conn`, `Session`, the reads, `ScramClient`, `reconnect`,
+  `tls_conn`, `TlsClient`) and the T-514 row's list; then decide, with the
+  harness in view, the crate's modules (transport, frame I/O with a budget,
+  handshake, credentials — peer / password / certificate —, session with typed
+  requests and replies, credit and windows, keepalive, NOTICE, CANCEL, RESUME)
+  and its error type. Blocking calls only (the async-free fence). The harness
+  then uses the crate and its duplicated client code goes; WPT-1.1 in its full
+  form is the exit. Size: two to three sessions.
 - **2026-12-09 — T-524, a fault close is graceful (DEC-51): `review`.** The
   connection thread closes gracefully when the last frame it sent was an ERROR
   (`send` marks it in a thread-local; the mark is the trigger): half-close —

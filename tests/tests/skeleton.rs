@@ -30,6 +30,7 @@ fn workspace_layout_matches_architecture_s3() {
         "lattice-tx",
         "lattice-wire",
         "lattice-admin",
+        "lattice-client",
         "lattice-pooler",
         "latticedb",
     ] {
