@@ -768,6 +768,19 @@ checkpoint makes a stream seek again.
   refused — at the export and at the import alike — by event and field. The
   names are `audit::SECRET_FIELDS`; a name added is a decision.
 
+**A fault close is graceful — DEC-51 (SPEC-02 §4).**
+
+- **[S]** After an ERROR that ends the session the listener half-closes its
+  writing side — under TLS `close_notify` first — and reads and discards
+  whatever the peer still sends, until the peer closes or the keepalive budget
+  (`keepalive_interval_ms` × `keepalive_misses`) ends.
+- **[S]** A peer that reads always reads the ERROR that ended its session,
+  then the end of the stream: never a reset first — neither for a frame
+  refused from its header alone nor for commands pipelined behind a fault.
+- **[S]** The silent close of a PROXY v2 header on a listener without the
+  flag closes at once: nothing was sent, there is nothing to protect.
+- **[S]** No parameter was added: the budget is the keepalive's.
+
 ## 8b. The client's door — the connection string (T-513) [S]
 
 Every statement here is SPEC-02 §12.43 (DEC-43), restated; the readings R6 of

@@ -1035,16 +1035,20 @@ impl Stream {
     /// STARTTLS (§12.25): the TLS handshake follows the frame at once, in
     /// `budget`; a handshake that fails or stalls ends the connection.
     fn start_tls(
-        self,
+        &mut self,
         config: Arc<rustls::ServerConfig>,
         budget: Duration,
-    ) -> Result<Stream, String> {
-        match self {
-            Stream::Tcp(sock) => TlsStream::accept(sock, config, budget)
-                .map(|tls| Stream::Tls(Box::new(tls)))
-                .map_err(|e| e.to_string()),
-            other => Ok(other),
-        }
+    ) -> Result<(), String> {
+        let Stream::Tcp(sock) = self else {
+            return Ok(());
+        };
+        // The TLS stream takes a second descriptor of the same socket, and
+        // then replaces the plain one in place: the connection thread keeps
+        // the stream it started with (a fault close is closed through it).
+        let second = sock.try_clone().map_err(|e| e.to_string())?;
+        let tls = TlsStream::accept(second, config, budget).map_err(|e| e.to_string())?;
+        drop(std::mem::replace(self, Stream::Tls(Box::new(tls))));
+        Ok(())
     }
 
     /// The kernel's credentials for the peer — `SO_PEERCRED`, the
@@ -1125,7 +1129,7 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>
 
 fn accept_loop(acceptor: Acceptor, shared: Arc<Shared>) {
     loop {
-        let (stream, listener, source) = match &acceptor {
+        let (mut stream, listener, source) = match &acceptor {
             Acceptor::Uds(l) => match l.accept() {
                 Ok((s, _)) => (
                     Stream::Uds(s),
@@ -1168,8 +1172,14 @@ fn accept_loop(acceptor: Acceptor, shared: Arc<Shared>) {
         if let Err(e) = std::thread::Builder::new()
             .name("latticedb-conn".into())
             .spawn(move || {
-                if let Err(reason) = serve_connection(stream, listener, source, shared) {
+                // A fault close is graceful (§4, DEC-51): the budget is the
+                // keepalive's, taken before the stream is served.
+                let budget = shared.hot().budget();
+                if let Err(reason) = serve_connection(&mut stream, listener, source, shared) {
                     tracing::debug!(target: "latticedb::host", event = "host.connection_closed", %reason);
+                }
+                if LAST_WAS_ERROR.with(|last| last.get()) {
+                    close_after_fault(&mut stream, budget);
                 }
             })
         {
@@ -1480,10 +1490,68 @@ impl std::fmt::Display for ReadFault {
     }
 }
 
+thread_local! {
+    /// Whether the last frame this connection sent was an ERROR: the mark of
+    /// a fault close (SPEC-02 §4, DEC-51), read once the connection is
+    /// served — then the peer is let to read it (`close_after_fault`). One
+    /// connection thread, one flag: nothing else writes a connection's
+    /// frames.
+    static LAST_WAS_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn send(stream: &mut Stream, frame: &Frame) -> Result<(), String> {
     stream
         .write_all(&frame.encode())
-        .map_err(|e| format!("send: {e}"))
+        .map_err(|e| format!("send: {e}"))?;
+    LAST_WAS_ERROR.with(|last| last.set(frame.frame_type == FrameType::Error));
+    Ok(())
+}
+
+/// The buffer a fault close reads into: a scratch area of the socket's own
+/// size class — no behaviour depends on it (DEC-51).
+const DRAIN_BYTES: usize = 8 * 1024;
+
+/// Close a connection that ended with an ERROR (SPEC-02 §4, DEC-51). The
+/// writing side goes first, so the peer reads its ERROR and then the end of
+/// the stream; whatever the peer still has in flight is read and discarded,
+/// until it closes or `budget` ends — the keepalive's, no parameter added.
+/// A socket closed with input unread sends a reset, and the peer loses the
+/// ERROR it was owed: a frame refused from its header alone, commands
+/// pipelined behind a fault (BACKLOG ED-86).
+fn close_after_fault(stream: &mut Stream, budget: Duration) {
+    let half = match stream {
+        Stream::Tls(tls) => tls.close_write(),
+        Stream::Uds(s) => s.shutdown(std::net::Shutdown::Write),
+        Stream::Tcp(s) => s.shutdown(std::net::Shutdown::Write),
+    };
+    if let Err(e) = half {
+        tracing::debug!(
+            target: "latticedb::host",
+            event = "host.fault_close_unsaid",
+            reason = %e
+        );
+        return;
+    }
+    let began = Instant::now();
+    let mut sink = [0u8; DRAIN_BYTES];
+    while began.elapsed() < budget {
+        match wait_readable(stream.fd(), budget.saturating_sub(began.elapsed())) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => break,
+        }
+        // SAFETY: `sink` is a live, writable slice of the length passed.
+        let n = unsafe { libc::recv(stream.fd(), sink.as_mut_ptr().cast(), sink.len(), 0) };
+        if n > 0 {
+            continue;
+        }
+        if n == 0 {
+            break;
+        }
+        // A signal before anything was read is the only error worth another try.
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            break;
+        }
+    }
 }
 
 /// The outgoing side of one connection: what may go out is bounded by the
@@ -1740,7 +1808,7 @@ fn proxy_head(
 }
 
 fn serve_connection(
-    mut stream: Stream,
+    stream: &mut Stream,
     listener: &'static str,
     source: String,
     shared: Arc<Shared>,
@@ -1750,12 +1818,12 @@ fn serve_connection(
     let handshake_timeout = shared.hot().budget();
     // -- PROXY v2 comes before HELLO on a TCP connection (§12.20).
     let source = if listener == "tcp" {
-        proxy_head(&mut stream, &shared, source, handshake_timeout)?
+        proxy_head(stream, &shared, source, handshake_timeout)?
     } else {
         source
     };
     // -- HELLO: the version gate, the capabilities, the database.
-    let hello = match read_handshake(&mut stream, max_frame, handshake_timeout) {
+    let hello = match read_handshake(stream, max_frame, handshake_timeout) {
         Ok(f) => f,
         Err(ReadFault::Idle) => return Err("no HELLO in time".into()),
         Err(e @ (ReadFault::Closed(_) | ReadFault::Woken)) => {
@@ -1771,7 +1839,7 @@ fn serve_connection(
                 );
             }
             let _ = send(
-                &mut stream,
+                stream,
                 &Frame::new(FrameType::Error, error_payload(0, code, &text, "")),
             );
             return Err(text);
@@ -1781,11 +1849,11 @@ fn serve_connection(
         // A control connection (§5): CANCEL may come on a connection of its
         // own — either transport — proving its right with the session's
         // secret.
-        return bare_cancel(&mut stream, &shared, hello);
+        return bare_cancel(stream, &shared, hello);
     }
     if hello.frame_type != FrameType::Hello {
         let _ = send(
-            &mut stream,
+            stream,
             &Frame::new(
                 FrameType::Error,
                 error_payload(0, codes::CAPABILITY_MISMATCH, "expected HELLO", ""),
@@ -1797,7 +1865,7 @@ fn serve_connection(
         Ok(t) => t,
         Err(e) => {
             let _ = send(
-                &mut stream,
+                stream,
                 &Frame::new(
                     FrameType::Error,
                     error_payload(0, codes::INVALID_KEY, "HELLO", &e.to_string()),
@@ -1810,7 +1878,7 @@ fn serve_connection(
     let database = tlv.get_str(DATABASE).unwrap_or("").to_string();
     let Some(db) = shared.databases.get(&database).cloned() else {
         let _ = send(
-            &mut stream,
+            stream,
             &Frame::new(
                 FrameType::Error,
                 error_payload(request_id, codes::NOT_FOUND, "unknown database", &database),
@@ -1849,7 +1917,7 @@ fn serve_connection(
             };
             let text = e.to_string();
             let _ = send(
-                &mut stream,
+                stream,
                 &Frame::new(FrameType::Error, error_payload(request_id, code, &text, "")),
             );
             return Err(text);
@@ -1869,12 +1937,12 @@ fn serve_connection(
     params.put_u64(CAPABILITIES, negotiated.capabilities.0);
     params.put_u64(RESUME_TTL, shared.resume_ttl_s);
     params.put_u64(MAX_FRAME, max_frame);
-    send(&mut stream, &Frame::new(FrameType::Params, params.encode()))?;
+    send(stream, &Frame::new(FrameType::Params, params.encode()))?;
 
     // -- STARTTLS comes after PARAMS, on a TCP listener that granted the
     // capability, and before AUTH (§12.25): the TLS handshake follows the
     // frame at once and the server answers nothing.
-    let mut first = read_handshake_frame(&mut stream, max_frame, handshake_timeout)?;
+    let mut first = read_handshake_frame(stream, max_frame, handshake_timeout)?;
     if first.frame_type == FrameType::StartTls {
         let why = if listener != "tcp" {
             Some("STARTTLS belongs to a TCP listener")
@@ -1888,7 +1956,7 @@ fn serve_connection(
         };
         if let Some(why) = why {
             let _ = send(
-                &mut stream,
+                stream,
                 &Frame::new(
                     FrameType::Error,
                     error_payload(0, codes::CAPABILITY_MISMATCH, "STARTTLS", why),
@@ -1899,9 +1967,8 @@ fn serve_connection(
         let Some(config) = shared.tls.clone() else {
             return Err("STARTTLS: the listener's certificate is gone".into());
         };
-        stream = match stream.start_tls(config, handshake_timeout) {
-            Ok(stream) => stream,
-            Err(e) => {
+        if let Err(e) = stream.start_tls(config, handshake_timeout) {
+            {
                 tracing::warn!(
                     target: "latticedb::security",
                     event = "security.tls_handshake_failed",
@@ -1912,11 +1979,11 @@ fn serve_connection(
                 return Err(e);
             }
         };
-        first = read_handshake_frame(&mut stream, max_frame, handshake_timeout)?;
+        first = read_handshake_frame(stream, max_frame, handshake_timeout)?;
         if first.frame_type == FrameType::StartTls {
             let why = "the connection already carries TLS";
             let _ = send(
-                &mut stream,
+                stream,
                 &Frame::new(
                     FrameType::Error,
                     error_payload(0, codes::CAPABILITY_MISMATCH, "STARTTLS", why),
@@ -1933,7 +2000,7 @@ fn serve_connection(
         if !negotiated.capabilities.contains(Capabilities::RESUME) {
             let text = "RESUME without the RESUME capability";
             let _ = send(
-                &mut stream,
+                stream,
                 &Frame::new(
                     FrameType::Error,
                     error_payload(0, codes::CAPABILITY_MISMATCH, "RESUME", text),
@@ -1945,7 +2012,7 @@ fn serve_connection(
             Ok(t) => t,
             Err(e) => {
                 let _ = send(
-                    &mut stream,
+                    stream,
                     &Frame::new(
                         FrameType::Error,
                         error_payload(0, codes::INVALID_KEY, "RESUME", &e.to_string()),
@@ -1957,11 +2024,11 @@ fn serve_connection(
         match tlv.get(RESUME_TOKEN) {
             Some(token) if token.len() == TOKEN_LEN => {
                 offered = Some(hex(token));
-                first = read_handshake_frame(&mut stream, max_frame, handshake_timeout)?;
+                first = read_handshake_frame(stream, max_frame, handshake_timeout)?;
             }
             _ => {
                 let _ = send(
-                    &mut stream,
+                    stream,
                     &Frame::new(
                         FrameType::Error,
                         error_payload(
@@ -1979,11 +2046,11 @@ fn serve_connection(
 
     // -- AUTH, then the session and READY: the one the token reattaches, or
     // a fresh one after `RESUME_EXPIRED`.
-    let (subject, request_id) = authenticate(&mut stream, &shared, listener, &source, first)?;
+    let (subject, request_id) = authenticate(stream, &shared, listener, &source, first)?;
     // The pooler's resumption credential (§12.38): issued where the policy
     // admits the method and the connection presented a certificate the host
     // CA verified — the host's statement that this subject authenticated.
-    let credential = issue_pooler_token(&stream, &shared, listener, &subject);
+    let credential = issue_pooler_token(stream, &shared, listener, &subject);
     // The session's secret (§5): READY carries it, CANCEL proves with it.
     let secret = (shared.secret_fn)().map_err(|e| format!("os entropy: {e}"))?;
     let resumable = negotiated.capabilities.contains(Capabilities::RESUME);
@@ -2016,7 +2083,7 @@ fn serve_connection(
                 Ok(Ok(resumed)) => (queue, wake, Some(resumed), fresh),
                 Ok(Err(payload)) => {
                     // The session restarts fresh (§5).
-                    let _ = send(&mut stream, &Frame::new(FrameType::Error, payload));
+                    let _ = send(stream, &Frame::new(FrameType::Error, payload));
                     let fresh = fresh_token(&shared)?;
                     let (queue, wake) = new_queue(&shared)?;
                     (queue, wake, None, fresh)
@@ -2048,7 +2115,7 @@ fn serve_connection(
             match rx.recv() {
                 Ok(Ok(session)) => session,
                 Ok(Err(payload)) => {
-                    let _ = send(&mut stream, &Frame::new(FrameType::Error, payload));
+                    let _ = send(stream, &Frame::new(FrameType::Error, payload));
                     return Err("session refused".into());
                 }
                 Err(_) => return Err("no reply to the session open".into()),
@@ -2063,7 +2130,7 @@ fn serve_connection(
         arrow: negotiated.capabilities.contains(Capabilities::ARROW),
     };
     let (delivery, ended) = match session_loop(
-        &mut stream,
+        stream,
         &shared,
         &line,
         max_frame,
@@ -4449,4 +4516,86 @@ fn initial_attrs(t: &TlvMap) -> Result<Vec<(Key, Value)>, KernelError> {
 fn decode_inline_value(bytes: &[u8]) -> Result<Value, KernelError> {
     lattice_wire::value::decode_inline(bytes)
         .map_err(|e| KernelError::new(codes::INVALID_KEY, "value", e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    //! A fault close on a socket pair (SPEC-02 §4, DEC-51).
+    use super::*;
+
+    /// The end of the stream goes out while the peer is still open; what
+    /// the peer then sends is read, and the drain returns when it closes —
+    /// not at the budget.
+    #[test]
+    fn a_fault_close_ends_the_stream_first_and_reads_until_the_peer_closes() {
+        let (first, mut peer) = UnixStream::pair().expect("a socket pair");
+        let mut server = Stream::Uds(first);
+        let reader = std::thread::spawn(move || {
+            peer.set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("the timeout");
+            let mut byte = [0u8; 1];
+            assert_eq!(Read::read(&mut peer, &mut byte).expect("the end"), 0);
+            Write::write_all(&mut peer, b"still in flight").expect("in flight");
+        });
+        let began = Instant::now();
+        close_after_fault(&mut server, Duration::from_secs(2));
+        reader.join().expect("the peer thread");
+        let took = began.elapsed();
+        assert!(
+            took < Duration::from_secs(1),
+            "returned when the peer closed, after {took:?}"
+        );
+        // The bytes in flight were read: what is left is the end.
+        let mut byte = [0u8; 1];
+        assert_eq!(Read::read(&mut server, &mut byte).expect("a read"), 0);
+    }
+
+    /// A peer that never closes is held no longer than the budget. The call
+    /// runs on its own thread: a drain that forgot the budget would never
+    /// return, and the test says so after two and a half seconds instead of
+    /// waiting for it.
+    #[test]
+    fn a_fault_close_of_a_peer_that_never_closes_ends_at_the_budget() {
+        let (first, mut peer) = UnixStream::pair().expect("a socket pair");
+        first
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("the timeout");
+        let mut server = Stream::Uds(first);
+        Write::write_all(&mut peer, b"never closes").expect("in flight");
+        let drain = std::thread::spawn(move || {
+            let began = Instant::now();
+            close_after_fault(&mut server, Duration::from_millis(300));
+            (server, began.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(2_500));
+        assert!(
+            drain.is_finished(),
+            "the drain is still running 2.5 s after a 300 ms budget"
+        );
+        let (mut server, took) = drain.join().expect("the drain returned");
+        assert!(
+            took >= Duration::from_millis(300),
+            "before the budget: {took:?}"
+        );
+        assert!(took < Duration::from_secs(2), "past the budget: {took:?}");
+        // Its bytes were read: nothing is left, and it is still open.
+        let mut byte = [0u8; 1];
+        match Read::read(&mut server, &mut byte) {
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock) => {}
+            other => panic!("the bytes in flight were left unread: {other:?}"),
+        }
+    }
+
+    /// `send` marks the connection whose last frame was an ERROR, and only
+    /// that: the mark is what the connection thread closes gracefully on.
+    #[test]
+    fn send_marks_a_connection_whose_last_frame_was_an_error() {
+        let (first, _peer) = UnixStream::pair().expect("a socket pair");
+        let mut stream = Stream::Uds(first);
+        assert!(!LAST_WAS_ERROR.with(|last| last.get()));
+        send(&mut stream, &Frame::new(FrameType::Error, Vec::new())).expect("the ERROR");
+        assert!(LAST_WAS_ERROR.with(|last| last.get()));
+        send(&mut stream, &Frame::new(FrameType::Pong, Vec::new())).expect("a PONG");
+        assert!(!LAST_WAS_ERROR.with(|last| last.get()));
+    }
 }

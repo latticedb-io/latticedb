@@ -10,9 +10,10 @@
 
 ## Where we are
 
-- **START HERE: the next task is T-524** (a fault close is graceful — ED-86 →
-  DEC-51, the owner's "3 - Approved" 2026-12-09; SPEC-02 §4, §12.51; nothing of it is
-  implemented: the listener change in the connection thread, three tests), then **T-514**,
+- **START HERE: the next task is T-514** (the client library; its step 0 is
+  DEC-50: the Kernel's process check and the holder's pid in `LOCK`, with a test
+  that forks for real — the decision is recorded, nothing of it is
+  implemented), then **T-514**,
   then **T-525** (test scratch: names that cannot repeat, removed on success, kept on
   failure — the leftover of ED-87, the owner's "3- approved" 2026-12-09) (the client library: the client half
   **Its first step is DEC-50** (the owner's "B + D - approved!" on ED-85, 2026-12-09 —
@@ -26,6 +27,20 @@
   read first: ED-85 (a writer lock outlives its owner in a process that forks —
   fixed for the tests, open for the product) and ED-86 (a protocol-error close
   can reset the peer before it reads the ERROR — open, a DEC under rule 14).
+- **2026-12-09 — T-524, a fault close is graceful (DEC-51): `review`.** The
+  connection thread closes gracefully when the last frame it sent was an ERROR
+  (`send` marks it in a thread-local; the mark is the trigger): half-close —
+  `TlsStream::close_write` says `close_notify` first under TLS — then read and
+  discard until the peer closes or the keepalive budget ends.
+  `serve_connection` takes the stream by `&mut` now, and STARTTLS replaces it in
+  place (a second descriptor of the same socket). Tests: `tls` 20 (`wpt_3_3`
+  forty times with `ends_cleanly`, a pipelined fault, a peer that never closes
+  over TCP and over TLS), `serve::tests` 3, `lattice-wire` 1; **807 green, 3/3 whole-suite runs; 10
+  mutants, 10 killed** (two retired as equivalent: the mark on every frame; the
+  poll arm's break — the loop's own condition holds the budget).
+  **Lesson.** A test that reads "the end" through the harness cannot see a
+  reset: the harness maps one to EOF. `ends_cleanly`, `try_write` and
+  `try_write_socket` were added to say what TCP itself says.
 - **2026-12-09 — the owner confirmed DEC-43's four readings, one changed: a TCP
   host has no default `tls`** — refused by name, the four states in the message (was:
   `require`). The parser, both test files, DEC-43 (e), MODEL §8b, `docs/CLI.md`, the

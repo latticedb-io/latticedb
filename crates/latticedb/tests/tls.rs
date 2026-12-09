@@ -110,13 +110,124 @@ fn wpt_3_3_the_signature_on_a_listener_without_the_flag_closes_at_once() {
 
     // Eleven of the twelve bytes: not the signature. The bytes stay in the
     // stream and the frame parser answers — the first frame is not HELLO.
-    let mut conn = Conn::tcp(addr);
+    // Two writes, forty times: the listener answers before the second can
+    // arrive, and the ERROR is still read, then the end of the stream — a
+    // fault close is graceful (SPEC-02 §4, DEC-51; BACKLOG ED-86 saw the
+    // second write reset once in nine suite runs).
     let mut near = lattice_wire::handshake::PROXY_V2_SIGNATURE.to_vec();
     near[11] ^= 0xFF;
+    for round in 0..40 {
+        let mut conn = Conn::tcp(addr);
+        conn.write(&near);
+        conn.write(&Frame::new(FrameType::Hello, Vec::new()).encode());
+        let answer = conn
+            .recv()
+            .unwrap_or_else(|| panic!("round {round}: no ERROR"));
+        assert_eq!(
+            answer.frame_type,
+            FrameType::Error,
+            "round {round}: {}",
+            describe(&answer)
+        );
+        assert!(
+            conn.ends_cleanly(Duration::from_secs(5)),
+            "round {round}: the stream was reset, not ended"
+        );
+    }
+    handle.shutdown().expect("kernel back");
+}
+
+/// A fault close is graceful (SPEC-02 §4, DEC-51): a command pipelined
+/// behind a mid-session protocol fault gets its ERROR, and the stream then
+/// ends of itself. The listener had answered the fault and closed with the
+/// rest of the pipeline unread — a socket closed that way sends a reset,
+/// and the client's next call is reset instead of the ERROR.
+#[test]
+fn a_command_pipelined_behind_a_fault_gets_its_error_then_the_end_of_the_stream() {
+    capture_logs();
+    let fx = database("fault-pipelined");
+    let handle = start(
+        &fx,
+        Tune::default(),
+        scram_engine(&[("alice", "a")], TlsState::Any),
+        true,
+    );
+    let addr = handle.tcp.expect("a tcp listener");
+    let mut session = match scram_connect(Conn::tcp(addr), "alice", "a", PIPELINE, None, 1) {
+        Reconnect::Attached(session) => session,
+        Reconnect::Expired { error, .. } => panic!("{}", describe(&error)),
+    };
+    // PING, a frame of a type the wire does not have, then two more PINGs —
+    // in one write, so the fault is found with input still unread.
+    let mut bytes = Frame::new(FrameType::Ping, tlv(&[]).encode()).encode();
+    bytes.extend([0x3F, 0, 0, 0, 0]);
+    bytes.extend(Frame::new(FrameType::Ping, tlv(&[]).encode()).encode());
+    bytes.extend(Frame::new(FrameType::Ping, tlv(&[]).encode()).encode());
+    session.conn.write(&bytes);
+    let pong = session
+        .conn
+        .recv()
+        .expect("the PING before the fault is answered");
+    assert_eq!(pong.frame_type, FrameType::Pong, "{}", describe(&pong));
+    let fault = session
+        .conn
+        .recv()
+        .expect("the ERROR for the fault, not a silent close");
+    assert_eq!(fault.frame_type, FrameType::Error, "{}", describe(&fault));
+    assert!(
+        session.conn.ends_cleanly(Duration::from_secs(5)),
+        "the stream was reset, not ended"
+    );
+    handle.shutdown().expect("kernel back");
+}
+
+/// The drain of a fault close is bounded by the keepalive budget (DEC-51):
+/// a peer that reads its ERROR and never closes holds its socket no longer.
+#[test]
+fn a_peer_that_never_closes_is_released_when_the_keepalive_budget_ends() {
+    capture_logs();
+    let fx = database("fault-lingering");
+    // interval × misses = 600 ms: the budget of the drain.
+    let tune = Tune {
+        keepalive_ms: 200,
+        keepalive_misses: 3,
+        ..Tune::default()
+    };
+    let handle = start(&fx, tune, uds_peer_engine(), true);
+    let addr = handle.tcp.expect("a tcp listener");
+    let mut near = lattice_wire::handshake::PROXY_V2_SIGNATURE.to_vec();
+    near[11] ^= 0xFF;
+    let mut conn = Conn::tcp(addr);
     conn.write(&near);
     conn.write(&Frame::new(FrameType::Hello, Vec::new()).encode());
-    let answer = conn.recv().expect("an ERROR, not a silent close");
+    let answer = conn.recv().expect("the ERROR");
     assert_eq!(answer.frame_type, FrameType::Error, "{}", describe(&answer));
+    assert!(
+        conn.ends_cleanly(Duration::from_secs(5)),
+        "the writing side closed first"
+    );
+    // The peer says nothing and does not close: within the budget the
+    // listener is still reading what it may send.
+    std::thread::sleep(Duration::from_millis(50));
+    let ping = Frame::new(FrameType::Ping, tlv(&[]).encode()).encode();
+    conn.try_write(&ping)
+        .expect("within the budget the listener still reads");
+    conn.try_write(&ping)
+        .expect("within the budget the listener still reads");
+    // After it, the socket is the listener's no longer: a write is refused.
+    std::thread::sleep(Duration::from_millis(2_500));
+    let mut refused = false;
+    for _ in 0..5 {
+        if conn.try_write(&ping).is_err() {
+            refused = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        refused,
+        "the socket is still held 3 s after a 600 ms budget"
+    );
     handle.shutdown().expect("kernel back");
 }
 
@@ -1400,5 +1511,74 @@ fn a_credential_past_its_ttl_is_refused() {
     auth(&mut conn, "pooler_token", 1, &base64(&credential));
     let reply = conn.recv().expect("READY or ERROR");
     assert_eq!(error_of(&reply).0, codes::AUTH_FAILED, "past the TTL");
+    handle.shutdown().expect("kernel back");
+}
+
+/// The same over TLS (SPEC-02 §4, DEC-51): the end of the TLS stream is
+/// said first — `close_notify`, then the socket's writing side — and the
+/// drain is bounded by the keepalive budget, as it is without TLS.
+#[test]
+fn over_tls_a_fault_close_says_the_end_first_and_is_bounded_by_the_budget() {
+    capture_logs();
+    let fx = database("fault-lingering-tls");
+    let pki = Pki::new();
+    let tune = Tune {
+        keepalive_ms: 200,
+        keepalive_misses: 3,
+        tls: Some(pki.server_config()),
+        ..Tune::default()
+    };
+    let handle = start(
+        &fx,
+        tune,
+        scram_engine(&[("alice", "a")], TlsState::Require),
+        true,
+    );
+    let addr = handle.tcp.expect("a tcp listener");
+    let config = pki.client_config(None, &latticedb::tls::protocol_versions());
+    let (conn, _) = tls_conn(addr, config, PIPELINE);
+    let mut session = match scram_after_hello(conn, "alice", "a", None, 1) {
+        Reconnect::Attached(session) => session,
+        Reconnect::Expired { error, .. } => panic!("{}", describe(&error)),
+    };
+    let mut bytes = Frame::new(FrameType::Ping, tlv(&[]).encode()).encode();
+    bytes.extend([0x3F, 0, 0, 0, 0]);
+    bytes.extend(Frame::new(FrameType::Ping, tlv(&[]).encode()).encode());
+    bytes.extend(Frame::new(FrameType::Ping, tlv(&[]).encode()).encode());
+    session.conn.write(&bytes);
+    let pong = session
+        .conn
+        .recv()
+        .expect("the PING before the fault is answered");
+    assert_eq!(pong.frame_type, FrameType::Pong, "{}", describe(&pong));
+    let fault = session.conn.recv().expect("the ERROR for the fault");
+    assert_eq!(fault.frame_type, FrameType::Error, "{}", describe(&fault));
+    assert!(
+        session.conn.ends_cleanly(Duration::from_secs(5)),
+        "close_notify, then the end of the stream — not a reset"
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    let ping = Frame::new(FrameType::Ping, tlv(&[]).encode()).encode();
+    session
+        .conn
+        .try_write_socket(&ping)
+        .expect("within the budget the listener still reads");
+    session
+        .conn
+        .try_write_socket(&ping)
+        .expect("within the budget the listener still reads");
+    std::thread::sleep(Duration::from_millis(2_500));
+    let mut refused = false;
+    for _ in 0..5 {
+        if session.conn.try_write_socket(&ping).is_err() {
+            refused = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        refused,
+        "the socket is still held 3 s after a 600 ms budget"
+    );
     handle.shutdown().expect("kernel back");
 }

@@ -777,6 +777,19 @@ impl TlsStream {
         Ok(())
     }
 
+    /// Say the end of the TLS stream and stop writing (RFC 8446 §6.1,
+    /// `close_notify`, then the socket's writing side closed): the first
+    /// half of a fault close (SPEC-02 §4, DEC-51) — the peer reads what it
+    /// was sent last, then the end of the stream. The reading side stays
+    /// open until the owner of the stream is done with it.
+    pub fn close_write(&mut self) -> io::Result<()> {
+        if !self.closed && !self.conn.is_handshaking() {
+            self.conn.send_close_notify();
+            self.pump()?;
+        }
+        self.sock.shutdown(std::net::Shutdown::Write)
+    }
+
     /// The peer's certificate, when it presented one — on the listener's
     /// side, a client certificate the host CA verified.
     pub fn peer_certificate(&self) -> Option<CertificateDer<'static>> {
@@ -1384,6 +1397,68 @@ mod tests {
         assert_eq!(echoed, b"hello over tls");
         drop(stream);
         accepted.join().expect("the listener's side");
+    }
+
+    /// The first half of a fault close (SPEC-02 §4, DEC-51): `close_write`
+    /// says the end of the TLS stream and stops writing while the stream is
+    /// still alive, and the reading side still takes what the peer had in
+    /// flight.
+    #[test]
+    fn close_write_ends_the_stream_and_keeps_the_reading_side() {
+        let ca = authority();
+        let (server, _) = material(&ca);
+        let config = server.server_config(&[]).expect("a server config");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("an address");
+        let (said, the_end_is_out) = std::sync::mpsc::channel();
+        let (the_end_is_in, seen) = std::sync::mpsc::channel();
+        let accepted = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().expect("a client");
+            let mut stream =
+                TlsStream::accept(sock, config, Duration::from_secs(5)).expect("the handshake");
+            stream.close_write().expect("the end is said");
+            said.send(()).expect("said");
+            // The stream stays alive until the client has seen the end: the
+            // end came from `close_write`, not from the stream being dropped.
+            seen.recv().expect("seen");
+            a_line(&mut stream).expect("a line").expect("a whole line")
+        });
+
+        let config = client_material(&ca, true)
+            .client_config()
+            .expect("a client config");
+        let sock = TcpStream::connect(addr).expect("connect");
+        sock.set_nodelay(true).expect("TCP_NODELAY");
+        let mut stream = TlsStream::connect(sock, config, "localhost", Duration::from_secs(5))
+            .expect("the client's handshake");
+        the_end_is_out.recv().expect("the end is out");
+        assert_eq!(a_byte(&mut stream).expect("close_notify"), 0, "the end");
+        // The end came as the TLS record of the end (RFC 8446 §6.1), which a
+        // TLS stack stricter than this one insists on — not as a bare end
+        // of the socket.
+        assert!(
+            stream.closed,
+            "the end came as a close_notify, not as a bare end of the socket"
+        );
+        // The socket's writing side closed after it: the FIN, while the
+        // server's stream is still alive.
+        stream
+            .sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("the timeout");
+        let mut fin = [0u8; 1];
+        assert_eq!(
+            std::io::Read::read(&mut stream.sock, &mut fin).expect("the FIN"),
+            0
+        );
+        the_end_is_in.send(()).expect("seen");
+        stream.write_all(b"still in flight\n").expect("a line");
+        stream.flush().expect("flushed");
+        assert_eq!(
+            accepted.join().expect("the listener's side"),
+            b"still in flight"
+        );
+        drop(stream);
     }
 
     /// A client without a certificate is admitted when the server verifies

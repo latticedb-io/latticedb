@@ -683,6 +683,41 @@ impl Conn {
         }
     }
 
+    /// Does the stream end of itself within `within` — the end of the
+    /// stream, not a reset (SPEC-02 §4, DEC-51)? `false` for a reset: the
+    /// peer closed with input of ours unread.
+    fn ends_cleanly(&mut self, within: Duration) -> bool {
+        self.timeout(Some(within));
+        let mut byte = [0u8; 1];
+        let got = match self {
+            Conn::Uds(s) => s.read(&mut byte),
+            Conn::Tcp(s) => s.read(&mut byte),
+            Conn::Tls(s) => s.stream.read(&mut byte),
+        };
+        matches!(got, Ok(0))
+    }
+
+    /// Write, and say whether the socket took it — a write after the peer
+    /// closed is refused by the socket, which `write` would panic on.
+    fn try_write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        match self {
+            Conn::Uds(s) => s.write_all(bytes),
+            Conn::Tcp(s) => s.write_all(bytes),
+            Conn::Tls(s) => s.stream.write_all(bytes),
+        }
+    }
+
+    /// Write to the socket under the framing, and say whether it took the
+    /// bytes: under TLS the bytes go out as they are, not as records — a
+    /// fault close reads and discards them without decrypting (DEC-51).
+    fn try_write_socket(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        match self {
+            Conn::Uds(s) => s.write_all(bytes),
+            Conn::Tcp(s) => s.write_all(bytes),
+            Conn::Tls(s) => s.stream.sock.write_all(bytes),
+        }
+    }
+
     /// Does the connection end (EOF) within `within`?
     fn closes_within(&mut self, within: Duration) -> bool {
         self.timeout(Some(within));

@@ -196,3 +196,9 @@ notes = [
   "The tool reads the string and refuses a password; it connects to nothing until **T-516**. The three places a password goes — a prompt, `LATTICEDB_PASSWORD`, a password file — are named by the message and not exercised: none exists yet (T-515, T-516).",
   "`LATTICEDB_PASSWORD` itself is not read by any test: it does not exist until T-515.",
 ]
+
+[set."latticedb.tls"]
+notes = [
+  "**The drain's bound is read through timing, once.** A peer that never closes is shown released by two writes: one pair inside the keepalive budget (taken) and one after it (refused), with a 600 ms budget and margins of 50 ms and 2.5 s. What the test does not show is the exact moment of the release.",
+  "**The admin plane's listener closes on the same code and is not driven separately** (SPEC-02 §11): the fault close lives in the connection thread, below the planes. No task owns an admin-plane fault close before M5.",
+]

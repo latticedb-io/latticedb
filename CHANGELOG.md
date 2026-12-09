@@ -406,6 +406,15 @@ and, where a contract decision is involved, its DEC.
 
 ### Fixed
 
+- **T-524: a fault close is graceful — DEC-51 (SPEC-02 §4).** After an ERROR
+  that ends a session the listener half-closes its writing side (`close_notify`
+  first under TLS) and reads and discards whatever the peer still sends, until
+  the peer closes or the keepalive budget ends: the peer always reads the
+  ERROR it was owed, then the end of the stream — never a reset first. Before,
+  a socket closed with input unread sent a reset, and a frame refused from its
+  header alone, or commands pipelined behind a fault, lost the ERROR to it
+  (BACKLOG ED-86).
+
 - **The tests of a binary that both opens databases and launches processes
   run one at a time** (`latticedb_tests::alone`; found on T-513's gate —
   BACKLOG ED-85). A launched process is a forked child, and between its fork
