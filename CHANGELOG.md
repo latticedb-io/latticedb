@@ -23,7 +23,7 @@ and, where a contract decision is involved, its DEC.
   error is a value; no timeout, port or default is invented. WPT-1.1 in its
   full form: the same workload through library calls, a Unix socket and TCP
   with TLS leaves the same journal, the wire's two legs driven by this crate;
-  the test harness's SCRAM client is the crate's.
+  the test harness's SCRAM client, transport and HELLO are the crate's.
 
 - **T-514, step 0: a database belongs to the process that opened it —
   DEC-50 (SPEC-03 §8).** The kernel records the identity of the process that

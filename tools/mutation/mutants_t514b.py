@@ -24,6 +24,7 @@ MUTANTS = [
     ("S03", SC, '        self.server_key = Some(hmac_sha256(&salted, b"Server Key"));', '        self.server_key = Some(hmac_sha256(&salted, b"Client Key"));', LIB),
     ("H01", HS, "                if !verified && !resume_offered {", "                if false && !verified && !resume_offered {", LIB),
     ("H02", HS, "            FrameType::Error => {\n                let error = refused(&frame)?;\n                if !error.is_refused(", "            FrameType::Error => {\n                let error = refused(&frame)?;\n                if true || !error.is_refused(", W11),
+    ("H03", HS, "    map.put_u64(c::CAPABILITIES, capabilities);", "    map.put_u64(c::CAPABILITIES, 0);", W11),
     ("C01", CL, "        capabilities |= Capabilities::STARTTLS;", "        capabilities |= 0;", W11),
     ("C02", CL, "    for addr in &addresses {", "    for addr in &addresses[..1] {", W11),
     ("C03", CL, "                self.supported,\n            )?;\n            Ok(ServerCertVerified::assertion())", "                self.supported,\n            );\n            Ok(ServerCertVerified::assertion())", W11),

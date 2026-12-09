@@ -27,6 +27,17 @@
   read first: ED-85 (a writer lock outlives its owner in a process that forks —
   fixed for the tests, open for the product) and ED-86 (a protocol-error close
   can reset the peer before it reads the ERROR — open, a DEC under rule 14).
+- **2026-12-09 — T-514: the harness speaks on the crate.** The harness's
+  `Conn` implements `lattice_client::Transport` (send, receive_exact,
+  upgrade_tls in place through a second descriptor), and the harness's
+  `hello` is `lattice_client::handshake::hello` (PARAMS now carries `raw`).
+  Every harness session's HELLO → PARAMS runs through the crate; 826 green
+  ×3; 15/15 mutants (H03: the capabilities sent as 0).
+  **Next, concretely:** the harness's `scram()` (it returns the frames the
+  tests inspect — the crate's `auth_scram` returns only the end), then
+  `Session::request/reply_of/consumed/renew` on the crate's `Session`;
+  typed reads (SNAPSHOT, NODE_READ — the reply decoders are
+  `lattice_wire::reads`); CANCEL needs a request long enough to cancel.
 - **2026-12-09 — T-514: what was written is driven.** `wpt11_client` grew
   from 2 to 8: RESUME (the same id by a token; an unknown token → `RESUME_EXPIRED`
   and a fresh session), the three TLS states by address (the certificate names

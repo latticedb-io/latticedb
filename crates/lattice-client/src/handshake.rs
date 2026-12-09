@@ -19,6 +19,8 @@ pub struct Params {
     /// The host's clamp: the largest frame it takes.
     pub max_frame: u64,
     pub resume_ttl_s: Option<u64>,
+    /// PARAMS whole, for what a caller reads beyond these.
+    pub raw: TlvMap,
 }
 
 /// How AUTH ended: a READY's payload, or the server's refusal.
@@ -96,6 +98,7 @@ pub fn hello(
             .get_u64(c::MAX_FRAME)
             .ok_or_else(|| field("PARAMS", "max_frame"))?,
         resume_ttl_s: t.get_u64(c::RESUME_TTL),
+        raw: t,
     })
 }
 

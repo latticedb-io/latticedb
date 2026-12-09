@@ -1022,18 +1022,84 @@ impl Session {
     }
 }
 
+/// HELLO and PARAMS are the client crate's (T-514): the harness speaks on
+/// `Conn`, the crate runs the handshake.
 fn hello(conn: &mut Conn, caps: u64, client_max_frame: u64) -> TlvMap {
-    let map = tlv(&[
-        (REQUEST_ID, u64le(1)),
-        (DATABASE, b"db".to_vec()),
-        (PROTOCOL_VERSION, u32le(WIRE_PROTOCOL_VERSION)),
-        (CAPABILITIES, u64le(caps)),
-        (MAX_FRAME, u64le(client_max_frame)),
-    ]);
-    conn.send(FrameType::Hello, &map);
-    let params = conn.recv().expect("PARAMS");
-    assert_eq!(params.frame_type, FrameType::Params);
-    decode(&params)
+    lattice_client::handshake::hello(
+        conn,
+        "db",
+        caps,
+        client_max_frame,
+        Duration::from_secs(10),
+    )
+    .unwrap_or_else(|e| panic!("PARAMS: {e}"))
+    .raw
+}
+
+/// The harness's connection is a transport the client crate speaks on
+/// (T-514): what it reads and writes, and STARTTLS in place.
+impl lattice_client::Transport for Conn {
+    fn send(
+        &mut self,
+        bytes: &[u8],
+        _budget: Duration,
+    ) -> Result<(), lattice_client::ClientError> {
+        let sent = match self {
+            Conn::Uds(s) => std::io::Write::write_all(s, bytes),
+            Conn::Tcp(s) => std::io::Write::write_all(s, bytes),
+            Conn::Tls(s) => std::io::Write::write_all(&mut s.stream, bytes),
+        };
+        sent.map_err(lattice_client::ClientError::Io)
+    }
+
+    fn receive_exact(
+        &mut self,
+        buf: &mut [u8],
+        budget: Duration,
+    ) -> Result<(), lattice_client::ClientError> {
+        self.timeout(Some(budget));
+        match self.read(buf) {
+            ReadOutcome::Filled => Ok(()),
+            ReadOutcome::Eof => Err(lattice_client::ClientError::Eof),
+            ReadOutcome::Idle => Err(lattice_client::ClientError::Idle {
+                waiting_for: "a frame",
+            }),
+        }
+    }
+
+    fn upgrade_tls(
+        &mut self,
+        tls: &lattice_client::transport::Tls,
+        _budget: Duration,
+    ) -> Result<(), lattice_client::ClientError> {
+        let Conn::Tcp(sock) = self else {
+            return Err(lattice_client::ClientError::Unexpected {
+                wanted: "a TCP stream under STARTTLS",
+                got: "a stream that is not TCP".into(),
+            });
+        };
+        // A second descriptor of the same socket: the plain one stays until
+        // the TLS stream replaces it in place.
+        let second = sock
+            .try_clone()
+            .map_err(lattice_client::ClientError::Io)?;
+        let name = "localhost".try_into().expect("a server name");
+        let conn = rustls::ClientConnection::new(Arc::clone(&tls.config), name)
+            .map_err(|e| lattice_client::ClientError::Tls(e.to_string()))?;
+        let mut stream = rustls::StreamOwned::new(
+            conn,
+            Tap {
+                sock: second,
+                written: Arc::new(std::sync::Mutex::new(Vec::new())),
+            },
+        );
+        stream
+            .conn
+            .complete_io(&mut stream.sock)
+            .map_err(|e| lattice_client::ClientError::Tls(e.to_string()))?;
+        *self = Conn::Tls(Box::new(TlsClient { stream }));
+        Ok(())
+    }
 }
 
 fn auth(conn: &mut Conn, method: &str, step: u8, data: &str) {
