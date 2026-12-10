@@ -663,7 +663,9 @@ fn a_bulk_fetch_through_the_pooler_completes() {
                 vec![
                     "node_id:UInt32".to_string(),
                     "k:UInt64".to_string(),
-                    "log:Int64".to_string()
+                    "log:Int64".to_string(),
+                    // The LSN that wrote each cell (SPEC-02 §12.55, DEC-45).
+                    "lsn:UInt64".to_string()
                 ]
             );
             keys.extend(page_keys);

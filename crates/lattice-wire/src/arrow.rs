@@ -4,9 +4,10 @@
 //! A `DATA_ARROW` frame is `[u32 header_len][header TLV][[u32 len][IPC
 //! stream]...]`: a TLV header — the reply's control fields — then Arrow IPC
 //! streams in the stream format, each with ONE schema. A snapshot carries
-//! three, in order: nodes, edges, scalars. A cursor page carries one. A
-//! schema read carries one per catalog table, each named in its schema's
-//! metadata (`latticedb.table`).
+//! five from protocol 1.1, in order: nodes, edges, scalars, `cell_lsns`,
+//! `vector_spans` (SPEC-02 §12.55, DEC-45) — the first three as §12.32 (e)
+//! shapes them. A cursor page carries one. A schema read carries one per
+//! catalog table, each named in its schema's metadata (`latticedb.table`).
 //!
 //! The fields follow §12.13 (c): `node_id` UInt32 and `k` UInt64, never
 //! null; Bool → Boolean · I64 → Int64 · F64 → Float64 · Decimal(p, s) →
@@ -15,11 +16,14 @@
 //! NodeRef → UInt32 · an enum → Dictionary<UInt8, Utf8> whose dictionary is
 //! the enum type's values in declaration order (a cell stores the index) ·
 //! a record → Struct of its fields in declaration order, each with its own
-//! validity. A column batch is `node_id`, `k`, the attribute's field. An
-//! aligned batch is `node_id`, `k`, one field per selected attribute in the
-//! cursor's column order, absent = null. A snapshot's scalars batch is
-//! `node_id` and one typed field per attribute, one row per node of the
-//! nodes batch, in its order — null where the node has no cell.
+//! validity. A column batch is `node_id`, `k`, the attribute's field, `lsn`.
+//! An aligned batch is `node_id`, `k`, then for each selected attribute in
+//! the cursor's column order its field and its `lsn` (`<attr>.lsn`; absent =
+//! null). A snapshot's scalars batch is `node_id` and one typed field per
+//! attribute, one row per node of the nodes batch, in its order — null
+//! where the node has no cell; `cell_lsns` is the long form of the LSN that
+//! wrote each of those cells; `vector_spans` lists every vector a node holds
+//! cells of, with how many and on which keys.
 
 use arrow::array::{
     ArrayRef, BinaryArray, BooleanArray, Decimal128Array, DictionaryArray,
@@ -35,7 +39,7 @@ use lattice_core::value::Value;
 use lattice_schema::catalog::EDGE_KINDS;
 use lattice_schema::entities::{NamedRule, PredicateForm, ScalarType};
 use lattice_schema::key::Key;
-use lattice_tx::read::{AlignedBatch, Batch, CellType, GraphView, SchemaView};
+use lattice_tx::read::{AlignedBatch, AlignedCell, Batch, CellType, GraphView, SchemaView};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -327,7 +331,20 @@ fn record_batch(
     RecordBatch::try_new(Arc::new(schema), columns).map_err(arrow)
 }
 
-/// One page of a column cursor: `node_id`, `k`, the attribute's field.
+/// `lsn` (UInt64): the LSN that wrote a cell.
+fn lsn_field() -> Arc<Field> {
+    Arc::new(Field::new("lsn", DataType::UInt64, false))
+}
+
+/// The name of a selected attribute's `lsn` column in a key-aligned page
+/// (SPEC-02 §12.55, DEC-45): `<attr>.lsn` — a dot, which no attribute key
+/// can carry (SPEC-01 §2), so the name is never another attribute's.
+pub fn lsn_column(attr: &str) -> String {
+    format!("{attr}.lsn")
+}
+
+/// One page of a column cursor: `node_id`, `k`, the attribute's field, and
+/// the LSN that wrote each cell.
 pub fn column_batch(page: &Batch) -> Result<RecordBatch, PayloadError> {
     let attribute = page.schema.attr.as_str();
     let mut fields = key_field();
@@ -336,19 +353,22 @@ pub fn column_batch(page: &Batch) -> Result<RecordBatch, PayloadError> {
         data_type(&page.schema.cell)?,
         true,
     )));
+    fields.push(lsn_field());
     let nodes = UInt32Array::from(page.rows.iter().map(|r| r.node).collect::<Vec<_>>());
     let ks = UInt64Array::from(page.rows.iter().map(|r| r.k).collect::<Vec<_>>());
     let values: Vec<Option<&Value>> = page.rows.iter().map(|r| Some(&r.value)).collect();
     let column = value_array(attribute, &page.schema.cell, &values)?;
+    let lsns = UInt64Array::from(page.rows.iter().map(|r| r.lsn).collect::<Vec<_>>());
     record_batch(
         fields,
-        vec![Arc::new(nodes), Arc::new(ks), column],
+        vec![Arc::new(nodes), Arc::new(ks), column, Arc::new(lsns)],
         &[("kind", "column"), ("attr", attribute)],
     )
 }
 
-/// One page of a key-aligned cursor: `node_id`, `k`, one field per selected
-/// attribute in the cursor's column order, absent = null.
+/// One page of a key-aligned cursor: `node_id`, `k`, then for each selected
+/// attribute in the cursor's column order its field and its `lsn` — absent
+/// = null in both.
 pub fn aligned_batch(page: &AlignedBatch) -> Result<RecordBatch, PayloadError> {
     let mut fields = key_field();
     let mut columns: Vec<ArrayRef> = vec![
@@ -360,21 +380,27 @@ pub fn aligned_batch(page: &AlignedBatch) -> Result<RecordBatch, PayloadError> {
         )),
     ];
     for (index, column) in page.schema.columns.iter().enumerate() {
-        let values: Vec<Option<&Value>> = page
+        let cells: Vec<Option<&AlignedCell>> = page
             .rows
             .iter()
-            .map(|r| {
-                r.cells
-                    .get(index)
-                    .and_then(|c| c.as_ref().map(|c| &c.value))
-            })
+            .map(|r| r.cells.get(index).and_then(|c| c.as_ref()))
             .collect();
+        let values: Vec<Option<&Value>> = cells.iter().map(|c| c.map(|c| &c.value)).collect();
         fields.push(Arc::new(Field::new(
             column.attr.as_str(),
             data_type(&column.cell)?,
             true,
         )));
         columns.push(value_array(column.attr.as_str(), &column.cell, &values)?);
+        // The LSN that wrote each cell, null where the attribute is absent.
+        fields.push(Arc::new(Field::new(
+            lsn_column(column.attr.as_str()),
+            DataType::UInt64,
+            true,
+        )));
+        columns.push(Arc::new(UInt64Array::from(
+            cells.iter().map(|c| c.map(|c| c.lsn)).collect::<Vec<_>>(),
+        )));
     }
     let key_type = page.schema.key_type.as_str();
     record_batch(
@@ -384,8 +410,9 @@ pub fn aligned_batch(page: &AlignedBatch) -> Result<RecordBatch, PayloadError> {
     )
 }
 
-/// A snapshot's three batches: nodes, edges, scalars — keyed by `node_id`.
-pub fn snapshot_batches(view: &GraphView) -> Result<[RecordBatch; 3], PayloadError> {
+/// A snapshot's five batches, in order — nodes, edges, scalars (§12.32 (e)),
+/// then the long `cell_lsns` and `vector_spans` (DEC-45) — keyed by `node_id`.
+pub fn snapshot_batches(view: &GraphView) -> Result<[RecordBatch; 5], PayloadError> {
     let graph_of = |id: u16| -> Result<&Key, PayloadError> {
         view.graphs.get(&id).ok_or(PayloadError::Frame(
             "a node of a graph the view does not name",
@@ -398,6 +425,7 @@ pub fn snapshot_batches(view: &GraphView) -> Result<[RecordBatch; 3], PayloadErr
             Arc::new(Field::new("type", DataType::Utf8, true)),
             Arc::new(Field::new("state", DataType::Utf8, true)),
             Arc::new(Field::new("parent", DataType::UInt32, true)),
+            Arc::new(Field::new("epoch", DataType::UInt64, false)),
         ],
         vec![
             Arc::new(UInt32Array::from(
@@ -424,6 +452,9 @@ pub fn snapshot_batches(view: &GraphView) -> Result<[RecordBatch; 3], PayloadErr
             Arc::new(UInt32Array::from(
                 view.nodes.iter().map(|n| n.parent).collect::<Vec<_>>(),
             )),
+            Arc::new(UInt64Array::from(
+                view.nodes.iter().map(|n| n.epoch).collect::<Vec<_>>(),
+            )),
         ],
         &[("kind", "nodes")],
     )?;
@@ -440,6 +471,7 @@ pub fn snapshot_batches(view: &GraphView) -> Result<[RecordBatch; 3], PayloadErr
             Arc::new(Field::new("dst", DataType::UInt32, false)),
             Arc::new(Field::new("kind", DataType::Utf8, false)),
             Arc::new(Field::new("aux", DataType::UInt32, false)),
+            Arc::new(Field::new("kind_id", DataType::UInt8, false)),
         ],
         vec![
             Arc::new(UInt64Array::from(
@@ -454,6 +486,9 @@ pub fn snapshot_batches(view: &GraphView) -> Result<[RecordBatch; 3], PayloadErr
             Arc::new(StringArray::from(edge_kinds)),
             Arc::new(UInt32Array::from(
                 view.edges.iter().map(|e| e.aux).collect::<Vec<_>>(),
+            )),
+            Arc::new(UInt8Array::from(
+                view.edges.iter().map(|e| e.kind).collect::<Vec<_>>(),
             )),
         ],
         &[("kind", "edges")],
@@ -477,7 +512,7 @@ pub fn snapshot_batches(view: &GraphView) -> Result<[RecordBatch; 3], PayloadErr
                 .map(|position| (id.0, position))
         })
         .collect();
-    let mut cells: Vec<Vec<Option<&Value>>> = vec![Vec::new(); attributes.len()];
+    let mut cells: Vec<Vec<Option<(&Value, u64)>>> = vec![Vec::new(); attributes.len()];
     for column in &mut cells {
         *column = vec![None; view.nodes.len()];
     }
@@ -498,18 +533,85 @@ pub fn snapshot_batches(view: &GraphView) -> Result<[RecordBatch; 3], PayloadErr
                 "a scalar cell of a node the view does not list",
             ));
         };
-        cells[*column][*row] = Some(&cell.value);
+        cells[*column][*row] = Some((&cell.value, cell.lsn));
     }
     let mut fields = vec![Arc::new(Field::new("node_id", DataType::UInt32, false))];
     let mut columns: Vec<ArrayRef> = vec![Arc::new(UInt32Array::from(
         view.nodes.iter().map(|n| n.node).collect::<Vec<_>>(),
     ))];
-    for ((key, cell), values) in attributes.iter().zip(cells) {
+    for ((key, cell), values) in attributes.iter().zip(&cells) {
         fields.push(Arc::new(Field::new(key.as_str(), data_type(cell)?, true)));
+        let values: Vec<Option<&Value>> = values
+            .iter()
+            .map(|cell| cell.map(|(value, _)| value))
+            .collect();
         columns.push(value_array(key.as_str(), cell, &values)?);
     }
     let scalars = record_batch(fields, columns, &[("kind", "scalars")])?;
-    Ok([nodes, edges, scalars])
+
+    // The long form of what wrote each scalar cell (DEC-45): one row per
+    // cell of the scalars batch, in its row order.
+    let mut ids = Vec::new();
+    let mut attrs = Vec::new();
+    let mut lsns = Vec::new();
+    for (row, node) in view.nodes.iter().enumerate() {
+        for ((key, _), column) in attributes.iter().zip(&cells) {
+            if let Some((_, lsn)) = column[row] {
+                ids.push(node.node);
+                attrs.push(key.as_str());
+                lsns.push(lsn);
+            }
+        }
+    }
+    let cell_lsns = record_batch(
+        vec![
+            Arc::new(Field::new("node_id", DataType::UInt32, false)),
+            Arc::new(Field::new("attr", DataType::Utf8, false)),
+            lsn_field(),
+        ],
+        vec![
+            Arc::new(UInt32Array::from(ids)),
+            Arc::new(StringArray::from(attrs)),
+            Arc::new(UInt64Array::from(lsns)),
+        ],
+        &[("kind", "cell_lsns")],
+    )?;
+
+    // Every vector a node holds cells of (DEC-45), in the order the embedded
+    // tool lists them: by node, then by attribute.
+    let mut ids = Vec::new();
+    let mut attrs = Vec::new();
+    let mut counts = Vec::new();
+    let mut firsts = Vec::new();
+    let mut lasts = Vec::new();
+    for ((node, attr), span) in &view.vectors {
+        let (key, _) = view.attributes.get(attr).ok_or(PayloadError::Frame(
+            "a vector of an attribute the view does not name",
+        ))?;
+        ids.push(*node);
+        attrs.push(key.as_str());
+        counts.push(span.count);
+        firsts.push(span.first_k);
+        lasts.push(span.last_k);
+    }
+    let vector_spans = record_batch(
+        vec![
+            Arc::new(Field::new("node_id", DataType::UInt32, false)),
+            Arc::new(Field::new("attr", DataType::Utf8, false)),
+            Arc::new(Field::new("count", DataType::UInt64, false)),
+            Arc::new(Field::new("first_k", DataType::UInt64, false)),
+            Arc::new(Field::new("last_k", DataType::UInt64, false)),
+        ],
+        vec![
+            Arc::new(UInt32Array::from(ids)),
+            Arc::new(StringArray::from(attrs)),
+            Arc::new(UInt64Array::from(counts)),
+            Arc::new(UInt64Array::from(firsts)),
+            Arc::new(UInt64Array::from(lasts)),
+        ],
+        &[("kind", "vector_spans")],
+    )?;
+    Ok([nodes, edges, scalars, cell_lsns, vector_spans])
 }
 
 /// The registry's name of an edge kind. The engine's kind bytes are the

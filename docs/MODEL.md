@@ -871,9 +871,10 @@ checkpoint makes a stream seek again.
   malformed, never "none".
 - **[S]** Arrow, additive at the END: a snapshot's nodes batch gains
   `epoch`, its edges batch `kind_id`; a column page gains `lsn`; a
-  `shared_key` page gains one `lsn` column per selected attribute; a
-  snapshot's frame carries five streams from 1.1 — the three of §12.32 (e),
-  then `cell_lsns` and `vector_spans` (long, keyed by `node_id`).
+  `shared_key` page gains one `lsn` column per selected attribute
+  (`<attr>.lsn`: a dot no attribute key can carry); a snapshot's frame
+  carries five streams from 1.1 — the three of §12.32 (e), then `cell_lsns`
+  and `vector_spans` (long, keyed by `node_id`).
 - **[O]** ACTION's `payload` is a request field the wire takes none of;
   what the tool does about it over the wire is T-516's to say.
 

@@ -17,11 +17,11 @@ use lattice_schema::key::Key;
 use lattice_schema::txn::Deprecations;
 use lattice_tx::read::{
     AlignedBatch, AlignedCell, AlignedRow, AlignedSchema, Batch, CellRow, CellType, ColumnSchema,
-    EdgeRow, GraphView, NodeRow, SchemaView,
+    EdgeRow, GraphView, NodeRow, SchemaView, VectorSpan,
 };
 use lattice_wire::arrow::{
     ArrowFrame, PayloadError, aligned_batch, catalog_batches, column_batch, data_type,
-    edge_kind_name, read_stream, snapshot_batches, stream,
+    edge_kind_name, lsn_column, read_stream, snapshot_batches, stream,
 };
 use lattice_wire::tlv::TlvMap;
 use lattice_wire::value;
@@ -268,16 +268,24 @@ fn an_aligned_batch_is_one_field_per_selected_attribute() {
     let batch = aligned_batch(&page).expect("the batch");
     let schema = batch.schema();
     let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-    assert_eq!(names, vec!["node_id", "k", "temp", "label"]);
+    assert_eq!(
+        names,
+        vec!["node_id", "k", "temp", "temp.lsn", "label", "label.lsn"],
+        "each attribute's column, then its lsn (SPEC-02 §12.55, DEC-45)"
+    );
     assert_eq!(
         (
             batch.column(0).as_primitive::<UInt32Type>().value(0),
             batch.column(1).as_primitive::<UInt64Type>().value(0),
             batch.column(2).as_primitive::<Float64Type>().value(0),
-            batch.column(3).is_null(0)
+            batch.column(3).as_primitive::<UInt64Type>().value(0),
+            batch.column(4).is_null(0),
+            batch.column(5).is_null(0)
         ),
-        (4, 9, 1.5, true)
+        (4, 9, 1.5, 1, true, true),
+        "the LSN that wrote the cell; null where the attribute is absent"
     );
+    assert_eq!(lsn_column("temp"), "temp.lsn");
     assert_eq!(
         batch
             .schema()
@@ -296,24 +304,34 @@ fn an_aligned_batch_is_one_field_per_selected_attribute() {
     );
 }
 
-/// A snapshot is three batches keyed by `node_id`: nodes, edges, and the
-/// scalars wide — one typed field per attribute in key order, one row per
-/// node, null where the node has no cell.
+/// A snapshot is five batches keyed by `node_id` (SPEC-02 §12.55, DEC-45):
+/// nodes — each with its row epoch —, edges — with the registry's number
+/// of the kind —, the scalars wide (one typed field per attribute in key
+/// order, one row per node, null where the node has no cell), then the long
+/// `cell_lsns` — the LSN that wrote each scalar cell, in the scalars batch's
+/// row order — and `vector_spans`, every vector a node holds cells of.
 #[test]
-fn a_snapshot_is_three_batches_keyed_by_node() {
-    let node = |n: u32, parent: Option<u32>| NodeRow {
+fn a_snapshot_is_five_batches_keyed_by_node() {
+    let node = |n: u32, parent: Option<u32>, epoch: u64| NodeRow {
         node: n,
         graph: 1,
         type_code: 0,
         state: 0,
-        epoch: 3,
+        epoch,
         parent,
         type_key: Some(key("task")),
         state_key: Some(key("open")),
     };
+    let cell = |node: u32, attr: u16, lsn: u64, value: Value| CellRow {
+        node,
+        attr: lattice_core::ids::AttrId(attr),
+        k: 0,
+        lsn,
+        value,
+    };
     let view = GraphView {
         epoch: 3,
-        nodes: vec![node(0, None), node(1, Some(0)), node(2, None)],
+        nodes: vec![node(0, None, 40), node(1, Some(0), 41), node(2, None, 42)],
         edges: vec![EdgeRow {
             edge_id: 5,
             src: 0,
@@ -322,11 +340,29 @@ fn a_snapshot_is_three_batches_keyed_by_node() {
             aux: 9,
         }],
         scalars: vec![
-            cell_row(0, 20, 0, Value::str("first").expect("string")),
-            cell_row(0, 10, 0, Value::I64(1)),
-            cell_row(2, 20, 0, Value::str("third").expect("string")),
+            cell(0, 20, 11, Value::str("first").expect("string")),
+            cell(0, 10, 10, Value::I64(1)),
+            cell(2, 20, 12, Value::str("third").expect("string")),
         ],
-        vectors: BTreeMap::new(),
+        // Node 1 holds cells of `log` with none at k = 0 (T-521, F1).
+        vectors: BTreeMap::from([
+            (
+                (0, lattice_core::ids::AttrId(30)),
+                VectorSpan {
+                    count: 1,
+                    first_k: 7,
+                    last_k: 7,
+                },
+            ),
+            (
+                (1, lattice_core::ids::AttrId(30)),
+                VectorSpan {
+                    count: 3,
+                    first_k: 0,
+                    last_k: 4,
+                },
+            ),
+        ]),
         graphs: BTreeMap::from([(1, key("pm"))]),
         attributes: BTreeMap::from([
             (
@@ -337,11 +373,17 @@ fn a_snapshot_is_three_batches_keyed_by_node() {
                 lattice_core::ids::AttrId(20),
                 (key("title"), CellType::Scalar(ScalarType::String)),
             ),
+            (
+                lattice_core::ids::AttrId(30),
+                (key("log"), CellType::Scalar(ScalarType::I64)),
+            ),
         ]),
     };
-    let [nodes, edges, scalars] = snapshot_batches(&view).expect("the batches");
+    let [nodes, edges, scalars, cell_lsns, vector_spans] =
+        snapshot_batches(&view).expect("the batches");
     let kind = |b: &arrow::record_batch::RecordBatch| {
-        b.schema()
+        let schema = b.schema();
+        schema
             .metadata()
             .get("latticedb.kind")
             .map(String::as_str)
@@ -352,9 +394,15 @@ fn a_snapshot_is_three_batches_keyed_by_node() {
         (
             kind(&nodes).as_str(),
             kind(&edges).as_str(),
-            kind(&scalars).as_str()
+            kind(&scalars).as_str(),
+            kind(&cell_lsns).as_str(),
+            kind(&vector_spans).as_str()
         ),
-        ("nodes", "edges", "scalars")
+        ("nodes", "edges", "scalars", "cell_lsns", "vector_spans")
+    );
+    assert_names(
+        &nodes,
+        &["node_id", "graph", "type", "state", "parent", "epoch"],
     );
     let ids: Vec<u32> = (0..nodes.num_rows())
         .map(|i| nodes.column(0).as_primitive::<UInt32Type>().value(i))
@@ -370,26 +418,23 @@ fn a_snapshot_is_three_batches_keyed_by_node() {
         ),
         ("pm", "task", "open", true, 0)
     );
+    let epochs: Vec<u64> = (0..nodes.num_rows())
+        .map(|i| nodes.column(5).as_primitive::<UInt64Type>().value(i))
+        .collect();
+    assert_eq!(epochs, vec![40, 41, 42], "each node's row epoch");
+    assert_names(&edges, &["edge_id", "src", "dst", "kind", "aux", "kind_id"]);
     assert_eq!(
         (
             edges.column(0).as_primitive::<UInt64Type>().value(0),
             edges.column(3).as_string::<i32>().value(0),
-            edges.column(4).as_primitive::<UInt32Type>().value(0)
+            edges.column(4).as_primitive::<UInt32Type>().value(0),
+            edges.column(5).as_primitive::<UInt8Type>().value(0)
         ),
-        (5, "INHIBIT", 9)
+        (5, "INHIBIT", 9, 5),
+        "the kind's name and the registry's own number"
     );
-    let scalars_schema = scalars.schema();
-    let names: Vec<&str> = scalars_schema
-        .fields()
-        .iter()
-        .map(|f| f.name().as_str())
-        .collect();
-    assert_eq!(
-        names,
-        vec!["node_id", "amount", "title"],
-        "attribute-key order"
-    );
-    let title = scalars.column(2).as_string::<i32>();
+    assert_names(&scalars, &["node_id", "amount", "log", "title"]);
+    let title = scalars.column(3).as_string::<i32>();
     let amount = scalars.column(1).as_primitive::<Int64Type>();
     assert_eq!(
         (
@@ -397,11 +442,80 @@ fn a_snapshot_is_three_batches_keyed_by_node() {
             amount.value(0),
             title.value(2),
             amount.is_null(2),
+            scalars.column(2).is_null(0),
             scalars.num_rows()
         ),
-        ("first", 1, "third", true, 3),
-        "one row per node of the nodes batch, null where there is no cell"
+        ("first", 1, "third", true, true, 3),
+        "one row per node of the nodes batch, null where there is no cell — node 0's `log` holds cells, none at k = 0"
     );
+    // The long form: one row per cell of the scalars batch, in its row
+    // order — node 0's amount, node 0's title, node 2's title.
+    assert_names(&cell_lsns, &["node_id", "attr", "lsn"]);
+    let long: Vec<(u32, &str, u64)> = (0..cell_lsns.num_rows())
+        .map(|i| {
+            (
+                cell_lsns.column(0).as_primitive::<UInt32Type>().value(i),
+                cell_lsns.column(1).as_string::<i32>().value(i),
+                cell_lsns.column(2).as_primitive::<UInt64Type>().value(i),
+            )
+        })
+        .collect();
+    assert_eq!(
+        long,
+        vec![(0, "amount", 10), (0, "title", 11), (2, "title", 12)]
+    );
+    // Every vector a node holds cells of — node 1's has none at k = 0 and
+    // is listed all the same — by node, then by attribute.
+    assert_names(
+        &vector_spans,
+        &["node_id", "attr", "count", "first_k", "last_k"],
+    );
+    let spans: Vec<(u32, &str, u64, u64, u64)> = (0..vector_spans.num_rows())
+        .map(|i| {
+            (
+                vector_spans.column(0).as_primitive::<UInt32Type>().value(i),
+                vector_spans.column(1).as_string::<i32>().value(i),
+                vector_spans.column(2).as_primitive::<UInt64Type>().value(i),
+                vector_spans.column(3).as_primitive::<UInt64Type>().value(i),
+                vector_spans.column(4).as_primitive::<UInt64Type>().value(i),
+            )
+        })
+        .collect();
+    assert_eq!(spans, vec![(0, "log", 1, 7, 7), (1, "log", 3, 0, 4)]);
+}
+
+/// The batch's columns are named, in order, as `wanted`.
+fn assert_names(batch: &arrow::record_batch::RecordBatch, wanted: &[&str]) {
+    let schema = batch.schema();
+    let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(names, wanted);
+}
+
+/// A column cursor's page carries the LSN that wrote each cell, after the
+/// attribute's column (SPEC-02 §12.55, DEC-45).
+#[test]
+fn a_column_page_carries_the_lsn_that_wrote_each_cell() {
+    let page = Batch {
+        schema: ColumnSchema {
+            attr: key("n"),
+            value_type: "i64".into(),
+            vector: false,
+            cell: CellType::Scalar(ScalarType::I64),
+        },
+        rows: vec![
+            cell_row(1, 1, 0, Value::I64(7)),
+            cell_row(1, 1, 1, Value::I64(8)),
+        ],
+        remaining: false,
+    };
+    let batch = column_batch(&page).expect("the batch");
+    assert_names(&batch, &["node_id", "k", "n", "lsn"]);
+    assert!(
+        !batch.schema().field(3).is_nullable(),
+        "a cell always has its LSN"
+    );
+    let lsns = batch.column(3).as_primitive::<UInt64Type>();
+    assert_eq!((lsns.value(0), lsns.value(1)), (7, 7));
 }
 
 /// A `DATA_ARROW` frame is a length-prefixed TLV header and length-prefixed
@@ -939,6 +1053,19 @@ fn edge_kinds_are_the_registrys_own_bytes() {
         "a kind outside the registry is refused"
     );
     odd.edges[0].kind = 4;
-    let [_, edges, _] = snapshot_batches(&odd).expect("the batches");
+    odd.vectors.insert(
+        (0, lattice_core::ids::AttrId(99)),
+        VectorSpan {
+            count: 1,
+            first_k: 0,
+            last_k: 0,
+        },
+    );
+    assert!(
+        snapshot_batches(&odd).is_err(),
+        "a vector of an attribute the view does not name is refused"
+    );
+    odd.vectors.clear();
+    let [_, edges, ..] = snapshot_batches(&odd).expect("the batches");
     assert_eq!(edges.column(3).as_string::<i32>().value(0), "GUARD");
 }

@@ -1,5 +1,6 @@
 use super::*;
 use arrow::array::types::{Float64Type, Int64Type, UInt32Type, UInt64Type};
+use arrow::array::types::UInt8Type;
 use arrow::array::{Array, AsArray};
 use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
@@ -373,13 +374,15 @@ type VectorFacts = (
 type NodeRow = (u32, String, Option<String>, Option<u32>, Option<String>);
 
 /// One node as every distance tells it.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NodeFacts {
     node: u32,
     graph: Option<String>,
     type_key: Option<String>,
     state: Option<String>,
     parent: Option<u32>,
+    /// The node's row epoch (SPEC-02 §12.55, DEC-45): a COMMIT LSN.
+    epoch: u64,
     scalars: Vec<(String, Value)>,
     /// `(attr, count, first_k, last_k, head, tail)`.
     vectors: Vec<VectorFacts>,
@@ -393,6 +396,7 @@ impl From<NodeRead> for NodeFacts {
             type_key: read.type_key,
             state: read.state,
             parent: read.parent,
+            epoch: read.epoch,
             scalars: read.scalars,
             vectors: read
                 .vectors
@@ -410,6 +414,7 @@ fn node_view(view: &NodeView) -> NodeFacts {
         type_key: view.node.type_key.as_ref().map(|k| k.to_string()),
         state: view.node.state_key.as_ref().map(|k| k.to_string()),
         parent: view.node.parent,
+        epoch: view.node.epoch,
         scalars: view
             .scalars
             .iter()
@@ -440,8 +445,19 @@ pub struct SnapshotFacts {
     nodes: Vec<NodeRow>,
     /// `(edge, src, dst, kind, aux)`.
     edges: Vec<(u64, u32, u32, String, u32)>,
+    /// `(edge, kind_id)`: the registry's own number of each edge's kind
+    /// (SPEC-02 §12.55, DEC-45).
+    edge_kinds: Vec<(u64, u8)>,
     /// `(node, attr, value)`: the cells at `k = 0`, sorted.
     scalars: Vec<(u32, String, String)>,
+    /// `(node, attr, lsn)`: the LSN that wrote each scalar cell — COMMIT
+    /// LSNs, sorted (DEC-45).
+    cell_lsns: Vec<(u32, String, u64)>,
+    /// `(node, attr)`: each node's row epoch — a COMMIT LSN (DEC-45).
+    node_epochs: Vec<(u32, u64)>,
+    /// `(node, attr, count, first_k, last_k)`: every vector a node holds
+    /// cells of, sorted (DEC-45).
+    vector_spans: Vec<(u32, String, u64, u64, u64)>,
 }
 
 /// What the distances read back.
@@ -452,13 +468,24 @@ pub struct Facts {
 }
 
 impl Facts {
-    /// The same node and the same graph — the epoch aside, which is a
-    /// COMMIT LSN: a running Host's counts its own time units.
+    fn node_alike(&self, other: &Facts) -> bool {
+        let (mut mine, mut theirs) = (self.node.clone(), other.node.clone());
+        mine.epoch = 0;
+        theirs.epoch = 0;
+        mine == theirs
+    }
+
+    /// The same node and the same graph — the epochs aside, which are
+    /// COMMIT LSNs: a running Host's counts its own time units, and so
+    /// does every LSN the 1.1 fields carry (a node's row epoch, the LSN
+    /// that wrote a cell).
     pub fn same_state(&self, other: &Facts) -> bool {
-        self.node == other.node
+        self.node_alike(other)
             && self.snapshot.nodes == other.snapshot.nodes
             && self.snapshot.edges == other.snapshot.edges
+            && self.snapshot.edge_kinds == other.snapshot.edge_kinds
             && self.snapshot.scalars == other.snapshot.scalars
+            && self.snapshot.vector_spans == other.snapshot.vector_spans
     }
 }
 
@@ -485,6 +512,35 @@ fn view_facts(view: &GraphView) -> SnapshotFacts {
         })
         .collect();
     scalars.sort();
+    let mut cell_lsns: Vec<(u32, String, u64)> = view
+        .scalars
+        .iter()
+        .map(|cell| {
+            (
+                cell.node,
+                view.attributes[&cell.attr].0.to_string(),
+                cell.lsn,
+            )
+        })
+        .collect();
+    cell_lsns.sort();
+    let mut node_epochs: Vec<(u32, u64)> =
+        view.nodes.iter().map(|node| (node.node, node.epoch)).collect();
+    node_epochs.sort();
+    let mut vector_spans: Vec<(u32, String, u64, u64, u64)> = view
+        .vectors
+        .iter()
+        .map(|((node, attr), span)| {
+            (
+                *node,
+                view.attributes[attr].0.to_string(),
+                span.count,
+                span.first_k,
+                span.last_k,
+            )
+        })
+        .collect();
+    vector_spans.sort();
     SnapshotFacts {
         epoch: view.epoch,
         nodes: view
@@ -515,7 +571,11 @@ fn view_facts(view: &GraphView) -> SnapshotFacts {
                 )
             })
             .collect(),
+        edge_kinds: view.edges.iter().map(|e| (e.edge_id, e.kind)).collect(),
         scalars,
+        cell_lsns,
+        node_epochs,
+        vector_spans,
     }
 }
 
@@ -536,6 +596,57 @@ fn snapshot_facts(snapshot: &Snapshot) -> SnapshotFacts {
         })
     };
     let (nodes, edges, scalars) = (&snapshot.nodes, &snapshot.edges, &snapshot.scalars);
+    // The 1.1 fields (DEC-45): each node's row epoch, the kind's number,
+    // the LSN that wrote each scalar cell, every vector's span.
+    let mut node_epochs: Vec<(u32, u64)> = (0..nodes.num_rows())
+        .map(|row| (u32_at(nodes, 0, row), {
+            let schema = nodes.schema();
+            let column = schema
+                .fields()
+                .iter()
+                .position(|field| field.name() == "epoch")
+                .expect("the nodes batch carries `epoch`");
+            nodes.column(column).as_primitive::<UInt64Type>().value(row)
+        }))
+        .collect();
+    node_epochs.sort();
+    let mut edge_kinds: Vec<(u64, u8)> = (0..edges.num_rows())
+        .map(|row| {
+            (
+                edges.column(0).as_primitive::<UInt64Type>().value(row),
+                edges
+                    .column_by_name("kind_id")
+                    .expect("the edges batch carries `kind_id`")
+                    .as_primitive::<UInt8Type>()
+                    .value(row),
+            )
+        })
+        .collect();
+    edge_kinds.sort();
+    let cell_lsns = &snapshot.cell_lsns;
+    let mut cell_lsns: Vec<(u32, String, u64)> = (0..cell_lsns.num_rows())
+        .map(|row| {
+            (
+                u32_at(cell_lsns, 0, row),
+                text_at(cell_lsns, 1, row).expect("an attribute"),
+                cell_lsns.column(2).as_primitive::<UInt64Type>().value(row),
+            )
+        })
+        .collect();
+    cell_lsns.sort();
+    let vector_spans = &snapshot.vector_spans;
+    let mut vector_spans: Vec<(u32, String, u64, u64, u64)> = (0..vector_spans.num_rows())
+        .map(|row| {
+            (
+                u32_at(vector_spans, 0, row),
+                text_at(vector_spans, 1, row).expect("an attribute"),
+                vector_spans.column(2).as_primitive::<UInt64Type>().value(row),
+                vector_spans.column(3).as_primitive::<UInt64Type>().value(row),
+                vector_spans.column(4).as_primitive::<UInt64Type>().value(row),
+            )
+        })
+        .collect();
+    vector_spans.sort();
     let mut cells = Vec::new();
     for row in 0..scalars.num_rows() {
         for column in 1..scalars.num_columns() {
@@ -577,7 +688,11 @@ fn snapshot_facts(snapshot: &Snapshot) -> SnapshotFacts {
                 )
             })
             .collect(),
+        edge_kinds,
         scalars: cells,
+        cell_lsns,
+        node_epochs,
+        vector_spans,
     }
 }
 

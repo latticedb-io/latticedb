@@ -3444,9 +3444,9 @@ fn read_frame_of(
     };
     let frame = match reply {
         ReadReply::Snapshot(view) => {
-            let [nodes, edges, scalars] =
+            let [nodes, edges, scalars, cell_lsns, vector_spans] =
                 arrow::snapshot_batches(view).map_err(|e| payload_fault("SNAPSHOT", e))?;
-            let streams = [nodes, edges, scalars]
+            let streams = [nodes, edges, scalars, cell_lsns, vector_spans]
                 .into_iter()
                 .map(|batch| arrow::stream(&batch))
                 .collect::<Result<Vec<_>, _>>()

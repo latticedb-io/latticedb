@@ -46,6 +46,19 @@ and, where a contract decision is involved, its DEC.
   frames are assigned (DEC-44) and refused by name until the Host's arms
   exist.
 
+- **The read plane carries what the tool prints (T-515, DEC-45 (3)–(6) —
+  SPEC-02 §12.55).** A snapshot's `DATA_ARROW` frame carries five streams
+  from protocol 1.1 — nodes (each with its row `epoch`), edges (each with
+  the registry's `kind_id`), scalars, then the long `cell_lsns` (the LSN
+  that wrote each scalar cell) and `vector_spans` (every vector a node
+  holds cells of, with how many and on which keys). A column cursor's page
+  carries `lsn` after the attribute's column; a key-aligned page carries
+  `<attr>.lsn` after each selected attribute, null where the attribute is
+  absent. NODE_READ carries the node's `epoch`. `lattice-client` reads all
+  of it typed. This is the minor version DEC-13 left room for ("LSN is not
+  a wire column in v1 …; a minor version may add it"); a reader that
+  insists on three streams is a reader of 1.0.
+
 - **T-514: the client library, `lattice-client` — the client half of the wire.**
   `lattice_client::open` takes a connection string, credentials (the socket's
   peer, a password by SCRAM-SHA-256, or a certificate) and an options value,

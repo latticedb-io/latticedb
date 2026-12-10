@@ -663,6 +663,8 @@ pub fn node_read_payload(view: &NodeView) -> Result<Vec<u8>, CommandError> {
     if let Some(parent) = view.node.parent {
         t.put_u64(node_tags::PARENT, u64::from(parent));
     }
+    // The node's row epoch (SPEC-02 §12.55, DEC-45).
+    t.put_u64(node_tags::EPOCH, view.node.epoch);
     let mut scalars = Vec::new();
     for (attr, value) in &view.scalars {
         let mut one = TlvMap::new();
@@ -1344,6 +1346,11 @@ mod tests {
         assert_eq!(t.get_str(read_tags::TYPE_KEY), Some("task"));
         assert_eq!(t.get_str(read_tags::STATE), Some("open"));
         assert_eq!(t.get_u64(node_tags::PARENT), Some(2));
+        assert_eq!(
+            t.get_u64(node_tags::EPOCH),
+            Some(3),
+            "the node's row epoch (SPEC-02 §12.55, DEC-45)"
+        );
         let scalars = list(&t, node_tags::SCALARS, "scalars").expect("the scalars");
         assert_eq!(scalars.len(), 3);
         assert_eq!(scalars[0].get_str(read_tags::ATTR), Some("title"));

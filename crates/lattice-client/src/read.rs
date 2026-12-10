@@ -41,14 +41,18 @@ pub enum Answer {
     Node(NodeRead),
 }
 
-/// SNAPSHOT's answer: the epoch the read saw — the COMMIT LSN — and the
-/// three batches, nodes, edges and scalars, as §12.32 (f) shapes them.
+/// SNAPSHOT's answer: the epoch the read saw — the COMMIT LSN — and five
+/// batches, as §12.32 (e) and §12.55 shape them: nodes, edges, scalars,
+/// then the long `cell_lsns` (the LSN that wrote each scalar cell) and
+/// `vector_spans` (every vector a node holds cells of).
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub epoch: u64,
     pub nodes: RecordBatch,
     pub edges: RecordBatch,
     pub scalars: RecordBatch,
+    pub cell_lsns: RecordBatch,
+    pub vector_spans: RecordBatch,
 }
 
 /// NODE_READ's answer (§12.32 d): the node's row, its scalars at `k = 0`,
@@ -60,6 +64,8 @@ pub struct NodeRead {
     pub type_key: Option<String>,
     pub state: Option<String>,
     pub parent: Option<u32>,
+    /// The node's row epoch (SPEC-02 §12.55, DEC-45).
+    pub epoch: u64,
     /// `(attr, value)`, attribute-ascending.
     pub scalars: Vec<(String, Value)>,
     pub vectors: Vec<Vector>,
@@ -229,35 +235,43 @@ impl Read {
 }
 
 impl Snapshot {
-    /// A snapshot from its `DATA_ARROW` frame: three streams — nodes,
-    /// edges, scalars — of one batch each, and the epoch the read saw.
+    /// A snapshot from its `DATA_ARROW` frame: five streams of one batch
+    /// each — nodes, edges, scalars, `cell_lsns`, `vector_spans` — and the
+    /// epoch the read saw. Three streams is the minor before them (1.0): a
+    /// client of 1.1 never meets one, and never reads a guess.
     pub fn of(frame: &Frame) -> Result<Self, ClientError> {
         let (header, streams) = arrow_of(frame)?;
-        let mut streams = streams.into_iter();
-        let shaped = |stream: &Vec<RecordBatch>| stream.len() == 1;
-        match (streams.next(), streams.next(), streams.next()) {
-            (Some(mut nodes), Some(mut edges), Some(mut scalars))
-                if shaped(&nodes) && shaped(&edges) && shaped(&scalars) =>
-            {
-                let epoch = header
-                    .get_u64(at::EPOCH)
-                    .ok_or_else(|| missing("SNAPSHOT", "epoch"))?;
-                match (nodes.pop(), edges.pop(), scalars.pop()) {
-                    (Some(nodes), Some(edges), Some(scalars)) => Ok(Self {
-                        epoch,
-                        nodes,
-                        edges,
-                        scalars,
-                    }),
-                    _ => Err(malformed("SNAPSHOT", SNAPSHOT_SHAPE)),
-                }
+        if streams.len() != 5 || streams.iter().any(|stream| stream.len() != 1) {
+            return Err(malformed("SNAPSHOT", SNAPSHOT_SHAPE));
+        }
+        let epoch = header
+            .get_u64(at::EPOCH)
+            .ok_or_else(|| missing("SNAPSHOT", "epoch"))?;
+        let mut batches = streams.into_iter().flatten();
+        match (
+            batches.next(),
+            batches.next(),
+            batches.next(),
+            batches.next(),
+            batches.next(),
+        ) {
+            (Some(nodes), Some(edges), Some(scalars), Some(cell_lsns), Some(vector_spans)) => {
+                Ok(Self {
+                    epoch,
+                    nodes,
+                    edges,
+                    scalars,
+                    cell_lsns,
+                    vector_spans,
+                })
             }
             _ => Err(malformed("SNAPSHOT", SNAPSHOT_SHAPE)),
         }
     }
 }
 
-const SNAPSHOT_SHAPE: &str = "three streams of one batch each — nodes, edges, scalars";
+const SNAPSHOT_SHAPE: &str =
+    "five streams of one batch each — nodes, edges, scalars, cell_lsns, vector_spans";
 
 impl NodeRead {
     /// A node's detail from NODE_READ's ACK.
@@ -277,6 +291,9 @@ impl NodeRead {
             .get_u64(rt::NODE)
             .and_then(|node| u32::try_from(node).ok())
             .ok_or_else(|| missing(FRAME, "node"))?;
+        let epoch = t
+            .get_u64(nt::EPOCH)
+            .ok_or_else(|| missing(FRAME, "epoch"))?;
         let mut scalars = Vec::new();
         for one in entries(FRAME, t, nt::SCALARS, "the scalars")? {
             let attr = one
@@ -314,6 +331,7 @@ impl NodeRead {
         }
         Ok(Self {
             node,
+            epoch,
             graph: text_of(FRAME, t, rt::GRAPH, "graph")?,
             type_key: text_of(FRAME, t, rt::TYPE_KEY, "type_key")?,
             state: text_of(FRAME, t, rt::STATE, "state")?,
@@ -443,6 +461,7 @@ mod tests {
         ack.put_str(rt::TYPE_KEY, "task");
         ack.put_str(rt::STATE, "open");
         ack.put_u64(nt::PARENT, 1);
+        ack.put_u64(nt::EPOCH, 12);
         ack.put(nt::SCALARS, encode_list(&[scalar]));
         ack.put(nt::VECTORS, encode_list(&[vector]));
         let mut session = answered(vec![Frame::new(FrameType::Ack, ack.encode())]);
@@ -456,6 +475,7 @@ mod tests {
                 type_key: Some("task".into()),
                 state: Some("open".into()),
                 parent: Some(1),
+                epoch: 12,
                 scalars: vec![("title".into(), Value::str("one").expect("a value"))],
                 vectors: vec![Vector {
                     attr: "log".into(),
@@ -488,9 +508,10 @@ mod tests {
     }
 
     /// A snapshot's scope is one of three, never two; `at_epoch` is said
-    /// or absent; the answer carries the epoch and the three batches.
+    /// or absent; the answer carries the epoch and the five batches (SPEC-02
+    /// §12.55, DEC-45) — the three of §12.32, then the two long ones.
     #[test]
-    fn a_snapshot_is_scoped_and_its_answer_carries_the_epoch_and_three_batches() {
+    fn a_snapshot_is_scoped_and_its_answer_carries_the_epoch_and_five_batches() {
         let mut header = TlvMap::new();
         header.request_id(1);
         header.put_u64(at::EPOCH, 77);
@@ -500,6 +521,8 @@ mod tests {
                 batch("node_id", vec![1, 2]),
                 batch("edge_id", vec![5]),
                 batch("node_id", vec![1]),
+                batch("lsn", vec![1, 1, 2]),
+                batch("count", vec![2]),
             ],
         )];
         let mut session = answered(frames);
@@ -508,6 +531,8 @@ mod tests {
         assert_eq!(snapshot.nodes.num_rows(), 2);
         assert_eq!(snapshot.edges.num_rows(), 1);
         assert_eq!(snapshot.scalars.num_rows(), 1);
+        assert_eq!(snapshot.cell_lsns.num_rows(), 3, "one per scalar cell");
+        assert_eq!(snapshot.vector_spans.num_rows(), 1, "one per vector");
         let sent = sent_payload(&mut session);
         assert_eq!(sent.keys(), vec![c::REQUEST_ID], "every node, as of now");
 
@@ -530,8 +555,9 @@ mod tests {
         }
     }
 
-    /// A refusal is the error, by code; a detail without its node, or a
-    /// snapshot not in three streams, is a malformed frame — never a guess.
+    /// A refusal is the error, by code; a detail without its node or its
+    /// epoch, or a snapshot not in five streams of one batch, is a malformed
+    /// frame — never a guess.
     #[test]
     fn a_refusal_is_the_error_and_a_malformed_answer_is_never_guessed() {
         let mut error = TlvMap::new();
@@ -557,6 +583,24 @@ mod tests {
             "{detail}"
         );
 
+        // A node without its row epoch: a host of the minor before it — never
+        // read as epoch 0.
+        let mut undated = TlvMap::new();
+        undated.request_id(1);
+        undated.put_u64(rt::NODE, 9);
+        let mut session = answered(vec![Frame::new(FrameType::Ack, undated.encode())]);
+        let detail = Read::node(&mut session, 9).expect_err("no epoch in the answer");
+        assert!(
+            matches!(
+                detail,
+                ClientError::Field {
+                    frame: "NODE_READ",
+                    field: "epoch"
+                }
+            ),
+            "{detail}"
+        );
+
         let mut header = TlvMap::new();
         header.request_id(1);
         header.put_u64(at::EPOCH, 1);
@@ -568,7 +612,44 @@ mod tests {
         let detail = Read::snapshot(&mut session, Scope::All, None).expect_err("two streams");
         assert!(matches!(detail, ClientError::Frame(_)), "{detail}");
 
-        // Three streams, one of them of two batches: not a snapshot's shape.
+        // Three streams of one batch: the minor before the long ones — not
+        // this client's shape.
+        let mut header = TlvMap::new();
+        header.request_id(1);
+        header.put_u64(at::EPOCH, 1);
+        let old = data_arrow(
+            header,
+            &[
+                batch("node_id", vec![1]),
+                batch("edge_id", vec![5]),
+                batch("node_id", vec![1]),
+            ],
+        );
+        let mut session = answered(vec![old]);
+        let detail = Read::snapshot(&mut session, Scope::All, None).expect_err("three streams");
+        assert!(matches!(detail, ClientError::Frame(_)), "{detail}");
+
+        // Six streams: one more than a snapshot carries — not read, the sixth
+        // never guessed at.
+        let mut header = TlvMap::new();
+        header.request_id(1);
+        header.put_u64(at::EPOCH, 1);
+        let six = data_arrow(
+            header,
+            &[
+                batch("node_id", vec![1]),
+                batch("edge_id", vec![5]),
+                batch("node_id", vec![1]),
+                batch("lsn", vec![1]),
+                batch("count", vec![1]),
+                batch("more", vec![1]),
+            ],
+        );
+        let mut session = answered(vec![six]);
+        let detail = Read::snapshot(&mut session, Scope::All, None).expect_err("six streams");
+        assert!(matches!(detail, ClientError::Frame(_)), "{detail}");
+
+        // Five streams, one of them of two batches: not a snapshot's shape.
         let node = batch("node_id", vec![1, 2]);
         let mut header = TlvMap::new();
         header.request_id(1);
@@ -578,6 +659,8 @@ mod tests {
             vec![
                 stream_of(std::slice::from_ref(&node)),
                 stream_of(&[batch("edge_id", vec![5]), batch("edge_id", vec![6])]),
+                stream_of(std::slice::from_ref(&node)),
+                stream_of(&[batch("lsn", vec![1])]),
                 stream_of(&[node]),
             ],
         );
@@ -594,6 +677,8 @@ mod tests {
                 batch("node_id", vec![1]),
                 batch("edge_id", Vec::new()),
                 batch("node_id", vec![1]),
+                batch("lsn", vec![1]),
+                batch("count", vec![1]),
             ],
         );
         let mut session = answered(vec![undated]);
@@ -629,6 +714,7 @@ mod tests {
         let mut detail = TlvMap::new();
         detail.request_id(1);
         detail.put_u64(rt::NODE, 4);
+        detail.put_u64(nt::EPOCH, 1);
         let vector = tlv(&[(rt::ATTR, b"log".to_vec())]);
         detail.put(nt::VECTORS, encode_list(&[vector]));
         let mut session = answered(vec![Frame::new(FrameType::Ack, detail.encode())]);

@@ -103,12 +103,16 @@ fn append_cells(s: &mut Session, node: u32, attr: &str, from: u64, count: u64, p
     }
 }
 
-/// A snapshot's three batches: one record batch a stream — nodes, edges,
-/// scalars.
+/// A snapshot's five batches (SPEC-02 §12.55, DEC-45): one record batch a
+/// stream — nodes, edges, scalars, `cell_lsns`, `vector_spans`.
 type Batch = arrow::record_batch::RecordBatch;
 
 fn flat(streams: Vec<Vec<Batch>>) -> Vec<Batch> {
-    assert_eq!(streams.len(), 3, "nodes, edges, scalars");
+    assert_eq!(
+        streams.len(),
+        5,
+        "nodes, edges, scalars, cell_lsns, vector_spans"
+    );
     streams
         .into_iter()
         .map(|mut stream| {
@@ -427,6 +431,7 @@ fn wpt_8_3_a_column_pages_without_dup_or_loss_and_one_schema() {
         "the window is what was configured"
     );
     let mut keys = Vec::new();
+    let mut lsns = Vec::new();
     let mut frames = Vec::new();
     let mut fetches = 0;
     let mut waiting = true;
@@ -457,9 +462,13 @@ fn wpt_8_3_a_column_pages_without_dup_or_loss_and_one_schema() {
                 vec![
                     "node_id:UInt32".to_string(),
                     "k:UInt64".to_string(),
-                    "log:Int64".to_string()
-                ]
+                    "log:Int64".to_string(),
+                    "lsn:UInt64".to_string()
+                ],
+                "the LSN that wrote each cell rides after it (SPEC-02 §12.55)"
             );
+            let page_lsns = batch.column(3).as_primitive::<UInt64Type>();
+            lsns.extend((0..batch.num_rows()).map(|i| page_lsns.value(i)));
             keys.extend(page_keys);
             frames.push(batch.schema());
         }
@@ -467,6 +476,21 @@ fn wpt_8_3_a_column_pages_without_dup_or_loss_and_one_schema() {
         assert!(fetches <= 4, "5 000 rows a window: the column is 20 000");
     }
     assert_eq!(fetches, 4, "four windows read the column");
+    // The LSN that wrote each cell (DEC-45): one command wrote each run of
+    // 500 cells — one unit, one LSN — and each later command a later LSN.
+    assert_eq!(lsns.len(), 20_000, "one LSN a cell");
+    let runs: Vec<u64> = (0..40).map(|run| lsns[run * 500]).collect();
+    assert!(
+        runs.windows(2).all(|pair| pair[0] < pair[1]),
+        "a later command is a later LSN: {runs:?}"
+    );
+    assert!(
+        lsns.iter()
+            .enumerate()
+            .all(|(i, lsn)| *lsn == runs[i / 500]),
+        "one LSN a run of 500"
+    );
+    assert!(runs[0] > 0, "a committed unit's LSN");
     let expected: Vec<(u32, u64)> = (0..20_000u64).map(|k| (nodes[0], k)).collect();
     assert_eq!(keys, expected, "every cell once, in order");
     assert!(
@@ -671,6 +695,10 @@ fn node_read_answers_inline_with_every_kind_and_vector_previews() {
     assert_eq!(t.get_str(0x006A), Some("task"));
     assert_eq!(t.get_str(0x0069), Some("open"));
     assert_eq!(t.get_u64(0x00BB), Some(u64::from(project)), "the parent");
+    let wire_epoch = t
+        .get_u64(0x00BC)
+        .expect("the node's row epoch (SPEC-02 §12.55, DEC-45)");
+    assert!(wire_epoch > 0, "a committed unit's LSN");
     let scalars = entries_of(&t, N_SCALARS);
     let got: std::collections::BTreeMap<String, Value> = scalars
         .iter()
@@ -719,7 +747,18 @@ fn node_read_answers_inline_with_every_kind_and_vector_previews() {
     assert_eq!(code, codes::INVALID_KEY);
     assert!(hint.contains("node"), "{hint}");
     s.bye();
-    handle.shutdown().expect("kernel back");
+    let mut kernel = handle.shutdown().expect("kernel back");
+    let ReadReply::Node(view) = kernel
+        .read(0, &ReadOp::NodeRead { node: NodeId(task) })
+        .expect("the node")
+    else {
+        panic!("NODE_READ answers a node's view")
+    };
+    assert_eq!(
+        wire_epoch, view.node.epoch,
+        "the epoch the wire carried is the kernel's own"
+    );
+    assert!(view.node.epoch <= kernel.last_lsn());
 }
 
 /// The cursor kernels (§12.14) fold over the wire with the Arrow type the
@@ -920,8 +959,8 @@ fn cursor_kernels_filters_and_the_key_aligned_cursor_cross() {
         .collect();
     assert_eq!(
         names,
-        vec!["node_id", "k", "log", "reading"],
-        "the caller's column order"
+        vec!["node_id", "k", "log", "log.lsn", "reading", "reading.lsn"],
+        "the caller's column order, each attribute's lsn after it (SPEC-02 §12.55)"
     );
     assert_eq!(
         schema.metadata().get("latticedb.kind").map(String::as_str),
@@ -935,11 +974,14 @@ fn cursor_kernels_filters_and_the_key_aligned_cursor_cross() {
         Some("ordinal")
     );
     let mut aligned = Vec::new();
+    let mut lsns = Vec::new();
     for (_, batch) in &pages {
         let ns = batch.column(0).as_primitive::<UInt32Type>();
         let ks = batch.column(1).as_primitive::<UInt64Type>();
         let log = batch.column(2).as_primitive::<Int64Type>();
-        let reading = batch.column(3).as_primitive::<Float64Type>();
+        let log_lsn = batch.column(3).as_primitive::<UInt64Type>();
+        let reading = batch.column(4).as_primitive::<Float64Type>();
+        let reading_lsn = batch.column(5).as_primitive::<UInt64Type>();
         for i in 0..batch.num_rows() {
             aligned.push((
                 ns.value(i),
@@ -947,6 +989,25 @@ fn cursor_kernels_filters_and_the_key_aligned_cursor_cross() {
                 (!log.is_null(i)).then(|| log.value(i)),
                 (!reading.is_null(i)).then(|| reading.value(i)),
             ));
+            // An LSN exactly where a cell is, null exactly where none is.
+            for (cell, lsn, attr) in [
+                (log.is_null(i), log_lsn.is_null(i), "log"),
+                (reading.is_null(i), reading_lsn.is_null(i), "reading"),
+            ] {
+                assert_eq!(cell, lsn, "`{attr}` and its lsn are absent together");
+                if !lsn {
+                    lsns.push((
+                        attr,
+                        ns.value(i),
+                        ks.value(i),
+                        if attr == "log" {
+                            log_lsn.value(i)
+                        } else {
+                            reading_lsn.value(i)
+                        },
+                    ));
+                }
+            }
         }
     }
     assert_eq!(
@@ -974,7 +1035,209 @@ fn cursor_kernels_filters_and_the_key_aligned_cursor_cross() {
         "one ascending (node, k) sequence, absent = null"
     );
     s.bye();
-    handle.shutdown().expect("kernel back");
+    let mut kernel = handle.shutdown().expect("kernel back");
+    // Each cell's LSN is the kernel's own, cell for cell.
+    let cursor = match kernel.read(
+        0,
+        &ReadOp::SharedCursorOpen {
+            key_type: key("ordinal"),
+            attrs: Some(vec![key("log"), key("reading")]),
+            scope: lattice_tx::read::KeyScope::KeyType,
+            filter: lattice_tx::read::AlignedFilter {
+                k: None,
+                values: BTreeMap::new(),
+            },
+        },
+    ) {
+        Ok(ReadReply::Cursor(cursor)) => cursor,
+        other => panic!("the kernel's cursor: {other:?}"),
+    };
+    let mut wanted = Vec::new();
+    loop {
+        match kernel.read(
+            0,
+            &ReadOp::CursorFetch {
+                cursor,
+                budget: lattice_tx::read::Budget {
+                    rows: 1_000,
+                    bytes: 1 << 30,
+                },
+            },
+        ) {
+            Ok(ReadReply::AlignedBatch(page)) => {
+                for row in page.rows {
+                    for (index, cell) in row.cells.iter().enumerate() {
+                        if let Some(cell) = cell {
+                            wanted.push((
+                                if index == 0 { "log" } else { "reading" },
+                                row.node,
+                                row.k,
+                                cell.lsn,
+                            ));
+                        }
+                    }
+                }
+                if !page.remaining {
+                    break;
+                }
+            }
+            other => panic!("the kernel's page: {other:?}"),
+        }
+    }
+    assert_eq!(
+        lsns, wanted,
+        "the LSN that wrote each cell is the kernel's own"
+    );
+}
+
+/// SPEC-02 §12.55 (DEC-45): a snapshot's frame carries five streams. The
+/// two long ones say what the kernel's own view holds — `cell_lsns`: one
+/// row per scalar cell with the LSN that wrote it, in the scalars batch's
+/// row order; `vector_spans`: every vector a node holds cells of, with how
+/// many cells and on which keys, a vector with no cell at `k = 0` among
+/// them (T-521, F1). The nodes batch carries each node's row epoch, the
+/// edges batch the registry's number of the kind.
+#[test]
+fn a_snapshots_long_batches_say_what_the_kernel_holds() {
+    let fx = database("dec-45-snapshot");
+    let handle = start(&fx, Tune::default(), uds_peer_engine(), false);
+    let mut s = arrow_session(&fx, &Tune::default(), 1);
+    let project = node_of(&s.create("project", None));
+    assert_eq!(s.set_title(project, "P").frame_type, FrameType::Ack);
+    let first = node_of(&s.create("task", Some(project)));
+    let second = node_of(&s.create("task", Some(project)));
+    assert_eq!(s.set_title(second, "b").frame_type, FrameType::Ack);
+    // `first` holds cells of `log`, none at k = 0.
+    append_cells(&mut s, first, "log", 5, 3, 3);
+    append_cells(&mut s, second, "log", 0, 2, 2);
+
+    let (epoch, batches) = snapshot(&mut s);
+    assert_eq!(batches.len(), 5, "five streams, one batch each");
+    assert_eq!(batches[0].num_rows(), 3, "the project and its two tasks");
+    let edges_schema = batches[1].schema();
+    assert_eq!(
+        edges_schema.fields().len(),
+        6,
+        "the edges carry the kind's number too"
+    );
+    let cell_lsns: Vec<(u32, String, u64)> = (0..batches[3].num_rows())
+        .map(|i| {
+            (
+                batches[3].column(0).as_primitive::<UInt32Type>().value(i),
+                batches[3].column(1).as_string::<i32>().value(i).to_string(),
+                batches[3].column(2).as_primitive::<UInt64Type>().value(i),
+            )
+        })
+        .collect();
+    // The scalars batch's row order: the project, the first task (nothing
+    // at k = 0), the second — its attributes by key.
+    assert_eq!(
+        cell_lsns
+            .iter()
+            .map(|(node, attr, _)| (*node, attr.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(project, "title"), (second, "log"), (second, "title")]
+    );
+    // Each LSN is the unit that wrote its cell: the second task's title and
+    // its cells were written by different commands, so they carry different
+    // LSNs — and every one is a committed unit's.
+    let lsn_of = |node: u32, attr: &str| -> u64 {
+        cell_lsns
+            .iter()
+            .find(|(n, a, _)| *n == node && a == attr)
+            .expect("the cell")
+            .2
+    };
+    assert_ne!(
+        lsn_of(second, "log"),
+        lsn_of(second, "title"),
+        "different commands, different units"
+    );
+    assert!(
+        cell_lsns
+            .iter()
+            .all(|(_, _, lsn)| *lsn > 0 && *lsn <= epoch),
+        "{cell_lsns:?}"
+    );
+    let spans: Vec<(u32, String, u64, u64, u64)> = (0..batches[4].num_rows())
+        .map(|i| {
+            (
+                batches[4].column(0).as_primitive::<UInt32Type>().value(i),
+                batches[4].column(1).as_string::<i32>().value(i).to_string(),
+                batches[4].column(2).as_primitive::<UInt64Type>().value(i),
+                batches[4].column(3).as_primitive::<UInt64Type>().value(i),
+                batches[4].column(4).as_primitive::<UInt64Type>().value(i),
+            )
+        })
+        .collect();
+    assert_eq!(
+        spans,
+        vec![
+            (first, "log".to_string(), 3, 5, 7),
+            (second, "log".to_string(), 2, 0, 1)
+        ],
+        "every vector a node holds cells of, by node then by attribute"
+    );
+    let epochs: Vec<u64> = (0..batches[0].num_rows())
+        .map(|i| batches[0].column(5).as_primitive::<UInt64Type>().value(i))
+        .collect();
+    assert!(epochs.iter().all(|e| *e > 0 && *e <= epoch), "{epochs:?}");
+    s.bye();
+
+    // The kernel's own view at that epoch: every scalar cell once with its
+    // LSN, every vector once with its span, each node's row epoch.
+    let mut kernel = handle.shutdown().expect("kernel back");
+    let ReadReply::Snapshot(view) = kernel
+        .read_as(
+            0,
+            &subject(),
+            &ReadOp::Snapshot {
+                graph: None,
+                subtree: None,
+                at_epoch: Some(epoch),
+            },
+        )
+        .expect("the view at the epoch")
+    else {
+        panic!("SNAPSHOT answers a view")
+    };
+    let mut wanted: Vec<(u32, String, u64)> = view
+        .scalars
+        .iter()
+        .map(|cell| {
+            (
+                cell.node,
+                view.attributes[&cell.attr].0.as_str().to_string(),
+                cell.lsn,
+            )
+        })
+        .collect();
+    wanted.sort();
+    let mut got = cell_lsns.clone();
+    got.sort();
+    assert_eq!(got, wanted, "cell for cell, the LSN that wrote it");
+    let mut wanted: Vec<(u32, String, u64, u64, u64)> = view
+        .vectors
+        .iter()
+        .map(|((node, attr), span)| {
+            (
+                *node,
+                view.attributes[attr].0.as_str().to_string(),
+                span.count,
+                span.first_k,
+                span.last_k,
+            )
+        })
+        .collect();
+    wanted.sort();
+    assert_eq!(spans, wanted, "vector for vector, its span");
+    let wanted: Vec<u64> = view.nodes.iter().map(|node| node.epoch).collect();
+    assert_eq!(epochs, wanted, "each node's row epoch is the kernel's own");
+    assert_eq!(
+        &lattice_wire::arrow::snapshot_batches(&view).expect("batches")[..],
+        &batches[..],
+        "the frame is exactly the state of that epoch, five batches of it"
+    );
 }
 
 // -- SCHEMA_READ -----------------------------------------------------------------

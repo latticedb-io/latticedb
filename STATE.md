@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-10 (T-515 in progress, step 2; T-514, T-525 and T-526 in review; SQ-82 and ED-90 open for the owner) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-10 (T-515 in progress: steps 1–3 done, the tool-parity test next; T-514, T-525 and T-526 in review; SQ-82 and ED-90 open for the owner) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -77,11 +77,17 @@
   `latticedb::operator_block` 9, `host_serve` 1, `kernel_authz` 16, the
   clock, the client. **883 green ×3; 66/66 mutants**
   (`tools/mutation/mutants_t515b.py`).
-  **Still open in T-515:** the Arrow additions and NODE_READ's `epoch`
-  (DEC-45 (3)–(6)) — `lattice_wire::arrow` (`column_batch`,
-  `aligned_batch`, `snapshot_batches` → five streams), the client's
-  `read.rs`; the embedded tool's JSON against the wire, field for field
-  (`cli/tests/`); their mutants; the lifecycle verbs' Host arms (ED-52).
+  **Step 3 (`t515c-arrow-additions`) is whole:** the Arrow additions and
+  NODE_READ's `epoch` (DEC-45 (3)–(6)) — `lattice_wire::arrow`
+  (`column_batch` + `lsn`; `aligned_batch` + `<attr>.lsn`; nodes +
+  `epoch`; edges + `kind_id`; `snapshot_batches` → five streams:
+  `cell_lsns`, `vector_spans`), the client's `read.rs` (five streams, the
+  epoch typed); WPT-1.1's facts carry the new fields at every distance.
+  **885 green ×3; 18/18 mutants** (`mutants_t515c.py`).
+  **Still open in T-515:** the embedded tool's JSON against the wire, field
+  for field (`cli/tests/wire_parity.rs`); its mutants; the lifecycle verbs'
+  Host arms (ED-52). Found while surveying for it: the embedded tool prints
+  a node's `graph` as an internal id where the wire carries the key.
   **Decided by the owner and done:** SQ-81 → DEC-53 (T-526, above).
   **Open for the owner — each in BACKLOG with options and a
   recommendation; neither is done here:**

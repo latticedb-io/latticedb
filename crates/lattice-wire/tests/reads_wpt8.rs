@@ -61,7 +61,7 @@ fn wpt_8_3_the_schema_is_stable_across_a_cursors_pages() {
         let batch = column_batch(page).expect("the batch");
         let schema = batch.schema();
         let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-        assert_eq!(names, vec!["node_id", "k", "temp"]);
+        assert_eq!(names, vec!["node_id", "k", "temp", "lsn"]);
         schemas.push(schema.metadata().get("latticedb.kind").cloned());
         let bytes = stream(&batch).expect("ipc");
         let read = read_stream(&bytes).expect("the batches");
