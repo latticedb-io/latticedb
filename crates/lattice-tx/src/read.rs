@@ -396,6 +396,10 @@ pub struct GraphView {
     /// The attributes the scalar cells hold, by attribute id: the key and
     /// what the cells hold.
     pub attributes: BTreeMap<AttrId, (Key, CellType)>,
+    /// The key of every vector attribute the spans name, by attribute id.
+    /// A vector none of whose cells sits at `k = 0` is in no scalar cell and
+    /// so not in `attributes` — and is named here all the same.
+    pub vector_attrs: BTreeMap<AttrId, Key>,
 }
 
 /// The cells one node holds of one vector attribute, for a snapshot.
@@ -919,6 +923,26 @@ pub fn graph_view(
             .ok_or_else(|| undeclared("attribute", &key))?;
         attributes.insert(cell.attr, (key, CellType::of_attr(state, ty)?));
     }
+    // Every vector the spans name, by key: a wire lays the spans out by
+    // attribute, and a vector absent from every scalar cell is among them.
+    let mut vector_attrs: BTreeMap<AttrId, Key> = BTreeMap::new();
+    for attr in counts
+        .keys()
+        .map(|(_, attr)| *attr)
+        .collect::<BTreeSet<_>>()
+    {
+        let key = attr_key_of(state, attr).cloned().ok_or_else(|| {
+            KernelError::new(
+                codes::INTERNAL,
+                "",
+                format!(
+                    "a vector's cells name attribute id {}, which this epoch does not compile",
+                    attr.0
+                ),
+            )
+        })?;
+        vector_attrs.insert(attr, key);
+    }
     let graphs = state
         .schema
         .graph_ids()
@@ -934,6 +958,7 @@ pub fn graph_view(
         vectors: counts,
         graphs,
         attributes,
+        vector_attrs,
     })
 }
 

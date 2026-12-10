@@ -585,7 +585,9 @@ pub fn snapshot_batches(view: &GraphView) -> Result<[RecordBatch; 5], PayloadErr
     let mut firsts = Vec::new();
     let mut lasts = Vec::new();
     for ((node, attr), span) in &view.vectors {
-        let (key, _) = view.attributes.get(attr).ok_or(PayloadError::Frame(
+        // By the view's own naming: a vector no node holds at `k = 0` is in
+        // no scalar cell, and is named for its span all the same.
+        let key = view.vector_attrs.get(attr).ok_or(PayloadError::Frame(
             "a vector of an attribute the view does not name",
         ))?;
         ids.push(*node);

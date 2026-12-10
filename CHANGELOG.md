@@ -518,6 +518,13 @@ and, where a contract decision is involved, its DEC.
 
 ### Fixed
 
+- **T-515: a snapshot is no longer refused when a vector attribute has no
+  cell at `k = 0` on any node (ED-93).** The `vector_spans` stream looked
+  an attribute's key up among the attributes the scalar cells hold — a
+  vector none of whose cells sits at `k = 0` is not among them, and the
+  whole snapshot was refused. The view now names every vector its spans
+  refer to (`GraphView::vector_attrs`).
+
 - **T-515: the Host's clock no longer stops behind an operator's
   `ADVANCE_TIME` (ED-91).** The clock loop read any error from a tick as
   "the kernel thread is gone" and ended — at debug level. The Host's own

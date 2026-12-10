@@ -533,7 +533,7 @@ fn view_facts(view: &GraphView) -> SnapshotFacts {
         .map(|((node, attr), span)| {
             (
                 *node,
-                view.attributes[attr].0.to_string(),
+                view.vector_attrs[attr].to_string(),
                 span.count,
                 span.first_k,
                 span.last_k,

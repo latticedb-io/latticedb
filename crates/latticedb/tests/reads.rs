@@ -1110,6 +1110,22 @@ fn a_snapshots_long_batches_say_what_the_kernel_holds() {
     // `first` holds cells of `log`, none at k = 0.
     append_cells(&mut s, first, "log", 5, 3, 3);
     append_cells(&mut s, second, "log", 0, 2, 2);
+    // A vector attribute no node holds a cell of at `k = 0`: it is in no
+    // scalar cell, and its span is listed all the same.
+    let mut map = tlv(&[(w::NODE, u32le(second)), (w::ATTR, b"reading".to_vec())]);
+    let cells: Vec<Vec<u8>> = [3.5f64, 4.5]
+        .into_iter()
+        .enumerate()
+        .map(|(i, value)| {
+            entry(&[
+                (w::K, u64le(3 + i as u64)),
+                (w::VALUE, inline(&Value::F64(value))),
+            ])
+        })
+        .collect();
+    map.put(COL_CELLS, lattice_wire::tlv::encode_list(&cells));
+    let reply = s.request(FrameType::CellsAppend, map);
+    assert_eq!(reply.frame_type, FrameType::Ack, "{}", describe(&reply));
 
     let (epoch, batches) = snapshot(&mut s);
     assert_eq!(batches.len(), 5, "five streams, one batch each");
@@ -1174,9 +1190,15 @@ fn a_snapshots_long_batches_say_what_the_kernel_holds() {
         spans,
         vec![
             (first, "log".to_string(), 3, 5, 7),
-            (second, "log".to_string(), 2, 0, 1)
+            (second, "log".to_string(), 2, 0, 1),
+            (second, "reading".to_string(), 2, 3, 4)
         ],
-        "every vector a node holds cells of, by node then by attribute"
+        "every vector a node holds cells of, by node then by attribute — \
+         `reading`, which no node holds at k = 0, among them"
+    );
+    assert!(
+        cell_lsns.iter().all(|(_, attr, _)| attr != "reading"),
+        "no scalar cell of `reading` anywhere: {cell_lsns:?}"
     );
     let epochs: Vec<u64> = (0..batches[0].num_rows())
         .map(|i| batches[0].column(5).as_primitive::<UInt64Type>().value(i))
@@ -1222,7 +1244,7 @@ fn a_snapshots_long_batches_say_what_the_kernel_holds() {
         .map(|((node, attr), span)| {
             (
                 *node,
-                view.attributes[attr].0.as_str().to_string(),
+                view.vector_attrs[attr].as_str().to_string(),
                 span.count,
                 span.first_k,
                 span.last_k,

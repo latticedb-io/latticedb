@@ -378,6 +378,7 @@ fn a_snapshot_is_five_batches_keyed_by_node() {
                 (key("log"), CellType::Scalar(ScalarType::I64)),
             ),
         ]),
+        vector_attrs: BTreeMap::from([(lattice_core::ids::AttrId(30), key("log"))]),
     };
     let [nodes, edges, scalars, cell_lsns, vector_spans] =
         snapshot_batches(&view).expect("the batches");
@@ -1047,6 +1048,7 @@ fn edge_kinds_are_the_registrys_own_bytes() {
         vectors: BTreeMap::new(),
         graphs: BTreeMap::from([(1, key("pm"))]),
         attributes: BTreeMap::new(),
+        vector_attrs: BTreeMap::new(),
     };
     assert!(
         snapshot_batches(&odd).is_err(),
