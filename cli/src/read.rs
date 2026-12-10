@@ -151,7 +151,9 @@ fn snapshot(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Resul
             vec![
                 "node".into(),
                 n.node.into(),
-                n.graph.into(),
+                // The graph by its key — what the wire carries (SPEC-02
+                // §12.32; ED-92: it was printed as an internal id).
+                nullable(view.graphs.get(&n.graph).map(|k| k.as_str().to_string())).into(),
                 nullable(n.type_key.as_ref().map(|k| k.as_str().to_string())).into(),
                 nullable(n.state_key.as_ref().map(|k| k.as_str().to_string())).into(),
                 n.epoch.into(),
@@ -297,7 +299,10 @@ fn node_read(session: &mut Session<'_>, node: NodeId, out: &mut Out) -> Result<(
     let ty_of = |key: &Key| ty_of(session, key);
     let mut fields: Vec<(&str, Json)> = vec![
         ("node", Json::from(n.node)),
-        ("graph", Json::from(n.graph)),
+        (
+            "graph",
+            nullable(view.graph.as_ref().map(|k| k.as_str().to_string())),
+        ),
         (
             "type",
             nullable(n.type_key.as_ref().map(|k| k.as_str().to_string())),

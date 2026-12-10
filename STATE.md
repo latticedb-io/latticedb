@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-10 (T-515 in progress: steps 1–3 done, the tool-parity test next; T-514, T-525 and T-526 in review; SQ-82 and ED-90 open for the owner) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-10 (T-515: four steps done and in review, the lifecycle verbs' Host arms its last piece; T-514, T-525 and T-526 in review; SQ-82 and ED-90 open for the owner) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,7 +10,9 @@
 
 ## Where we are
 
-- **START HERE: T-514, T-525 and T-526 are in `review` — T-515 is next;
+- **START HERE: T-514, T-525 and T-526 are in `review`; T-515 is four
+  steps in (`review`) and its LAST piece — the lifecycle verbs' Host arms —
+  is next;
   two questions wait for the owner (SQ-82, ED-90), and neither blocks
   T-515.** The owner's standing instruction (2026-12-09): *go on with the
   rest, auto-approving minor decisions where the option is clear, until
@@ -84,10 +86,45 @@
   `cell_lsns`, `vector_spans`), the client's `read.rs` (five streams, the
   epoch typed); WPT-1.1's facts carry the new fields at every distance.
   **885 green ×3; 18/18 mutants** (`mutants_t515c.py`).
-  **Still open in T-515:** the embedded tool's JSON against the wire, field
-  for field (`cli/tests/wire_parity.rs`); its mutants; the lifecycle verbs'
-  Host arms (ED-52). Found while surveying for it: the embedded tool prints
-  a node's `graph` as an internal id where the wire carries the key.
+  **Step 3b (`841c8b0`, `t515d-snapshot-vectors`): ED-93** — a snapshot was
+  REFUSED over the wire when a vector attribute had no cell at `k = 0` on
+  any node (`GraphView::attributes` names the scalar cells' attributes
+  only; the long `vector_spans` looked its key up there). Fixed:
+  `GraphView::vector_attrs`; a regression test written first.
+  **Step 4 (`t515e-tool-parity`): the tool against the wire, field for
+  field** — `cli/tests/wire_parity.rs`: the REAL tool (one script = one
+  open) against `lattice-client`; the writes' ACKs on two copies, the reads
+  on ONE database (wire while served, tool after the listener stopped).
+  ED-92 fixed on the way (the tool printed a node's graph as an internal
+  id). **886 green ×3; 20/20 mutants** (`mutants_t515e.py`).
+  **Still open in T-515 — the LAST piece: the lifecycle verbs' Host arms**
+  — `DATABASE_LIST`, `DATABASE_STATUS`, `DATABASE_CREATE`, `DATABASE_DROP`
+  (DEC-44; R1; ED-52's live-registry half). Today the listener refuses them
+  by name (`serve.rs`, "not served over the wire by this listener yet").
+  Where to start: `latticedb::host_serve` (`latticedb serve`: the Host's
+  registry, one kernel thread and one clock loop a database,
+  `ServeCommand`, `start`), `latticedb::host::Host` (the registry:
+  `create_database`, `resolve`, `open_database`), the embedded `database
+  list | status | create | drop` (`cli/src/app.rs`) whose refusals the wire
+  answers by name, and DEC-44's text: authorized through the session's
+  database's kernel (`authorize_admin`), then run by the Host; a database
+  created while the Host runs is served at once; the reply shapes are
+  numbered (`0x01A8–0x01AE`; `lattice_wire::operator` has
+  `LISTED_KEY … DROPPED`, no codecs yet).
+  **What the listener is today (read, not yet changed):** `serve_many`
+  builds `Shared.databases: BTreeMap<String, Arc<Db>>` ONCE — a connection
+  picks its `Db` at HELLO (`shared.databases.get(&database)`); the `back`
+  channel that returns kernels is sized at start; each kernel thread owns
+  its sessions; `RunningHost` (`host_serve`) owns the
+  `Arc<ServeHandle>`, one clock loop a database and one `stop` flag for
+  all. So CREATE at runtime needs, at least: a shared, mutable database
+  map; a way to add a kernel thread (and a clock loop) to a running
+  listener and to end one's sessions on DROP; and a hook the connection
+  thread calls after `authorize_admin` — the listener knows no Host
+  (`ServeOptions` carries none today). Decide the shape under AGENTS rule
+  14 and record it (a DEC in SPEC-02 §12.54's entry or a BACKLOG ED) BEFORE
+  coding; the embedded `database list | status | create | drop`
+  (`cli/src/app.rs`) are the law for the refusals by name.
   **Decided by the owner and done:** SQ-81 → DEC-53 (T-526, above).
   **Open for the owner — each in BACKLOG with options and a
   recommendation; neither is done here:**

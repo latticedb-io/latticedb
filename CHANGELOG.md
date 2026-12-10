@@ -518,6 +518,10 @@ and, where a contract decision is involved, its DEC.
 
 ### Fixed
 
+- **The embedded tool prints a node's graph by its key (ED-92).**
+  `read-node` and `snapshot` printed the graph's internal id (`0`) where the
+  wire carries the key.
+
 - **T-515: a snapshot is no longer refused when a vector attribute has no
   cell at `k = 0` on any node (ED-93).** The `vector_spans` stream looked
   an attribute's key up among the attributes the scalar cells hold — a

@@ -977,6 +977,7 @@ dependencies = [
 name = "latticedb-cli"
 version = "0.1.0-alpha.2"
 dependencies = [
+ "arrow",
  "lattice-client",
  "lattice-core",
  "lattice-engine",

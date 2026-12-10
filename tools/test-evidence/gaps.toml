@@ -228,6 +228,22 @@ notes = [
   "**The listener here runs in the test process, without the Host's clock loop:** LSNs match the library's exactly. The shipped binary — with its clock writing `ADVANCE_TIME` units of its own — is driven in `latticedb.init_serve`.",
 ]
 
+[set."latticedb.operator_block"]
+notes = [
+  "**The operator block over the wire** (SPEC-02 §12.54–§12.55; DEC-44, DEC-45): STATUS, CHECKPOINT, ADVANCE_TIME and REINDEX answered to a session that holds `administer`, and refused FORBIDDEN — by its ceiling, by its grant — to one that does not, every refusal journaled as its own `AUTHZ` unit; the ACKs of ROW_APPEND and ACTION; PARAMS' `server_version`; the lifecycle frames refused by name until the Host's arms exist.",
+  "The listener runs inside the test process, without the Host's clock loop: journal time moves only by an operator's word here. A word ahead of a RUNNING clock is `latticedb`'s `host_serve` set's to show.",
+  "A checkpoint that FAILS has no test: nothing here can make one fail, so STATUS's `checkpoint_failures` is compared with the kernel's own zero only. No task owns a failing checkpoint.",
+  "The host's `clock.re_anchored` and `host.operator_refused` log lines are not asserted: no test reads the host's log for them.",
+]
+
+[set."latticedb-cli.wire_parity"]
+notes = [
+  "**The embedded tool against the wire, field for field** (SPEC-02 §12.55, \"Tests\"): the real `latticedb-cli` — `--format json`, one script, so one open and one session — against `lattice-client` on two copies of one database for the ACKs of the writes, and on ONE database for the reads: by the wire while it is served, by the tool once the listener has stopped.",
+  "**Not equal, by the contract:** the tool is trusted (SPEC-02 §4) and a wire session is grant-checked, so their journals differ by the allow records. `status`'s `last_lsn` and `journal_bytes_since_checkpoint` are compared on the same database only, never across the two legs; `checkpoint`'s `created_lsn` is each leg's own.",
+  "One fixture: strings, i64 and f64. No decimal, timestamp, record or enum crosses in this set — their Arrow types are `lattice-wire`'s `arrow_payload`'s.",
+  "The tool runs under `--profile dev` with text logs: its pairs are matched on time and events only.",
+]
+
 [set."lattice-client.lattice_client"]
 notes = [
   "SCRAM against the wire crate's server half (the same repository), not an independent implementation: a wrong proof and another password are seen on both sides, but no RFC 7677 test vector is run (no task owns one).",

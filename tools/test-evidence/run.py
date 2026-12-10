@@ -80,6 +80,7 @@ E2E_FILES = {
     ("latticedb-cli", "database_cli"),
     ("latticedb-cli", "export_import_cli"),
     ("latticedb-cli", "user_cli"),
+    ("latticedb-cli", "wire_parity"),
     ("latticedb", "host_serve"),
     ("lattice-pooler", "binary"),
 }
@@ -99,6 +100,7 @@ LIVE_SOCKETS = {
     ("latticedb", "admin"),
     ("latticedb", "schema_plane"),
     ("latticedb", "event_references"),
+    ("latticedb", "operator_block"),
     ("lattice-pooler", "pooler"),
 }
 LEVEL_ORDER = {"unit": 1, "integration": 2, "e2e": 3, "smoke": 4, "fuzz": 5}
