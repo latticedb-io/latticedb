@@ -353,7 +353,14 @@ mod tests {
             wire.push(frame);
         }
         wire.close();
-        Session::from_ready(wire, &ready(), 64 * 1024, BUDGET).expect("the session")
+        Session::from_ready(
+            wire,
+            &ready(),
+            &crate::handshake::own_params(),
+            64 * 1024,
+            BUDGET,
+        )
+        .expect("the session")
     }
 
     fn tlv(pairs: &[(u16, Vec<u8>)]) -> Vec<u8> {

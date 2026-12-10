@@ -64,6 +64,16 @@ impl JournalClock {
             .saturating_add(elapsed_us(self.origin.elapsed()))
     }
 
+    /// Journal time moved ahead of the clock — an operator's `ADVANCE_TIME`
+    /// over the wire (SPEC-02 §12.54, DEC-44). The origin moves to where
+    /// journal time is: the next tick is a full interval of quiet from here,
+    /// and lands ahead of the operator's word, never behind it.
+    pub fn re_anchor(&mut self, logical_us: u64) {
+        self.origin = Instant::now();
+        self.start_us = logical_us;
+        self.next_due = self.interval;
+    }
+
     /// Take the next tick once the interval has elapsed — then a full
     /// interval of quiet, whatever the stall before it (one unit per tick,
     /// never a burst after a pause).
@@ -90,6 +100,36 @@ mod tests {
     fn a_zero_tick_is_refused() {
         assert_eq!(JournalClock::new(0, 0).err(), Some(ClockError::ZeroTick));
         assert!(JournalClock::new(0, 1).is_ok());
+    }
+
+    /// An operator's word an hour ahead: the clock follows it — never below
+    /// it, a full interval of quiet first, and ahead of it on the next tick.
+    #[test]
+    fn a_re_anchored_clock_continues_from_the_operators_word() {
+        let mut clock = JournalClock::new(1_000, 5).expect("clock");
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(clock.next_tick().is_some_and(|to_us| to_us < 2_000_000));
+        let word = 3_600_000_000;
+        clock.re_anchor(word);
+        assert!(
+            clock.now_us() >= word,
+            "never below the time the operator left"
+        );
+        assert!(
+            clock.now_us() < word + 100_000,
+            "and barely past it: {}",
+            clock.now_us() - word
+        );
+        assert_eq!(
+            clock.next_tick(),
+            None,
+            "a full interval of quiet from the re-anchor"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        let next = clock.next_tick().expect("due again");
+        assert!(next > word, "ahead of the operator's word: {next}");
+        assert!(next >= word + 5_000, "an interval past it: {next}");
+        assert_eq!(clock.next_tick(), None, "no burst after it");
     }
 
     #[test]

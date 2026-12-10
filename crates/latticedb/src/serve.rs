@@ -44,9 +44,11 @@ use lattice_tx::read::Read as ReadOp;
 use lattice_tx::read::{Budget, ReadReply};
 use lattice_tx::{Command, Kernel, KernelError, Reply, Subject, WatchEvent, codes};
 use lattice_validate::RequiredScope;
+use lattice_wire::ack;
 use lattice_wire::arrow::{self, ArrowFrame, PayloadError};
 use lattice_wire::auth::{AuthEngine, PolicyTable, TlsState};
 use lattice_wire::commands::tags as wire;
+use lattice_wire::control::operator_tags as op;
 use lattice_wire::control::tags::{
     AUTH_DATA, AUTH_METHOD, AUTH_STEP, CAPABILITIES, CREDIT, CREDIT_BYTES, DATABASE, EDGE_ID,
     ERROR_CODE, ERROR_DETAIL, ERROR_HINT, FIRST_LSN, LAST_LSN, MAX_FRAME, NODE, NONCE,
@@ -59,6 +61,7 @@ use lattice_wire::frame::{
 use lattice_wire::handshake::{
     Capabilities, PROXY_V2_SIGNATURE, WIRE_PROTOCOL_VERSION, process_hello, strip_proxy_v2,
 };
+use lattice_wire::operator;
 use lattice_wire::reads::{self, ArrowMeta, Options, notice_tags};
 use lattice_wire::tls::TlsStream;
 use lattice_wire::tlv::TlvMap;
@@ -86,6 +89,12 @@ pub enum ServeError {
     Io(String),
     Kernel(String),
     Admin(String),
+    /// The Host clock's tick landed behind journal time: an operator's
+    /// `ADVANCE_TIME` moved it ahead (SPEC-02 §12.54, DEC-44). `now_us` is
+    /// where journal time is — where the clock re-anchors.
+    ClockBehind {
+        now_us: u64,
+    },
 }
 
 impl std::fmt::Display for ServeError {
@@ -94,8 +103,21 @@ impl std::fmt::Display for ServeError {
             Self::Io(reason) => write!(f, "listener i/o: {reason}"),
             Self::Kernel(reason) => write!(f, "kernel: {reason}"),
             Self::Admin(reason) => write!(f, "admin plane: {reason}"),
+            Self::ClockBehind { now_us } => {
+                write!(f, "journal time is ahead of the clock: {now_us} µs")
+            }
         }
     }
+}
+
+/// Why the kernel thread did not move time for the Host clock's tick.
+#[derive(Debug)]
+pub enum TickRefused {
+    /// The tick is at or behind journal time: an operator's `ADVANCE_TIME`
+    /// moved it ahead (SPEC-02 §12.54, DEC-44). `now_us` is where it is.
+    Behind { now_us: u64 },
+    /// Any other refusal of the tick.
+    Other(KernelError),
 }
 
 impl std::error::Error for ServeError {}
@@ -275,7 +297,10 @@ impl ServeHandle {
             })?;
         rx.recv()
             .map_err(|_| ServeError::Kernel("no reply".into()))?
-            .map_err(ServeError::Kernel)
+            .map_err(|refused| match refused {
+                TickRefused::Behind { now_us } => ServeError::ClockBehind { now_us },
+                TickRefused::Other(e) => ServeError::Kernel(e.to_string()),
+            })
     }
 
     /// Stop the listener and give the database back — the one served.
@@ -395,6 +420,15 @@ enum Request {
         payload: Vec<u8>,
         reply: SyncSender<Result<Vec<u8>, Vec<u8>>>,
     },
+    /// An operator's verb that is no command (SPEC-02 §12.54, DEC-44): the
+    /// kernel thread runs it for the session's subject and answers the
+    /// ACK's payload, or the refusal's.
+    Operator {
+        session: u64,
+        request_id: u64,
+        verb: OperatorVerb,
+        reply: SyncSender<Result<Vec<u8>, Vec<u8>>>,
+    },
     Txn {
         session: u64,
         begin: Option<bool>,
@@ -430,7 +464,7 @@ enum Request {
     /// `to_us` under the Host's own subject.
     AdvanceTime {
         to_us: u64,
-        reply: SyncSender<Result<Reply, String>>,
+        reply: SyncSender<Result<Reply, TickRefused>>,
     },
     /// A read (SPEC-02 §8): run as the session's subject, answered with the
     /// reply or the refusal. For a `CURSOR_FETCH` whose budget was omitted,
@@ -1937,6 +1971,9 @@ fn serve_connection(
     params.put_u64(CAPABILITIES, negotiated.capabilities.0);
     params.put_u64(RESUME_TTL, shared.resume_ttl_s);
     params.put_u64(MAX_FRAME, max_frame);
+    // The product's version (SPEC-02 §12.54, DEC-44): what the tool's
+    // `status` prints as `version`, said by the host itself.
+    params.put_str(op::SERVER_VERSION, env!("CARGO_PKG_VERSION"));
     send(stream, &Frame::new(FrameType::Params, params.encode()))?;
 
     // -- STARTTLS comes after PARAMS, on a TCP listener that granted the
@@ -2267,6 +2304,62 @@ fn new_queue(shared: &Shared) -> Result<(Arc<Mutex<WatchQueue>>, UnixStream), St
         Arc::new(Mutex::new(WatchQueue::new(room, Some(tell)))),
         wake,
     ))
+}
+
+/// The operator verbs that are no command (SPEC-02 §12.54, DEC-44).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OperatorVerb {
+    /// The database's standing — any authenticated session.
+    Status,
+    /// One checkpoint — `administer`.
+    Checkpoint,
+    /// Rebuild the declared indices' views — `administer`.
+    Reindex,
+}
+
+impl OperatorVerb {
+    fn name(self) -> &'static str {
+        match self {
+            OperatorVerb::Status => "STATUS",
+            OperatorVerb::Checkpoint => "CHECKPOINT",
+            OperatorVerb::Reindex => "REINDEX",
+        }
+    }
+}
+
+/// STATUS's answer (DEC-44): the database's standing — the fields the
+/// embedded tool's `status` prints — with the session's own among them.
+fn status_standing(kernel: &Kernel, session: u64) -> TlvMap {
+    let manifest = kernel.manifest();
+    let (auto_checkpoints, checkpoint_failures) = kernel.auto_checkpoints();
+    let stats = kernel.index_stats();
+    let txn = if kernel.txn_ended(session).is_some() {
+        operator::Txn::Ended
+    } else if kernel.in_txn(session) {
+        operator::Txn::Open
+    } else {
+        operator::Txn::None
+    };
+    let mut t = TlvMap::new();
+    operator::put_standing(
+        &mut t,
+        &operator::Standing {
+            database_id: kernel.database_id(),
+            generation: manifest.generation,
+            snapshot_id: manifest.snapshot_id,
+            schema_epoch: kernel.state().schema.catalog.schema_epoch,
+            last_lsn: kernel.last_lsn(),
+            logical_us: kernel.logical_us(),
+            journal_bytes_since_checkpoint: kernel.journal_bytes_since_checkpoint(),
+            auto_checkpoints,
+            checkpoint_failures,
+            cursors_open: u32::try_from(kernel.cursors_of(session)).unwrap_or(u32::MAX),
+            index_hits: stats.from_index,
+            index_scans: stats.by_scan,
+            txn,
+        },
+    );
+    t
 }
 
 /// The next handshake frame, refused by name when it does not decode.
@@ -2669,6 +2762,41 @@ fn session_body(
                 };
                 Frame::new(kind, payload)
             }
+            // DEC-44: the operator verbs that are no command. The kernel
+            // thread answers them for the session's subject.
+            FrameType::Status | FrameType::Checkpoint | FrameType::Reindex => {
+                let verb = match frame.frame_type {
+                    FrameType::Checkpoint => OperatorVerb::Checkpoint,
+                    FrameType::Reindex => OperatorVerb::Reindex,
+                    _ => OperatorVerb::Status,
+                };
+                let payload = kernel_operator(&line.db, line.session, request_id, verb)?
+                    .unwrap_or_else(|e| e);
+                let kind = if TlvMap::decode(&payload)
+                    .ok()
+                    .is_some_and(|t| t.get(ERROR_CODE).is_some())
+                {
+                    FrameType::Error
+                } else {
+                    FrameType::Ack
+                };
+                Frame::new(kind, payload)
+            }
+            // DEC-44: the database lifecycle is the Host's — this listener
+            // serves one database and reaches no registry. Said plainly,
+            // until the Host's arms exist (TASKS.md T-515).
+            FrameType::DatabaseList
+            | FrameType::DatabaseStatus
+            | FrameType::DatabaseCreate
+            | FrameType::DatabaseDrop => Frame::new(
+                FrameType::Error,
+                error_payload(
+                    request_id,
+                    codes::INTERNAL,
+                    "the database lifecycle",
+                    "not served over the wire by this listener yet",
+                ),
+            ),
             _ => Frame::new(
                 FrameType::Error,
                 error_payload(
@@ -2694,6 +2822,7 @@ fn is_write(ft: FrameType) -> bool {
         FrameType::RowAppend
             | FrameType::CellsAppend
             | FrameType::SchemaTxn
+            | FrameType::AdvanceTime
             | FrameType::CreateNode
             | FrameType::DeleteNode
             | FrameType::Link
@@ -3104,6 +3233,27 @@ fn kernel_watch(
     rx.recv()
         .map_err(|_| KernelError::new(codes::INTERNAL, "", "no reply"))?
         .map_err(|p| error_of(&p))
+}
+
+/// An operator's verb through the queue (SPEC-02 §12.54, DEC-44): the
+/// kernel thread runs it for the session's subject and answers the ACK's
+/// payload, or the refusal's.
+fn kernel_operator(
+    db: &Db,
+    session: u64,
+    request_id: u64,
+    verb: OperatorVerb,
+) -> Result<Result<Vec<u8>, Vec<u8>>, String> {
+    let (tx, rx) = sync_channel(1);
+    db.requests
+        .send(Request::Operator {
+            session,
+            request_id,
+            verb,
+            reply: tx,
+        })
+        .map_err(|_| "the kernel thread is gone".to_string())?;
+    rx.recv().map_err(|_| "no reply".to_string())
 }
 
 /// A read through the queue: the kernel thread runs it as the session's
@@ -3643,7 +3793,19 @@ fn kernel_thread(
                 {
                     fan_out(&kernel, &mut sessions);
                 }
-                let _ = reply.send(answer.map_err(|e| e.to_string()));
+                // A tick behind journal time is not a fault: an operator's
+                // word moved time ahead (DEC-44). The clock is told where
+                // time is, to continue from there.
+                let answer = answer.map_err(|e| {
+                    if e.code == codes::NOT_MONOTONE {
+                        TickRefused::Behind {
+                            now_us: kernel.logical_us(),
+                        }
+                    } else {
+                        TickRefused::Other(e)
+                    }
+                });
+                let _ = reply.send(answer);
             }
             Request::Open {
                 subject,
@@ -3767,6 +3929,86 @@ fn kernel_thread(
                         listener,
                     },
                 );
+            }
+            Request::Operator {
+                session,
+                request_id,
+                verb,
+                reply,
+            } => {
+                let refused =
+                    |code, hint: &str, detail: &str| error_payload(request_id, code, hint, detail);
+                let Some(state) = sessions.get(&session) else {
+                    let _ = reply.send(Err(refused(codes::AUTH_FAILED, "no session", "")));
+                    continue;
+                };
+                let subject = state.subject.clone();
+                // STATUS asks for no scope; CHECKPOINT and REINDEX ask for
+                // `administer` in the ceiling AND the catalog's grant, and a
+                // refusal is journaled as a denied read's (DEC-44).
+                let answer = match verb {
+                    OperatorVerb::Status => Ok(status_standing(&kernel, session)),
+                    OperatorVerb::Checkpoint => kernel
+                        .authorize_admin(&subject, "CHECKPOINT")
+                        .and_then(|()| {
+                            kernel.checkpoint().map_err(|e| {
+                                KernelError::new(
+                                    codes::INTERNAL,
+                                    "the checkpoint failed",
+                                    e.to_string(),
+                                )
+                            })
+                        })
+                        .map(|report| {
+                            let mut t = TlvMap::new();
+                            operator::put_checkpoint(
+                                &mut t,
+                                &operator::Checkpoint {
+                                    generation: report.generation,
+                                    snapshot_id: report.snapshot_id,
+                                    parts: report.parts as u64,
+                                    cells: report.cells,
+                                    created_lsn: report.created_lsn,
+                                },
+                            );
+                            t
+                        }),
+                    OperatorVerb::Reindex => kernel
+                        .authorize_admin(&subject, "REINDEX")
+                        .and_then(|()| kernel.rebuild_indices())
+                        .map(|()| {
+                            let indices = kernel.state().indices();
+                            let mut t = TlvMap::new();
+                            operator::put_reindexed(
+                                &mut t,
+                                &operator::Reindexed {
+                                    views: indices.views().len() as u64,
+                                    rebuilds: indices.rebuilds(),
+                                },
+                            );
+                            t
+                        }),
+                };
+                // A refused verb is said in the host's log, not only to the client.
+                if let Err(refused) = &answer {
+                    tracing::warn!(
+                        target: "latticedb::host",
+                        event = "host.operator_refused",
+                        verb = verb.name(),
+                        session,
+                        code = refused.code,
+                        hint = %refused.hint,
+                        "an operator verb was refused"
+                    );
+                }
+                let payload = answer.map_or_else(
+                    |e| refused(e.code, &e.hint, &e.detail),
+                    |mut t| {
+                        t.put_u64(REQUEST_ID, request_id);
+                        t.encode()
+                    },
+                );
+                let _ = reply.send(Ok(payload));
             }
             Request::Write {
                 session,
@@ -4356,13 +4598,56 @@ fn ack_payload(request_id: u64, reply: &Reply) -> Vec<u8> {
     match reply {
         Reply::Created(node) => t.put(NODE, node.0.to_le_bytes().to_vec()),
         Reply::Edge(id) => t.put_u64(EDGE_ID, *id),
-        Reply::Attr { node } | Reply::Rows { node, .. } => {
+        Reply::Attr { node } => t.put(NODE, node.0.to_le_bytes().to_vec()),
+        // DEC-45: the first key written, and how many cells.
+        Reply::Rows {
+            node,
+            first_k,
+            count,
+        } => {
             t.put(NODE, node.0.to_le_bytes().to_vec());
+            ack::put_appended(
+                &mut t,
+                &ack::Appended {
+                    first_k: *first_k,
+                    count: *count,
+                },
+            );
         }
-        Reply::Action { node, to, .. } => {
+        // DEC-45: the state the node left, what an effect spawned, what was
+        // cancelled.
+        Reply::Action {
+            node,
+            from,
+            to,
+            spawned,
+            cancelled,
+        } => {
             t.put(NODE, node.0.to_le_bytes().to_vec());
             t.put_str(STATE, to.as_str());
+            ack::put_acted(
+                &mut t,
+                &ack::Acted {
+                    from: from.as_str().to_string(),
+                    spawned: spawned.iter().map(|node| node.0).collect(),
+                    cancelled: cancelled
+                        .iter()
+                        .map(|(node, transition)| (node.0, transition.as_str().to_string()))
+                        .collect(),
+                },
+            );
         }
+        // DEC-44: the time reached, and every deadline that fired.
+        Reply::Advanced { to_us, fired } => operator::put_advanced(
+            &mut t,
+            &operator::Advanced {
+                to_us: *to_us,
+                fired: fired
+                    .iter()
+                    .map(|(node, transition)| (node.0, transition.as_str().to_string()))
+                    .collect(),
+            },
+        ),
         // The schema epoch a schema txn brought (§12.33).
         Reply::Schema { epoch } => {
             t.put_u64(lattice_wire::schema::schema_tags::SCHEMA_EPOCH, *epoch);
@@ -4545,6 +4830,13 @@ fn decode_command(frame_type: FrameType, payload: &[u8]) -> Result<Command, Kern
                 }
             }
         }
+        // DEC-44: the operator's word on journal time — a command like the
+        // Host clock's own, authorized as planning authorizes it.
+        FrameType::AdvanceTime => Command::AdvanceTime {
+            to_us: t
+                .get_u64(op::TO_US)
+                .ok_or_else(|| invalid("ADVANCE_TIME", "to_us (u64, µs)"))?,
+        },
         _ => {
             return Err(KernelError::new(codes::INTERNAL, "not a write command", ""));
         }

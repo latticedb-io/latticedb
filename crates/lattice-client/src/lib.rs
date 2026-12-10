@@ -10,6 +10,8 @@
 //! - [`session`], [`request`] — requests and replies, the credit window,
 //!   events, BYE, CANCEL.
 //! - [`read`] — the typed reads: SNAPSHOT and NODE_READ, their answers decoded.
+//! - [`operator`] — the operator block (DEC-44): STATUS, CHECKPOINT, REINDEX
+//!   and ADVANCE_TIME, their answers decoded.
 //!
 //! Blocking calls only, each bounded by a budget the caller gives: no
 //! timeout, port or default is invented here.
@@ -19,6 +21,7 @@ pub mod connect;
 pub mod error;
 pub mod frame;
 pub mod handshake;
+pub mod operator;
 pub mod read;
 pub mod request;
 pub mod scram;
@@ -27,6 +30,8 @@ pub mod transport;
 
 pub use client::{Binding, ChannelBinding, Credentials, Options, open};
 pub use error::ClientError;
+pub use handshake::Params;
+pub use operator::Operator;
 pub use read::Read;
 pub use request::Request;
 pub use session::Session;

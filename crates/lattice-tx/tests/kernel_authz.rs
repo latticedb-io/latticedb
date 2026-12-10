@@ -409,10 +409,13 @@ fn the_boundaries_crossing_edges_derived_effects_and_cascades() {
 }
 
 /// `write_scope` is a second scope on the same node; `administer` is
-/// database-wide only; a grant-checked subject never moves journal time.
+/// database-wide only; journal time is moved by a subject that holds
+/// `administer` at the database — a client's `ADVANCE_TIME` (SPEC-02
+/// §12.54, DEC-44) — and by no one else: the refusal is a denied one's,
+/// the allow's record rides with the time record.
 #[test]
 fn write_scope_administer_and_journal_time() {
-    let (_dir, mut kernel) = open("authz-scopes");
+    let (dir, mut kernel) = open("authz-scopes");
     let [p, t, q, _u] = two_subtrees(&mut kernel);
     grant(&mut kernel, "writer", "w", GrantTarget::Node(p)).expect("grant");
     grant(&mut kernel, "admin", "boss", GrantTarget::Database).expect("grant");
@@ -447,17 +450,115 @@ fn write_scope_administer_and_journal_time() {
         codes::FORBIDDEN,
         &["administer"],
     );
-    // Journal time is the Host's: nobody grant-checked moves it, admin or not.
-    for who in [&nobody, &boss] {
-        refused(
-            as_(&mut kernel, who, &Command::AdvanceTime { to_us: 1 }),
-            codes::FORBIDDEN,
-            &["the Host's to move"],
-        );
-    }
+    // Journal time: `nobody` holds `administer` in its ceiling, but its
+    // grant stands at a node — none for the database (DEC-17). Refused, and
+    // the refusal is journaled as a denied read's is: one unit, one record.
+    refused(
+        as_(&mut kernel, &nobody, &Command::AdvanceTime { to_us: 1 }),
+        codes::FORBIDDEN,
+        &["may not `administer`: the database"],
+    );
+    assert_eq!(kernel.logical_us(), 0, "a refused word moves nothing");
+    let units = journal_units(&dir);
+    let last = units.last().expect("the deny unit");
+    assert_eq!(kinds(last), [RecordKind::Authz]);
+    let RecordData::Authz {
+        subject,
+        allow,
+        command,
+        scopes,
+        targets,
+        missing,
+    } = &last[0]
+    else {
+        panic!("{last:?}")
+    };
+    assert_eq!(subject, "nobody");
+    assert!(!*allow);
+    assert_eq!(command, "ADVANCE_TIME");
+    assert_eq!(scopes, &vec!["administer".to_string()]);
+    assert_eq!(targets, &vec!["the database".to_string()]);
+    assert_eq!(missing.as_deref(), Some("administer"));
+
+    // `boss`: `administer` in the ceiling AND the `admin` role at the
+    // database. It moves journal time, to the word's own µs.
+    let reply = as_(&mut kernel, &boss, &Command::AdvanceTime { to_us: 1_000 })
+        .expect("an operator holding administer moves journal time");
+    assert_eq!(
+        reply,
+        Reply::Advanced {
+            to_us: 1_000,
+            fired: vec![],
+        }
+    );
+    assert_eq!(kernel.logical_us(), 1_000);
+    // One unit: the time record first — under an operator it keeps the LSN a
+    // trusted subject's word would have had — and the allow's record closes
+    // it (SPEC-03 §9.12a).
+    let units = journal_units(&dir);
+    let last = units.last().expect("the operator's unit");
+    assert_eq!(kinds(last), [RecordKind::AdvanceTime, RecordKind::Authz]);
+    let RecordData::AdvanceTime { to_us } = last[0] else {
+        panic!("{last:?}")
+    };
+    assert_eq!(to_us, 1_000);
+    let RecordData::Authz {
+        subject,
+        allow,
+        command,
+        scopes,
+        targets,
+        missing,
+    } = &last[1]
+    else {
+        panic!("{last:?}")
+    };
+    assert_eq!(subject, "boss");
+    assert!(*allow);
+    assert_eq!(command, "ADVANCE_TIME");
+    assert_eq!(scopes, &vec!["administer".to_string()]);
+    assert_eq!(targets, &vec!["the database".to_string()]);
+    assert_eq!(missing, &None);
+
+    // Monotone for an operator too: at or before now is refused, and nothing
+    // is appended — not even the allow's record.
+    let units_before = journal_units(&dir).len();
+    refused(
+        as_(&mut kernel, &boss, &Command::AdvanceTime { to_us: 1_000 }),
+        codes::NOT_MONOTONE,
+        &[
+            "journal time never goes backwards",
+            "now 1000 µs, asked 1000 µs",
+        ],
+    );
+    assert_eq!(journal_units(&dir).len(), units_before);
+    assert_eq!(kernel.logical_us(), 1_000);
+
+    // The grant without the ceiling is not the right (DEC-41).
+    let capped = Subject::scoped("boss", vec![S::ReadSubtree]);
+    refused(
+        as_(&mut kernel, &capped, &Command::AdvanceTime { to_us: 2_000 }),
+        codes::FORBIDDEN,
+        &["administer", "the session's ceiling does not hold it"],
+    );
+    assert_eq!(kernel.logical_us(), 1_000, "still the operator's word");
+
+    // The operator's word is a journaled one: a reopen restores the time it
+    // reached, as it does the Host's own.
+    drop(kernel);
+    let reopened = reopen(&dir);
+    assert_eq!(reopened.logical_us(), 1_000);
+    // The Host's own subject is never checked.
+    drop(reopened);
+    let mut kernel = reopen(&dir);
     kernel
-        .execute(0, &subject(), &Command::AdvanceTime { to_us: 1 })
+        .execute(
+            0,
+            &common::subject(),
+            &Command::AdvanceTime { to_us: 5_000 },
+        )
         .expect("the host moves it");
+    assert_eq!(kernel.logical_us(), 5_000);
 }
 
 /// SGT-14.3: a revoke applies to the next command; one already sequenced
@@ -919,4 +1020,146 @@ fn a_grant_names_its_subject_by_a_key() {
         "no grant for a name that cannot exist"
     );
     grant(&mut kernel, "reader", "agent_7", GrantTarget::Node(p)).expect("a key is granted");
+}
+
+/// An operator's verb that is no command — `CHECKPOINT`, `REINDEX` over the
+/// wire (SPEC-02 §12.54, DEC-44) — asks `administer` at the database: the
+/// ceiling is not the right. An allow writes nothing, not one record; a
+/// refusal is `FORBIDDEN`, naming the scope, and is journaled as a denied
+/// read's is — one unit, one record.
+#[test]
+fn an_operators_verb_asks_administer_and_a_refusal_is_journaled() {
+    let (dir, mut kernel) = open("authz-operator");
+    let [_p, _t, _q, _u] = two_subtrees(&mut kernel);
+    grant(&mut kernel, "admin", "boss", GrantTarget::Database).expect("grant");
+    let boss = scoped("boss", &ALL);
+    let nobody = scoped("nobody", &ALL);
+    let capped = Subject::scoped("boss", vec![S::ReadSubtree]);
+    let units_before = journal_units(&dir).len();
+    let lsn = kernel.last_lsn();
+
+    // An allow writes nothing — under a grant or under the Host's subject.
+    kernel
+        .authorize_admin(&boss, "CHECKPOINT")
+        .expect("boss holds administer at the database");
+    kernel.authorize_admin(&boss, "REINDEX").expect("the same");
+    kernel
+        .authorize_admin(&subject(), "CHECKPOINT")
+        .expect("a trusted subject is never checked");
+    assert_eq!(kernel.last_lsn(), lsn, "an allow takes no LSN");
+    assert_eq!(
+        journal_units(&dir).len(),
+        units_before,
+        "an allow is not journaled"
+    );
+
+    // A refusal names the scope and the one refused, and is journaled.
+    let err = kernel
+        .authorize_admin(&nobody, "CHECKPOINT")
+        .expect_err("no grant at the database");
+    assert_eq!(err.code, codes::FORBIDDEN, "{err}");
+    assert!(
+        format!("{} {}", err.hint, err.detail).contains("`administer`: the database"),
+        "the refusal names administer: {err}"
+    );
+    let units = journal_units(&dir);
+    assert_eq!(units.len(), units_before + 1, "the deny is one unit");
+    let last = units.last().expect("the deny unit");
+    assert_eq!(
+        kinds(last),
+        [RecordKind::Authz],
+        "a deny is a unit of one record"
+    );
+    let RecordData::Authz {
+        subject,
+        allow,
+        command,
+        scopes,
+        targets,
+        missing,
+    } = &last[0]
+    else {
+        panic!("{last:?}")
+    };
+    assert_eq!(subject, "nobody");
+    assert!(!*allow);
+    assert_eq!(command, "CHECKPOINT");
+    assert_eq!(scopes, &vec!["administer".to_string()]);
+    assert_eq!(targets, &vec!["the database".to_string()]);
+    assert_eq!(missing.as_deref(), Some("administer"));
+
+    // The ceiling is not the right (DEC-41): the grant without it is refused.
+    let err = kernel
+        .authorize_admin(&capped, "REINDEX")
+        .expect_err("the ceiling holds no administer");
+    assert_eq!(err.code, codes::FORBIDDEN, "{err}");
+    assert!(
+        err.detail
+            .contains("the session's ceiling does not hold it"),
+        "the refusal says whose lack it is: {err}"
+    );
+    let last = journal_units(&dir).last().expect("the deny unit").clone();
+    let RecordData::Authz {
+        subject, command, ..
+    } = &last[0]
+    else {
+        panic!("{last:?}")
+    };
+    assert_eq!((subject.as_str(), command.as_str()), ("boss", "REINDEX"));
+}
+
+/// STATUS's `cursors_open` (SPEC-02 §12.54, DEC-44) is the asking session's
+/// own: a cursor is its opener's, it leaves the count when it closes or the
+/// session ends, and another session's is never counted.
+#[test]
+fn a_sessions_open_cursors_are_counted_for_its_status() {
+    let (_dir, mut kernel) = open("authz-cursors");
+    let [_p, t, _q, _u] = two_subtrees(&mut kernel);
+    kernel
+        .execute(
+            0,
+            &subject(),
+            &Command::RowAppend {
+                node: t,
+                set: key("task_table"),
+                rows: vec![Row {
+                    k_skip: 0,
+                    cells: vec![(key("log"), Value::I64(7))],
+                }],
+            },
+        )
+        .expect("a cell to read");
+    let open_cursor = |kernel: &mut Kernel, session: u64| match kernel.read(
+        session,
+        &Read::CursorOpen {
+            attr: key("log"),
+            selector: Selector::All,
+            filter: CursorFilter {
+                k: None,
+                value: None,
+            },
+            kernel: None,
+        },
+    ) {
+        Ok(ReadReply::Cursor(id)) => id,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(kernel.cursors_of(7), 0, "nothing opened");
+    let a = open_cursor(&mut kernel, 7);
+    let _b = open_cursor(&mut kernel, 7);
+    let c = open_cursor(&mut kernel, 9);
+    assert_eq!(kernel.cursors_of(7), 2);
+    assert_eq!(kernel.cursors_of(9), 1);
+    assert_eq!(kernel.cursors_of(0), 0, "a session with none");
+
+    kernel
+        .read(7, &Read::CursorClose { cursor: a })
+        .expect("close");
+    assert_eq!(kernel.cursors_of(7), 1, "a closed cursor is not open");
+
+    // With the session go its cursors (§8) — and only its.
+    assert_eq!(kernel.forget_cursors(7), 1);
+    assert_eq!(kernel.cursors_of(7), 0);
+    assert_eq!(kernel.cursors_of(9), 1, "the other session's cursor stays");
+    assert_eq!(kernel.open_cursors(), vec![c]);
 }

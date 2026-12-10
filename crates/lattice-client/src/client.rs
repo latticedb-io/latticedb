@@ -212,7 +212,7 @@ fn establish(
     };
     match end {
         AuthEnd::Ready(ready) => {
-            let mut session = Session::from_ready(stream, &ready, max_frame, budget)?;
+            let mut session = Session::from_ready(stream, &ready, &params, max_frame, budget)?;
             session.set_channel_binding(match credentials {
                 Credentials::Password { .. } if offer_binding => ChannelBinding::Bound,
                 Credentials::Password { .. } if tls_on(connection) => ChannelBinding::NotBound,

@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-10 (T-514, T-525 and T-526 in review; SQ-82 and ED-90 open for the owner) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-10 (T-515 in progress, step 2; T-514, T-525 and T-526 in review; SQ-82 and ED-90 open for the owner) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -54,6 +54,34 @@
   **The workspace: 863 green ×3.** Mutants for the three tasks: 42 + 10 +
   20, all killed (`tools/mutation/mutants_t514{f,g,h}.py`, `mutants_t525.py`,
   `mutants_t526.py`).
+  **T-515 (2026-12-10; step 1 `12bbc8d` / `t515a-dec44-45`; step 2
+  `t515b-operator-block`) — in progress.** Step 1: DEC-44 (SPEC-02 §12.54)
+  and DEC-45 (§12.55) — the numbers, the registry golden. Step 2: the
+  operator block end to end. Two findings from the re-read, fixed first:
+  (1) the kernel refused EVERY grant-checked `ADVANCE_TIME` ("journal time
+  is the Host's to move") against DEC-44 — now `administer` at the
+  database through the command's own gate (`state.rs`; MODEL §11);
+  (2) the Host's clock loop stopped on ANY tick error at debug level — an
+  operator's word ahead of the clock would have frozen journal time —
+  now a tick refused `NOT_MONOTONE` re-anchors it (`TickRefused::Behind`,
+  `JournalClock::re_anchor`; ED-91; fails in 10 s without it). Then:
+  `Kernel::authorize_admin`, `cursors_of`; the wire codecs
+  (`lattice_wire::operator`, `::ack`); the server's arms (STATUS,
+  ADVANCE_TIME on the write path, CHECKPOINT, REINDEX, the ACKs' additive
+  fields, PARAMS' `server_version`; the lifecycle frames refused by name);
+  the client (`Operator`, `Request::AdvanceTime`, `Ack`'s new fields,
+  `Params::server_version`, `Session::from_ready` now takes PARAMS, the
+  minor's guard `ClientError::Minor`). DEC-45 corrected on the evidence of
+  a test: ACTION's `cancelled` entries are `{node, reason}` (the tag is
+  `REASON`, `0x009B`), ROW_APPEND's `count` is rows. Tests:
+  `latticedb::operator_block` 9, `host_serve` 1, `kernel_authz` 16, the
+  clock, the client. **883 green ×3; 66/66 mutants**
+  (`tools/mutation/mutants_t515b.py`).
+  **Still open in T-515:** the Arrow additions and NODE_READ's `epoch`
+  (DEC-45 (3)–(6)) — `lattice_wire::arrow` (`column_batch`,
+  `aligned_batch`, `snapshot_batches` → five streams), the client's
+  `read.rs`; the embedded tool's JSON against the wire, field for field
+  (`cli/tests/`); their mutants; the lifecycle verbs' Host arms (ED-52).
   **Decided by the owner and done:** SQ-81 → DEC-53 (T-526, above).
   **Open for the owner — each in BACKLOG with options and a
   recommendation; neither is done here:**
@@ -124,7 +152,7 @@
   `status`, `checkpoint`, `advance-time`, `reindex` and the database
   lifecycle; the reply fields the embedded tool prints and the wire did not
   carry). Re-read first (rule 10): the row, SPEC-02 §7–§8, §12.19–§12.23,
-  §12.44–§12.45 (DEC-44, DEC-45), and TASKS.md's plan decisions R1, R2 —
+  §12.54–§12.55 (DEC-44, DEC-45), and TASKS.md's plan decisions R1, R2 —
   numbers are assigned by DEC in the registry, never guessed. SQ-81 and
   SQ-82 touch T-516 (the tool's `txn` over the wire), not T-515.
   **Rules the owner set this session, beyond AGENTS.md:** a problem is

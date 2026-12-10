@@ -77,7 +77,9 @@ pub enum Command {
     /// `ADVANCE_TIME {to_us}` — journal time (SPEC-03 §9.12). Monotone: the
     /// Host advances it from its monotonic clock; a `to_us` at or before the
     /// current journal time is refused `NOT_MONOTONE`. Never joins an
-    /// explicit txn: time is a global fact, not a session's private view.
+    /// explicit txn: time is a global fact, not a session's private view. A
+    /// grant-checked subject — a client's word — asks `administer` at the
+    /// database (SPEC-02 §12.54, DEC-44).
     AdvanceTime { to_us: u64 },
 }
 

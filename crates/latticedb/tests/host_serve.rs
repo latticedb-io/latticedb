@@ -11,9 +11,12 @@ use common::{key, schema_ops, subject};
 use lattice_core::ids::NodeId;
 use lattice_schema::entities::*;
 use lattice_schema::txn::SchemaOp;
-use lattice_tx::{Command, Kernel, KernelOptions};
+use lattice_storage::journal::{self, RecordKind};
+use lattice_tx::{Command, Kernel, KernelOptions, Record, RecordData};
+use lattice_wire::control::operator_tags as op;
 use lattice_wire::frame::{Frame, FrameType};
 use lattice_wire::handshake::WIRE_PROTOCOL_VERSION;
+use lattice_wire::operator;
 use lattice_wire::secrets::SecretsFile;
 use lattice_wire::tlv::TlvMap;
 use latticedb::config::{HostConfig, profiles::load_profile};
@@ -451,6 +454,140 @@ impl Client {
             payload,
         ))
     }
+}
+
+/// Committed units of a database's journal: the decoded records of each,
+/// the commit record left out.
+fn journal_units(dir: &Path) -> Vec<Vec<RecordData>> {
+    let mut out = Vec::new();
+    journal::recover(&dir.join("journal"), |txn| {
+        out.push(
+            txn.records
+                .iter()
+                .filter(|r| r.kind != RecordKind::Commit)
+                .map(|r| Record::decode(r.kind, &r.payload).expect("decodes").data)
+                .collect(),
+        );
+    })
+    .expect("the journal recovers");
+    out
+}
+
+fn standing_of(client: &mut Client) -> operator::Standing {
+    let reply = client.request(FrameType::Status, TlvMap::new().encode());
+    assert_eq!(reply.frame_type, FrameType::Ack, "{reply:?}");
+    operator::decode_standing(&reply.payload).expect("STATUS's ACK")
+}
+
+/// An operator's `ADVANCE_TIME` over the wire (SPEC-02 §12.54, DEC-44). A
+/// session holding `administer` moves journal time by its word; a deadline
+/// on the way fires in the word's own unit, and the ACK lists exactly what
+/// the journal holds for that unit. The Host's clock does not stop behind
+/// the word: its next tick lands behind the journal, the clock follows, and
+/// a deadline armed after the word still fires under the Host's ticks —
+/// with no command of any client's.
+#[test]
+fn an_operators_advance_time_moves_journal_time_and_the_host_clock_follows() {
+    let _alone = alone();
+    let dir = test_host("operator-time");
+    let config = load_profile("dev").expect("dev profile");
+    let options = kernel_options(&config, monotonic_clock());
+    two_databases(&dir, &options);
+    write_auth_files(&dir);
+    let host = start(&command_for(&config, &dir, &[])).expect("the Host starts");
+    let mut on_alpha = Client::connect(host.socket(), "alpha");
+
+    // A pending order, its deadline 20 ms of journal time away.
+    let early = on_alpha.create("g", "order");
+    // The operator's word: an hour of journal time, far ahead of the Host's
+    // young clock.
+    let hour = 3_600_000_000u64;
+    let ack = on_alpha.request(
+        FrameType::AdvanceTime,
+        tlv(&[(op::TO_US, hour.to_le_bytes().to_vec())]),
+    );
+    assert_eq!(ack.frame_type, FrameType::Ack, "{ack:?}");
+    let advanced = operator::decode_advanced(&ack.payload).expect("ADVANCE_TIME's ACK");
+    assert_eq!(advanced.to_us, hour, "the time reached");
+    // STATUS says journal time is where the word left it.
+    assert_eq!(standing_of(&mut on_alpha).logical_us, hour);
+
+    // Armed after the word: a second pending order, its deadline 20 ms from
+    // the hour. The Host's next tick would land an hour behind the journal:
+    // the clock follows the operator, and time passes the deadline with no
+    // command of any client's.
+    let late = on_alpha.create("g", "order");
+    let by = Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = standing_of(&mut on_alpha).logical_us;
+        if now >= hour + 20_000 {
+            break;
+        }
+        assert!(
+            Instant::now() < by,
+            "the Host's clock stopped at the operator's word: journal time is {now} µs"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    host.stop().expect("the Host stops cleanly");
+    let (alpha, _) = Kernel::open(&dir.join("alpha"), options).expect("alpha closed");
+    let state = |node: u32| {
+        alpha
+            .state()
+            .machine()
+            .state_key_of(NodeId(node))
+            .expect("the node has a state")
+    };
+    assert_eq!(
+        state(early),
+        key("expired"),
+        "the deadline on the way fired"
+    );
+    assert_eq!(
+        state(late),
+        key("expired"),
+        "a deadline armed after the word fired under the Host's clock"
+    );
+    assert!(
+        alpha.logical_us() >= hour + 20_000,
+        "journal time passed the second deadline: {}",
+        alpha.logical_us()
+    );
+    alpha.close().expect("close");
+
+    // The ACK's `fired` is what the journal holds for the word's own unit:
+    // whether the Host's tick or the operator's word met the first deadline
+    // is the race of a live clock, and either way the reply is the journal's.
+    let units = journal_units(&dir.join("alpha"));
+    let unit = units
+        .iter()
+        .find(|unit| {
+            matches!(
+                unit.first(),
+                Some(RecordData::AdvanceTime { to_us }) if *to_us == hour
+            )
+        })
+        .expect("the operator's unit is journaled");
+    let timer_fired = |unit: &[RecordData]| -> Vec<(u32, String)> {
+        unit.iter()
+            .filter_map(|record| match record {
+                RecordData::Action {
+                    node,
+                    transition,
+                    actor: ActorClass::Timer,
+                    ..
+                } => Some((*node, transition.to_string())),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(advanced.fired, timer_fired(unit));
+    // And under an operator the word's record keeps the LSN a trusted
+    // subject's would have had: the allow's record closes the unit.
+    assert!(matches!(
+        unit.last(),
+        Some(RecordData::Authz { allow: true, .. })
+    ));
 }
 
 /// The command line: the arguments it takes, the refusals it names.

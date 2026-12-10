@@ -477,6 +477,9 @@ struct Conn {
     wire: Wire,
     /// What PARAMS said of the frame clamp: the crate refuses above it.
     max_frame: u64,
+    /// What PARAMS said of the host — kept for the session the crate makes
+    /// of this connection once READY came.
+    params: Option<lattice_client::Params>,
     /// The frames the crate read, in order.
     read: Vec<Frame>,
     /// The bytes of a frame the crate began.
@@ -503,6 +506,7 @@ impl Conn {
         Self {
             wire,
             max_frame: UNBOUNDED,
+            params: None,
             read: Vec::new(),
             begun: Vec::new(),
         }
@@ -925,13 +929,18 @@ struct Session {
     notices: Vec<(u64, u16)>,
 }
 
-/// A session the client crate made of a connection and its READY.
+/// A session the client crate made of a connection, what PARAMS said of
+/// the host, and its READY.
 fn session_over(
-    conn: Conn,
+    mut conn: Conn,
     ready: &TlvMap,
 ) -> Result<lattice_client::Session<Conn>, lattice_client::ClientError> {
     let bound = conn.max_frame;
-    lattice_client::Session::from_ready(conn, ready, bound, BUDGET)
+    let params = conn
+        .params
+        .take()
+        .expect("the connection sent its HELLO: PARAMS were read");
+    lattice_client::Session::from_ready(conn, ready, &params, bound, BUDGET)
 }
 
 impl Session {
@@ -1159,6 +1168,7 @@ fn hello_named(conn: &mut Conn, database: &str, caps: u64, client_max_frame: u64
     )
     .unwrap_or_else(|e| panic!("PARAMS: {e}"));
     conn.max_frame = params.max_frame.min(client_max_frame);
+    conn.params = Some(params.clone());
     params.raw
 }
 

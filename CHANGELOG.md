@@ -20,6 +20,32 @@ and, where a contract decision is involved, its DEC.
   answer one unit at a time under T-515 — which of them exist is said in
   TASKS.md's row.
 
+- **An operator may advance journal time over the wire (T-515, DEC-44 —
+  SPEC-02 §12.54).** `ADVANCE_TIME` from a session that holds `administer`
+  at its database — in the ceiling AND by a grant — moves journal time to
+  the word's µs: every deadline on the way fires in the word's own unit and
+  the ACK lists them. Before, the kernel refused every grant-checked
+  subject's `ADVANCE_TIME` ("journal time is the Host's to move"). A session
+  without `administer` is refused `FORBIDDEN`, naming the scope, and the
+  refusal is journaled as a denied read's is. At or before now is
+  `NOT_MONOTONE`; inside an explicit txn it is refused and ends it (DEC-53).
+
+- **The operator verbs answer over the wire, and `lattice-client` asks
+  them (T-515, DEC-44 and DEC-45).** `STATUS` — any session's: the
+  database's standing and the session's own open cursors and explicit
+  txn (none, open, or ended by a failure and not yet ended by name).
+  `CHECKPOINT` and `REINDEX` — `administer`: their reports. PARAMS says
+  the product's version the host runs (`server_version`). The ACKs of
+  `ROW_APPEND` and `ACTION` carry what the embedded tool prints — the
+  first key and how many rows; where the node came from, what an effect
+  spawned, which siblings it cancelled and why. In `lattice-client`:
+  `Operator`, `Request::AdvanceTime`, the `Ack`'s new fields,
+  `Session::status`, `checkpoint`, `reindex`, `advance_time`, and the
+  minor's guard (`ClientError::Minor`): no operator frame leaves for a
+  host whose PARAMS say an older minor. The database lifecycle's four
+  frames are assigned (DEC-44) and refused by name until the Host's arms
+  exist.
+
 - **T-514: the client library, `lattice-client` — the client half of the wire.**
   `lattice_client::open` takes a connection string, credentials (the socket's
   peer, a password by SCRAM-SHA-256, or a certificate) and an options value,
@@ -478,6 +504,15 @@ and, where a contract decision is involved, its DEC.
   profile, its log at `/var/log/latticedb/latticedb.log`.
 
 ### Fixed
+
+- **T-515: the Host's clock no longer stops behind an operator's
+  `ADVANCE_TIME` (ED-91).** The clock loop read any error from a tick as
+  "the kernel thread is gone" and ended — at debug level. The Host's own
+  clock never lands behind the journal, so nothing reached it; with an
+  operator's word ahead of the clock, the Host's next tick was
+  `NOT_MONOTONE` and journal time would have stood still for the rest of the
+  Host's life. Now the kernel thread names the case (`TickRefused::Behind`)
+  and the clock re-anchors where time is.
 
 - **T-514: the ACK of a transaction frame echoes the request's id (SPEC-02 §2,
   §12.19).** `TXN_BEGIN`, `TXN_COMMIT` and `TXN_ROLLBACK` were answered with

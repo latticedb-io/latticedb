@@ -2140,6 +2140,52 @@ impl Kernel {
         Ok(())
     }
 
+    /// May `subject` run an operator's verb on this database — `checkpoint`
+    /// or `reindex` (SPEC-02 §12.54, DEC-44)? `administer` in the session's
+    /// ceiling AND the catalog's grant at the database: the ceiling is not
+    /// the right. A refusal is `FORBIDDEN`, naming the scope, and — as a
+    /// denied read is — it is journaled: an `AUTHZ` record, a unit of its
+    /// own. An allow writes nothing.
+    pub fn authorize_admin(
+        &mut self,
+        subject: &Subject,
+        verb: &'static str,
+    ) -> Result<(), KernelError> {
+        self.owner_or_internal()?;
+        self.check_healthy()?;
+        use crate::authz::Authorizer;
+        use lattice_validate::RequiredScope;
+        let auth = Authorizer::new(&self.state);
+        if let Err(err) = auth.require(
+            subject,
+            RequiredScope::Administer,
+            &crate::authz::Resource::Database,
+        ) {
+            let record = crate::authz::record(
+                subject,
+                false,
+                &crate::authz::Checked {
+                    command: verb,
+                    scopes: vec!["administer"],
+                    targets: vec![crate::authz::Resource::Database.describe()],
+                },
+                Some("administer"),
+            );
+            self.commit_unit(vec![record])
+                .map_err(|e| KernelError::new(codes::INTERNAL, "", e.to_string()))?;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// How many open cursors are `session`'s — what STATUS reports for it.
+    pub fn cursors_of(&self, session: u64) -> usize {
+        self.cursors
+            .values()
+            .filter(|cursor| cursor.session == session)
+            .count()
+    }
+
     /// May `subject` watch the subtree rooted at `root` (SPEC-02 §12.18 b)?
     /// A root no grant covers is `FORBIDDEN`, naming the node and the
     /// scope — never an empty answer.

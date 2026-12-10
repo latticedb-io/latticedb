@@ -32,13 +32,18 @@ pub struct Session<T> {
     max_frame: u64,
     budget: Duration,
     binding: crate::client::ChannelBinding,
+    /// What PARAMS said of the host — boxed: a session is held by value,
+    /// and PARAMS whole is not small.
+    params: Box<crate::handshake::Params>,
 }
 
 impl<T: Transport> Session<T> {
-    /// The session READY made: its id, its secret, its token, its grant.
+    /// The session READY made: its id, its secret, its token, its grant —
+    /// over a host PARAMS described.
     pub fn from_ready(
         transport: T,
         ready: &TlvMap,
+        params: &crate::handshake::Params,
         max_frame: u64,
         budget: Duration,
     ) -> Result<Self, ClientError> {
@@ -86,6 +91,7 @@ impl<T: Transport> Session<T> {
             max_frame,
             budget,
             binding: crate::client::ChannelBinding::NotApplicable,
+            params: Box::new(params.clone()),
         })
     }
 
@@ -122,6 +128,42 @@ impl<T: Transport> Session<T> {
 
     pub fn session_id(&self) -> u64 {
         self.session_id
+    }
+
+    /// What PARAMS said of the host: its protocol version, its frame
+    /// clamp, the product's version it runs (SPEC-02 §12.54, DEC-44).
+    pub fn params(&self) -> &crate::handshake::Params {
+        &self.params
+    }
+
+    /// The host's protocol minor — what says which frames it has (DEC-44).
+    pub(crate) fn host_minor(&self) -> u16 {
+        self.params.minor()
+    }
+
+    /// The database's standing — STATUS, any session's to ask (SPEC-02
+    /// §12.54, DEC-44).
+    pub fn status(&mut self) -> Result<lattice_wire::operator::Standing, ClientError> {
+        crate::operator::status(self)
+    }
+
+    /// One checkpoint (CHECKPOINT), and its report — `administer`.
+    pub fn checkpoint(&mut self) -> Result<lattice_wire::operator::Checkpoint, ClientError> {
+        crate::operator::checkpoint(self)
+    }
+
+    /// The declared indices' views rebuilt (REINDEX) — `administer`.
+    pub fn reindex(&mut self) -> Result<lattice_wire::operator::Reindexed, ClientError> {
+        crate::operator::reindex(self)
+    }
+
+    /// An operator's word on journal time (ADVANCE_TIME): the time reached
+    /// and every deadline that fired on the way — `administer`.
+    pub fn advance_time(
+        &mut self,
+        to_us: u64,
+    ) -> Result<lattice_wire::operator::Advanced, ClientError> {
+        crate::operator::advance_time(self, to_us)
     }
 
     /// The secret CANCEL proves a right with.
@@ -434,7 +476,14 @@ mod tests {
     }
 
     fn over(wire: Scripted) -> Session<Scripted> {
-        Session::from_ready(wire, &ready(), 64 * 1024, BUDGET).expect("the session")
+        Session::from_ready(
+            wire,
+            &ready(),
+            &crate::handshake::own_params(),
+            64 * 1024,
+            BUDGET,
+        )
+        .expect("the session")
     }
 
     fn event() -> Frame {

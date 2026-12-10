@@ -58,6 +58,7 @@ const CONTROL: &[(u16, u16, &str)] = &[
     (control::FROM, 0x0097, "reply: from"),
     (control::SPAWNED, 0x0098, "reply: spawned"),
     (control::CANCELLED, 0x0099, "reply: cancelled"),
+    (control::REASON, 0x009B, "reply: cancelled — reason"),
 ];
 
 /// §12.54, DEC-44: the operator block.

@@ -37,6 +37,13 @@ pub enum ClientError {
     ServerNotVerified,
     /// What the caller asked for cannot be done as asked.
     Config(String),
+    /// The host is of an older minor of the protocol: the frame asked for
+    /// came by a later one, and is not sent (SPEC-02 §12.54, DEC-44).
+    Minor {
+        verb: &'static str,
+        need: u16,
+        host: u16,
+    },
 }
 
 impl ClientError {
@@ -75,6 +82,10 @@ impl fmt::Display for ClientError {
                 write!(f, "scram: the server sent no proof — it is not verified")
             }
             Self::Config(reason) => write!(f, "cannot connect: {reason}"),
+            Self::Minor { verb, need, host } => write!(
+                f,
+                "{verb} needs protocol minor {need}; the host's PARAMS say minor {host} — not sent"
+            ),
         }
     }
 }
@@ -97,6 +108,14 @@ impl From<io::Error> for ClientError {
 impl From<lattice_wire::frame::FrameError> for ClientError {
     fn from(e: lattice_wire::frame::FrameError) -> Self {
         Self::Frame(e.to_string())
+    }
+}
+
+/// A reply the wire crate's own codec could not read — a field missing or
+/// malformed, named by it.
+impl From<lattice_wire::commands::CommandError> for ClientError {
+    fn from(e: lattice_wire::commands::CommandError) -> Self {
+        Self::Frame(format!("a reply: {} ({})", e.detail, e.hint))
     }
 }
 

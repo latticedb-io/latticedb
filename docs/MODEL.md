@@ -398,7 +398,13 @@ checkpoint makes a stream seek again.
   never joins an explicit txn — time is a global fact — and a time unit that reaches the
   live state makes an open txn's commit `ORDER_CONFLICT`. Asked on the session's OWN
   connection inside its txn it is refused, and that refusal ends the txn as any does
-  (DEC-53, §8a).
+  (DEC-53, §8a). **[S]** Who may send it (SPEC-02 §12.54, DEC-44): the Host, under its
+  trusted subject — never checked; and a client holding `administer` at the database,
+  through the command's own gate (`state.authorize`): a refusal is `FORBIDDEN`, a
+  journaled deny of its own; an allow's record closes the word's unit, after the time
+  record and its firings, as for every command (SPEC-03 §9.12a). Until 2026-12-10 the
+  kernel refused every grant-checked subject — "journal time is the Host's to move";
+  §11 has it.
 - **[D] The engine fires `on_deadline` by its own authority**, whatever actors that
   transition declares (SPEC-01 §9: "the engine fires the `on_deadline` transition"); the
   actor gate is for invocations.
@@ -431,6 +437,12 @@ checkpoint makes a stream seek again.
   interval; no new parameter). `to_us` = journal time at the clock's origin + monotonic
   elapsed, so a reopen continues from the restored time and never moves back
   (`latticedb::clock::JournalClock`; the loop that runs it is T-319's `serve`).
+  **[D]** When an operator's `ADVANCE_TIME` moves journal time ahead of the clock, the
+  Host's next tick lands behind the journal: the kernel refuses it `NOT_MONOTONE` and
+  the kernel thread tells the clock where time is (`TickRefused::Behind { now_us }`);
+  the clock re-anchors there (`JournalClock::re_anchor`) and continues — a full
+  interval of quiet first, the next tick ahead of the operator's word. Before T-515 any
+  error from a tick ended the loop, at debug level (ED-91, §11).
 - **[D] Recovery rebuilds time from the journal**: `logical_us` is the last
   `ADVANCE_TIME` at or before the read epoch — before the checkpoint too, since the
   journal is never truncated (ED-15/ED-16) — and a restored cell's `written_us` is the
@@ -831,20 +843,32 @@ checkpoint makes a stream seek again.
   not the right. A refusal is `FORBIDDEN`, naming `administer`, and is
   journaled as a denied read is (an `AUTHZ` unit of one); an allow writes
   nothing.
-- **[D]** The four kernel verbs go through the database's kernel queue and
-  are authorized by the kernel (`Kernel::authorize_admin`); the lifecycle
-  verbs are authorized the same way through the session's database and then
-  run by the Host — a database created while the Host runs is served at once
-  (ED-52's live-registry half).
+- **[D]** The four kernel verbs go through the database's kernel queue.
+  STATUS asks no scope. CHECKPOINT and REINDEX are no command:
+  `Kernel::authorize_admin` is their gate. ADVANCE_TIME is `Command::AdvanceTime`
+  and passes `execute`'s own gate for commands — the same check, `administer` at the
+  database — journaled as every command is: a deny as a unit of its own, an allow's
+  record closing the word's unit (SPEC-03 §9.12a). The lifecycle verbs are
+  authorized the same way through the session's database and then run by the Host — a
+  database created while the Host runs is served at once (ED-52's live-registry half).
+  *Status (2026-12-10, T-515):* STATUS, ADVANCE_TIME, CHECKPOINT and REINDEX answer
+  over the wire; the lifecycle verbs are refused honestly until the Host's arms exist.
+- **[S]** A client sends an operator frame only to a host whose PARAMS say minor 1
+  or later: `lattice-client` refuses it before a frame leaves
+  (`ClientError::Minor`).
 - **[O]** Not over the wire, by design: `verify`, export/import,
   `rebuild-from-snapshot`, `user *`, `audit *` — files'.
 
 **The reply fields the wire did not carry — DEC-45 (SPEC-02 §12.55).**
 
 - **[S]** Additive tags at the end of ACKs: ROW_APPEND's `first_k` and
-  `count` (`0x0095`, `0x0096`); ACTION's `from`, `spawned`, `cancelled`
-  (`0x0097–0x0099`); NODE_READ's `epoch` (`0x00BC`). A reader that does not
-  know a tag never reads it.
+  `count` (`0x0095`, `0x0096`) — the first key written and how many rows,
+  the kernel's own `Reply::Rows`; ACTION's `from`, `spawned`, `cancelled`
+  (`0x0097–0x0099`) — a cancelled entry is `{node, reason}`, the engine's
+  own string (`0x009B` is `reason`: corrected 2026-12-10 on the evidence
+  of the first listener test, §11); NODE_READ's `epoch` (`0x00BC`). A
+  reader that does not know a tag never reads it; one of a pair alone is
+  malformed, never "none".
 - **[S]** Arrow, additive at the END: a snapshot's nodes batch gains
   `epoch`, its edges batch `kind_id`; a column page gains `lsn`; a
   `shared_key` page gains one `lsn` column per selected attribute; a
@@ -992,5 +1016,8 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-407 tests | serde_json's own wording for "not JSON" pinned as an exact string | it is the library's, and it moves with the input ("expected value" for `hello`, "trailing characters" for a timestamped text line) | the file, the line and the law are pinned; the library's wording by its ends |
 | T-521 F7 | "a code printed twice" read as one validator's reason (R7's `NOT_MONOTONE:`) | the mechanism is a lower layer's text carrying the code its `KernelError` names — and it doubled `CONTAINMENT` (R2) and a GUARD's unresolved reference (`ParamError`) the same way | a reason names no code, pinned per layer (`lattice-validate`, `lattice-engine`); SPEC-02 §12.47 (5) |
 | T-521 F2 | the example configuration's test found an empty log and was read as a race in the test | the file writer is non-blocking and its guard sat in a static, which is never dropped: a one-shot process ended before its lines were written — 16 of 20 audit logs came out empty | `logging::flush` before a process ends; SPEC-02 §12.47 (4) |
-| T-521 F1 | a vector's `k = 0` row taken as "a scalar with a hidden tail" — the count was the fix |
-| T-322/T-320 kernel | a failed command's txn ended in the kernel and stayed ended only by the listener's latch: through library calls the session's next command ran as auto-commit, and WPT-1.1's "identical command semantics" was read as met | the same sequence must mean the same at every reach distance (WPT-1.1); §12.30's rule was the listener's because a client pipelines, but the hazard — a write meant to be transactional running as auto-commit after an ignored error — is a library caller's too | found by T-514's three-distance comparison; DEC-53 (SPEC-02 §12.53): the kernel holds the rule (T-526) | a vector with no cell at `k = 0` (`skip=<n>`, explicit keys) had no row at all | `GraphView.vectors` lists every vector that holds cells, §5 above |
+| T-521 F1 | a vector's `k = 0` row taken as "a scalar with a hidden tail" | a vector with no cell at `k = 0` (`skip=<n>`, explicit keys) had no row at all | `GraphView.vectors` lists every vector that holds cells, §5 above |
+| T-322/T-320 kernel | a failed command's txn ended in the kernel and stayed ended only by the listener's latch: through library calls the session's next command ran as auto-commit, and WPT-1.1's "identical command semantics" was read as met | the same sequence must mean the same at every reach distance (WPT-1.1); §12.30's rule was the listener's because a client pipelines, but the hazard — a write meant to be transactional running as auto-commit after an ignored error — is a library caller's too | found by T-514's three-distance comparison; DEC-53 (SPEC-02 §12.53): the kernel holds the rule (T-526) |
+| T-515 kernel | "ADVANCE_TIME is already authorized with `administer` by planning" — read off the arm's `checked.scopes.push("administer")` | the arm refused EVERY grant-checked subject ("journal time is the Host's to move"): a refusal dressed as a scope, and a test pinned it — a client's ADVANCE_TIME would have been refused always, against DEC-44 | DEC-44's law in the arm itself (`state.authorize`: `administer` at the database; the Host's trusted subject is never checked); `kernel_authz::write_scope_administer_and_journal_time`; DEC-44's wording made precise |
+| T-515 Host clock | the clock loop's "any error from a tick = the kernel thread is gone" read as harmless: the Host's own clock never lands behind the journal | an operator's ADVANCE_TIME ahead of the clock makes the Host's next tick `NOT_MONOTONE`: the loop STOPPED, at debug level — journal time would have stood still for the rest of the Host's life | `TickRefused::Behind { now_us }` → `JournalClock::re_anchor`; `host_serve::an_operators_advance_time_moves_journal_time_and_the_host_clock_follows` (fails in 10 s without it); ED-91 |
+| T-515 wire | ACTION's `cancelled` entries written in DEC-45 as `{node, transition}` — read off the tool's field name | the kernel answers `(node, reason)`: the engine's own string, `cancel_siblings: superseded by NodeId(3)`; the embedded tool prints only the count, so nothing had ever read an entry | the tag is `reason` (`control::tags::REASON`, `0x009B`); DEC-45 (2) corrected the same day, before release; `operator_block::an_actions_ack_carries_where_it_came_from_what_it_spawned_and_what_it_cancelled` |

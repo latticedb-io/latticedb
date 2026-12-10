@@ -501,6 +501,21 @@ fn clock_loop(
                     );
                 }
                 Ok(_) => {}
+                Err(ServeError::ClockBehind { now_us }) => {
+                    // An operator's `ADVANCE_TIME` moved journal time ahead
+                    // of the clock (SPEC-02 §12.54, DEC-44). The clock
+                    // follows: its origin moves to where time is, and the
+                    // next tick lands ahead of the operator's word.
+                    tracing::info!(
+                        target: "latticedb::clock",
+                        event = "clock.re_anchored",
+                        database = %key,
+                        now_us,
+                        tick_us = to_us,
+                        "journal time is ahead of the clock: an operator moved it"
+                    );
+                    clock.re_anchor(now_us);
+                }
                 Err(e) => {
                     // The listener is shutting down, or the kernel thread
                     // is gone: nothing to advance any more.

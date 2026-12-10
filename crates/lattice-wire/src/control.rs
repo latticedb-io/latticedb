@@ -71,15 +71,19 @@ pub mod tags {
     pub const STATE: u16 = 0x0094;
     /// `u64` — ACK of ROW_APPEND: the first key written (DEC-45).
     pub const FIRST_K: u16 = 0x0095;
-    /// `u32` — ACK of ROW_APPEND: how many cells (DEC-45).
+    /// `u32` — ACK of ROW_APPEND: how many rows were written — the kernel's
+    /// `Reply::Rows { first_k, count }` (DEC-45).
     pub const COUNT: u16 = 0x0096;
     /// `string` — ACK of ACTION: the state the node left (DEC-45).
     pub const FROM: u16 = 0x0097;
     /// `list<u32>` — ACK of ACTION: the nodes an effect spawned (DEC-45).
     pub const SPAWNED: u16 = 0x0098;
-    /// `list<entry {node, transition}>` — ACK of ACTION: what a sibling's
-    /// action cancelled (DEC-45).
+    /// `list<entry {node, reason}>` — ACK of ACTION: the siblings an effect
+    /// cancelled (DEC-45).
     pub const CANCELLED: u16 = 0x0099;
+    /// `string` — an entry of ACK's `cancelled`: why the engine cancelled
+    /// the sibling, as the kernel answers it (DEC-45).
+    pub const REASON: u16 = 0x009B;
 }
 
 /// The operator block (SPEC-02 §12.54, DEC-44): `0x0190–0x01AE`, scoped per

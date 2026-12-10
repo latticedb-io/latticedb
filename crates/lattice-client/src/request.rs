@@ -6,9 +6,11 @@ use crate::session::Session;
 use crate::transport::Transport;
 use lattice_core::value::Value;
 use lattice_schema::txn::SchemaOp;
+use lattice_wire::ack;
 use lattice_wire::commands::column_tags as col;
 use lattice_wire::commands::link_tags as lt;
 use lattice_wire::commands::tags as w;
+use lattice_wire::control::operator_tags as op;
 use lattice_wire::control::tags as c;
 use lattice_wire::frame::{Frame, FrameType};
 use lattice_wire::schema::schema_tags as st;
@@ -80,6 +82,10 @@ pub enum Request {
     SchemaTxn { ops: Vec<SchemaOp> },
     /// `TXN_BEGIN`, `TXN_COMMIT` or `TXN_ROLLBACK` (§5).
     Txn(Txn),
+    /// `ADVANCE_TIME` — an operator's word on journal time, in µs (SPEC-02
+    /// §12.54, DEC-44): monotone, never inside an explicit txn, and
+    /// `administer` at the database.
+    AdvanceTime { to_us: u64 },
 }
 
 /// Who invokes an action: the client classes the wire carries (§7).
@@ -312,12 +318,20 @@ impl Request {
                 Txn::Commit => FrameType::TxnCommit,
                 Txn::Rollback => FrameType::TxnRollback,
             },
+            Request::AdvanceTime { to_us } => {
+                map.put_u64(op::TO_US, to_us);
+                FrameType::AdvanceTime
+            }
         };
         (frame_type, map)
     }
 
-    /// Send it and return the server's frame; its refusal is the error.
+    /// Send it and return the server's frame; its refusal is the error. An
+    /// operator frame leaves only for a host of its minor (DEC-44).
     pub fn send_with<T: Transport>(self, session: &mut Session<T>) -> Result<Frame, ClientError> {
+        if let Request::AdvanceTime { .. } = self {
+            crate::operator::need_minor(session, "ADVANCE_TIME")?;
+        }
         let (frame_type, map) = self.into_frame(session.reserve_id());
         session.send_built(frame_type, map)
     }
@@ -355,6 +369,15 @@ pub struct Ack {
     pub lsns: Option<(u64, u64)>,
     /// `SCHEMA_TXN`: the epoch it brought.
     pub schema_epoch: Option<u64>,
+    /// `ROW_APPEND`: the first key written and how many cells (SPEC-02
+    /// §12.55, DEC-45). `None` from a host of the minor before them.
+    pub appended: Option<ack::Appended>,
+    /// `ACTION`: the state the node left, what an effect spawned and what
+    /// was cancelled (DEC-45). `None` from a host of the minor before them.
+    pub acted: Option<ack::Acted>,
+    /// `ADVANCE_TIME`: the time reached and every deadline that fired
+    /// (SPEC-02 §12.54, DEC-44).
+    pub advanced: Option<lattice_wire::operator::Advanced>,
 }
 
 fn missing(frame: &'static str, field: &'static str) -> ClientError {
@@ -385,6 +408,15 @@ pub fn ack_of(reply: &Frame) -> Result<Ack, ClientError> {
             _ => None,
         },
         schema_epoch: t.get_u64(st::SCHEMA_EPOCH),
+        appended: ack::decode_appended(&t)?,
+        acted: ack::decode_acted(&t)?,
+        advanced: match t.get_u64(op::TO_US) {
+            Some(to_us) => Some(lattice_wire::operator::Advanced {
+                to_us,
+                fired: lattice_wire::operator::decode_fired(&t)?,
+            }),
+            None => None,
+        },
     })
 }
 
@@ -420,6 +452,7 @@ mod tests {
                 queue.push(&Frame::new(FrameType::Ack, ack.encode()));
             }),
             &ready,
+            &crate::handshake::own_params(),
             64 * 1024,
             Duration::from_secs(5),
         )
@@ -686,6 +719,9 @@ mod tests {
                 state: Some("running".into()),
                 lsns: None,
                 schema_epoch: None,
+                appended: None,
+                acted: None,
+                advanced: None,
             }
         );
         assert_eq!(
@@ -727,5 +763,70 @@ mod tests {
                 field: "request_id"
             })
         ));
+    }
+
+    /// DEC-45: an ACK carries what the append and the action said, read
+    /// through `ack_of` — and what ADVANCE_TIME said (DEC-44). An ACK of an
+    /// older host has none of it; one of the append's two fields alone is
+    /// malformed, never "none".
+    #[test]
+    fn an_ack_reads_the_appends_and_the_action_s_and_the_time_s_fields() {
+        use lattice_wire::operator;
+        let mut t = TlvMap::new();
+        t.request_id(3);
+        t.put(tags::NODE, 4u32.to_le_bytes().to_vec());
+        ack::put_appended(
+            &mut t,
+            &ack::Appended {
+                first_k: 7,
+                count: 3,
+            },
+        );
+        let appended = ack_of(&Frame::new(FrameType::Ack, t.encode())).expect("the ACK");
+        assert_eq!(appended.node, Some(4));
+        assert_eq!(
+            appended.appended,
+            Some(ack::Appended {
+                first_k: 7,
+                count: 3
+            })
+        );
+        assert_eq!((appended.acted, appended.advanced), (None, None));
+
+        let acted = ack::Acted {
+            from: "open".into(),
+            spawned: vec![5, 6],
+            cancelled: vec![(2, "cancel_siblings: superseded by NodeId(1)".into())],
+        };
+        let mut t = TlvMap::new();
+        t.request_id(4);
+        t.put_str(tags::STATE, "running");
+        ack::put_acted(&mut t, &acted);
+        let action = ack_of(&Frame::new(FrameType::Ack, t.encode())).expect("the ACK");
+        assert_eq!(action.state, Some("running".into()));
+        assert_eq!(action.acted, Some(acted));
+        assert_eq!((action.appended, action.advanced), (None, None));
+
+        let advanced = operator::Advanced {
+            to_us: 42,
+            fired: vec![(9, "expire".to_string())],
+        };
+        let mut t = TlvMap::new();
+        t.request_id(5);
+        operator::put_advanced(&mut t, &advanced);
+        let time = ack_of(&Frame::new(FrameType::Ack, t.encode())).expect("the ACK");
+        assert_eq!(time.advanced, Some(advanced));
+        assert_eq!((time.appended, time.acted), (None, None));
+
+        let mut half = TlvMap::new();
+        half.request_id(6);
+        half.put_u64(tags::FIRST_K, 1);
+        assert!(
+            matches!(
+                ack_of(&Frame::new(FrameType::Ack, half.encode())),
+                Err(ClientError::Frame(_))
+            ),
+            "`first_k` without `count` is malformed"
+        );
     }
 }

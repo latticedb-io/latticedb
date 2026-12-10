@@ -5,6 +5,7 @@ use crate::error::ClientError;
 use crate::frame::{read_frame, send_frame};
 use crate::scram::Scram;
 use crate::transport::{Tls, Transport};
+use lattice_wire::control::operator_tags as op;
 use lattice_wire::control::tags as c;
 use lattice_wire::frame::{Frame, FrameType};
 use lattice_wire::handshake::WIRE_PROTOCOL_VERSION;
@@ -19,8 +20,57 @@ pub struct Params {
     /// The host's clamp: the largest frame it takes.
     pub max_frame: u64,
     pub resume_ttl_s: Option<u64>,
+    /// The product's version the host runs (SPEC-02 §12.54, DEC-44) — the
+    /// one version the workspace carries; what a client's `status` prints
+    /// as `version`. `None` from a host of the minor before the tag.
+    pub server_version: Option<String>,
     /// PARAMS whole, for what a caller reads beyond these.
     pub raw: TlvMap,
+}
+
+impl Params {
+    /// PARAMS' payload, read.
+    pub fn of_payload(payload: &[u8]) -> Result<Self, ClientError> {
+        let t = TlvMap::decode(payload)?;
+        Ok(Self {
+            protocol_version: u32_of("PARAMS", &t, c::PROTOCOL_VERSION)?,
+            capabilities: t
+                .get_u64(c::CAPABILITIES)
+                .ok_or_else(|| field("PARAMS", "capabilities"))?,
+            max_frame: t
+                .get_u64(c::MAX_FRAME)
+                .ok_or_else(|| field("PARAMS", "max_frame"))?,
+            resume_ttl_s: t.get_u64(c::RESUME_TTL),
+            server_version: t.get_str(op::SERVER_VERSION).map(str::to_string),
+            raw: t,
+        })
+    }
+
+    /// The protocol's major the host runs.
+    pub fn major(&self) -> u16 {
+        (self.protocol_version >> 16) as u16
+    }
+
+    /// The protocol's minor the host runs — what says which frames it has
+    /// (SPEC-02 §12.54, DEC-44).
+    pub fn minor(&self) -> u16 {
+        self.protocol_version as u16
+    }
+}
+
+/// PARAMS of a host of this crate's own version — what a session over a
+/// scripted transport is told.
+#[cfg(test)]
+pub(crate) fn own_params() -> Params {
+    let mut t = TlvMap::new();
+    t.put(
+        c::PROTOCOL_VERSION,
+        WIRE_PROTOCOL_VERSION.to_le_bytes().to_vec(),
+    );
+    t.put_u64(c::CAPABILITIES, 0);
+    t.put_u64(c::MAX_FRAME, 64 * 1024);
+    t.put_str(op::SERVER_VERSION, "0.0.0-test");
+    Params::of_payload(&t.encode()).expect("PARAMS")
 }
 
 /// How AUTH ended: a READY's payload, or the server's refusal.
@@ -88,18 +138,7 @@ pub fn hello(
             });
         }
     }
-    let t = TlvMap::decode(&frame.payload)?;
-    Ok(Params {
-        protocol_version: u32_of("PARAMS", &t, c::PROTOCOL_VERSION)?,
-        capabilities: t
-            .get_u64(c::CAPABILITIES)
-            .ok_or_else(|| field("PARAMS", "capabilities"))?,
-        max_frame: t
-            .get_u64(c::MAX_FRAME)
-            .ok_or_else(|| field("PARAMS", "max_frame"))?,
-        resume_ttl_s: t.get_u64(c::RESUME_TTL),
-        raw: t,
-    })
+    Params::of_payload(&frame.payload)
 }
 
 /// STARTTLS: the frame, then the handshake on the same stream.
@@ -402,5 +441,41 @@ mod tests {
         )
         .expect("the exchange completes");
         assert!(matches!(end, AuthEnd::Ready(_)));
+    }
+
+    /// PARAMS says the protocol's major and minor, and — from the minor of
+    /// the operator block — the product's version the host runs (DEC-44); a
+    /// host of an older minor says none. A PARAMS without the version of
+    /// the protocol is not PARAMS.
+    #[test]
+    fn params_are_read_whole_or_without_the_product_s_version() {
+        let mut t = TlvMap::new();
+        t.put(
+            c::PROTOCOL_VERSION,
+            WIRE_PROTOCOL_VERSION.to_le_bytes().to_vec(),
+        );
+        t.put_u64(c::CAPABILITIES, 7);
+        t.put_u64(c::MAX_FRAME, 4096);
+        let bare = Params::of_payload(&t.encode()).expect("PARAMS");
+        assert_eq!((bare.major(), bare.minor()), (1, 1));
+        assert_eq!(bare.server_version, None);
+        assert_eq!((bare.capabilities, bare.max_frame), (7, 4096));
+        t.put_str(op::SERVER_VERSION, "0.1.0-alpha.1");
+        t.put_u64(c::RESUME_TTL, 300);
+        let said = Params::of_payload(&t.encode()).expect("PARAMS");
+        assert_eq!(said.server_version.as_deref(), Some("0.1.0-alpha.1"));
+        assert_eq!(said.resume_ttl_s, Some(300));
+        assert_eq!(
+            said.raw.get_str(op::SERVER_VERSION),
+            Some("0.1.0-alpha.1"),
+            "PARAMS whole is kept"
+        );
+        assert!(matches!(
+            Params::of_payload(&TlvMap::new().encode()),
+            Err(ClientError::Field {
+                frame: "PARAMS",
+                ..
+            })
+        ));
     }
 }

@@ -641,16 +641,19 @@ impl EngineState {
                 (checked, v)
             }
             Command::AdvanceTime { .. } => {
-                // The Host moves journal time with its trusted subject.
+                // The Host moves journal time under its trusted subject,
+                // which is never checked. A client's ADVANCE_TIME is an
+                // operator's word (SPEC-02 §12.54, DEC-44): it asks for
+                // `administer` at the database, as CHECKPOINT and REINDEX do.
                 let mut checked = Checked::empty("ADVANCE_TIME");
-                checked.scopes.push("administer");
-                checked.targets.push("journal time".into());
-                let err = KernelError::new(
-                    codes::FORBIDDEN,
-                    "journal time is the Host's to move",
-                    format!("subject `{}` may not advance it", subject.id),
+                let verdict = check(
+                    &auth,
+                    subject,
+                    &mut checked,
+                    S::Administer,
+                    Resource::Database,
                 );
-                (checked, Err(err))
+                (checked, verdict)
             }
         };
         match verdict {
