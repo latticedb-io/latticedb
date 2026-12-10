@@ -144,6 +144,8 @@ pub mod node_tags {
     pub const TAIL: u16 = 0x00B9;
     /// `u64` — a previewed cell's key.
     pub const K: u16 = 0x00BA;
+    /// `u64` — the node's row epoch (SPEC-02 §12.55, DEC-45).
+    pub const EPOCH: u16 = 0x00BC;
 }
 
 /// A DATA_ARROW frame's header (the Arrow payload's metadata).

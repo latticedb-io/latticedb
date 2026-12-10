@@ -65,6 +65,21 @@ pub enum FrameType {
     // watch 0x50–0x5F
     WatchSub,
     WatchUnsub,
+    // The operator block 0x60–0x6F (SPEC-02 §12.54, DEC-44): the database's
+    // standing and the operator's verbs, then the Host's registry.
+    /// The database's standing — any authenticated session.
+    Status,
+    /// One checkpoint (`administer`).
+    Checkpoint,
+    /// Journal time to reach (`administer`).
+    AdvanceTime,
+    /// Rebuild the declared indices' views (`administer`).
+    Reindex,
+    /// The Host's databases (`administer`).
+    DatabaseList,
+    DatabaseStatus,
+    DatabaseCreate,
+    DatabaseDrop,
 }
 
 impl FrameType {
@@ -111,6 +126,14 @@ impl FrameType {
             FrameType::Event => 0x42,
             FrameType::WatchSub => 0x50,
             FrameType::WatchUnsub => 0x51,
+            FrameType::Status => 0x60,
+            FrameType::Checkpoint => 0x61,
+            FrameType::AdvanceTime => 0x62,
+            FrameType::Reindex => 0x63,
+            FrameType::DatabaseList => 0x64,
+            FrameType::DatabaseStatus => 0x65,
+            FrameType::DatabaseCreate => 0x66,
+            FrameType::DatabaseDrop => 0x67,
         }
     }
 
@@ -157,6 +180,14 @@ impl FrameType {
             0x42 => FrameType::Event,
             0x50 => FrameType::WatchSub,
             0x51 => FrameType::WatchUnsub,
+            0x60 => FrameType::Status,
+            0x61 => FrameType::Checkpoint,
+            0x62 => FrameType::AdvanceTime,
+            0x63 => FrameType::Reindex,
+            0x64 => FrameType::DatabaseList,
+            0x65 => FrameType::DatabaseStatus,
+            0x66 => FrameType::DatabaseCreate,
+            0x67 => FrameType::DatabaseDrop,
             _ => return None,
         })
     }

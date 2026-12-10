@@ -818,6 +818,41 @@ checkpoint makes a stream seek again.
   flag closes at once: nothing was sent, there is nothing to protect.
 - **[S]** No parameter was added: the budget is the keepalive's.
 
+**The operator verbs and the database lifecycle over the wire — DEC-44 (SPEC-02 §12.54).**
+
+- **[S]** One family, the operator block `0x60–0x6F`: `STATUS · CHECKPOINT ·
+  ADVANCE_TIME · REINDEX · DATABASE_LIST · DATABASE_STATUS · DATABASE_CREATE ·
+  DATABASE_DROP`, each a request with `request_id`, answered by ACK or ERROR.
+  Their tags are one block, `0x0190–0x01AE`, scoped per frame type; PARAMS
+  gains `server_version`. Additive types come by a minor version: the
+  protocol is **1.1** — a host takes a lower or an equal minor only.
+- **[S]** `status`: any authenticated session. The rest: `administer` in the
+  session's ceiling AND the catalog's grant at its database — the ceiling is
+  not the right. A refusal is `FORBIDDEN`, naming `administer`, and is
+  journaled as a denied read is (an `AUTHZ` unit of one); an allow writes
+  nothing.
+- **[D]** The four kernel verbs go through the database's kernel queue and
+  are authorized by the kernel (`Kernel::authorize_admin`); the lifecycle
+  verbs are authorized the same way through the session's database and then
+  run by the Host — a database created while the Host runs is served at once
+  (ED-52's live-registry half).
+- **[O]** Not over the wire, by design: `verify`, export/import,
+  `rebuild-from-snapshot`, `user *`, `audit *` — files'.
+
+**The reply fields the wire did not carry — DEC-45 (SPEC-02 §12.55).**
+
+- **[S]** Additive tags at the end of ACKs: ROW_APPEND's `first_k` and
+  `count` (`0x0095`, `0x0096`); ACTION's `from`, `spawned`, `cancelled`
+  (`0x0097–0x0099`); NODE_READ's `epoch` (`0x00BC`). A reader that does not
+  know a tag never reads it.
+- **[S]** Arrow, additive at the END: a snapshot's nodes batch gains
+  `epoch`, its edges batch `kind_id`; a column page gains `lsn`; a
+  `shared_key` page gains one `lsn` column per selected attribute; a
+  snapshot's frame carries five streams from 1.1 — the three of §12.32 (e),
+  then `cell_lsns` and `vector_spans` (long, keyed by `node_id`).
+- **[O]** ACTION's `payload` is a request field the wire takes none of;
+  what the tool does about it over the wire is T-516's to say.
+
 ## 8b. The client's door — the connection string (T-513) [S]
 
 Every statement here is SPEC-02 §12.43 (DEC-43), restated; the readings R6 of

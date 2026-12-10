@@ -68,12 +68,24 @@ fn wpt_3_2_major_version_gate() {
     assert!(matches!(err, HandshakeError::VersionMismatch { .. }));
     assert!(format!("{err}").contains("VERSION_MISMATCH"));
 
-    // 1.1 (higher minor than server 1.0) → rejected (server accepts LOWER).
-    let v1_1 = (1u32 << 16) | 1;
-    assert!(process_hello(v1_1, 0, server_caps(), 300, 1 << 24).is_err());
+    // A HIGHER minor than the server's is refused (it accepts a lower or an
+    // equal one only); a lower one is taken — additive types only. Said
+    // against the server's own version, not a literal: the minor is 1 since
+    // the operator block (DEC-44) and was 0 before it.
+    let higher = WIRE_PROTOCOL_VERSION + 1;
+    assert!(process_hello(higher, 0, server_caps(), 300, 1 << 24).is_err());
+    let lower = WIRE_PROTOCOL_VERSION - 1;
+    if lower >> 16 == WIRE_PROTOCOL_VERSION >> 16 {
+        assert!(
+            process_hello(lower, 0, server_caps(), 300, 1 << 24).is_ok(),
+            "a lower minor is taken"
+        );
+    }
 
-    // 1.0 (exact) → accepted.
-    assert!(process_hello(WIRE_PROTOCOL_VERSION, 0, server_caps(), 300, 1 << 24).is_ok());
+    // The server's own version (exact) → accepted, and answered as its own.
+    let negotiated = process_hello(WIRE_PROTOCOL_VERSION, 0, server_caps(), 300, 1 << 24)
+        .expect("the server's own version");
+    assert_eq!(negotiated.protocol_version, WIRE_PROTOCOL_VERSION);
 }
 
 /// WPT-3.3: PROXY v2 signature on a non-proxy listener — the footgun guard.

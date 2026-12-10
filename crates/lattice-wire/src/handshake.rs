@@ -23,7 +23,9 @@
 use std::fmt;
 
 pub const WIRE_PROTOCOL_MAJOR: u16 = 1;
-pub const WIRE_PROTOCOL_MINOR: u16 = 0;
+/// 1 with the operator block and the replies' additive fields (SPEC-02
+/// §12.54–§12.55, DEC-44, DEC-45): additive types come by a minor version.
+pub const WIRE_PROTOCOL_MINOR: u16 = 1;
 
 /// Packed `major<<16|minor`.
 pub const WIRE_PROTOCOL_VERSION: u32 =

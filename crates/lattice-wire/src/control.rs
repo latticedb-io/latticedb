@@ -69,4 +69,84 @@ pub mod tags {
     pub const LAST_LSN: u16 = 0x0093;
     /// `string` — ACK of ACTION: the state reached.
     pub const STATE: u16 = 0x0094;
+    /// `u64` — ACK of ROW_APPEND: the first key written (DEC-45).
+    pub const FIRST_K: u16 = 0x0095;
+    /// `u32` — ACK of ROW_APPEND: how many cells (DEC-45).
+    pub const COUNT: u16 = 0x0096;
+    /// `string` — ACK of ACTION: the state the node left (DEC-45).
+    pub const FROM: u16 = 0x0097;
+    /// `list<u32>` — ACK of ACTION: the nodes an effect spawned (DEC-45).
+    pub const SPAWNED: u16 = 0x0098;
+    /// `list<entry {node, transition}>` — ACK of ACTION: what a sibling's
+    /// action cancelled (DEC-45).
+    pub const CANCELLED: u16 = 0x0099;
+}
+
+/// The operator block (SPEC-02 §12.54, DEC-44): `0x0190–0x01AE`, scoped per
+/// frame type. `0x01AF–0x01BF` stays reserved to the block.
+pub mod operator_tags {
+    /// `u64` — ADVANCE_TIME: the journal time to reach, in µs.
+    pub const TO_US: u16 = 0x0190;
+    /// `string` — DATABASE_STATUS / CREATE / DROP: the database's key.
+    pub const KEY: u16 = 0x0191;
+    /// `string` — PARAMS: the product's version.
+    pub const SERVER_VERSION: u16 = 0x0192;
+    /// `u32` — the database's id.
+    pub const DATABASE_ID: u16 = 0x0193;
+    /// `u64` — the MANIFEST's generation.
+    pub const GENERATION: u16 = 0x0194;
+    /// `u64` — the MANIFEST's snapshot id.
+    pub const SNAPSHOT_ID: u16 = 0x0195;
+    /// `u64` — the catalog's epoch.
+    pub const SCHEMA_EPOCH: u16 = 0x0196;
+    /// `u64` — STATUS: the last LSN.
+    pub const LAST_LSN: u16 = 0x0197;
+    /// `u64` — STATUS: journal time, µs.
+    pub const LOGICAL_US: u16 = 0x0198;
+    /// `u64` — STATUS: the journal beyond the last checkpoint, in bytes.
+    pub const JOURNAL_BYTES_SINCE_CHECKPOINT: u16 = 0x0199;
+    /// `u64` — STATUS: the automatic checkpoints run since open.
+    pub const AUTO_CHECKPOINTS: u16 = 0x019A;
+    /// `u64` — STATUS: those that failed.
+    pub const CHECKPOINT_FAILURES: u16 = 0x019B;
+    /// `u32` — STATUS: the session's open cursors.
+    pub const CURSORS_OPEN: u16 = 0x019C;
+    /// `u64` — STATUS: reads served from an index.
+    pub const INDEX_HITS: u16 = 0x019D;
+    /// `u64` — STATUS: reads that scanned.
+    pub const INDEX_SCANS: u16 = 0x019E;
+    /// `u8` — STATUS: the session's explicit txn — 0 none, 1 open, 2 ended
+    /// by a failure and not yet ended by name (DEC-53).
+    pub const TXN: u16 = 0x019F;
+    /// `u64` — CHECKPOINT / DATABASE_STATUS: the parts.
+    pub const PARTS: u16 = 0x01A0;
+    /// `u64` — CHECKPOINT: the cells.
+    pub const CELLS: u16 = 0x01A1;
+    /// `u64` — CHECKPOINT: the LSN the snapshot was made at.
+    pub const CREATED_LSN: u16 = 0x01A2;
+    /// `list<entry {node, transition}>` — ADVANCE_TIME: every deadline that
+    /// fired, in firing order.
+    pub const FIRED: u16 = 0x01A3;
+    /// `u32` — a fired deadline's node.
+    pub const NODE: u16 = 0x01A4;
+    /// `string` — a fired deadline's transition.
+    pub const TRANSITION: u16 = 0x01A5;
+    /// `u64` — REINDEX: the views.
+    pub const VIEWS: u16 = 0x01A6;
+    /// `u64` — REINDEX: the rebuilds.
+    pub const REBUILDS: u16 = 0x01A7;
+    /// `list<entry {key, database_id, path, present}>` — DATABASE_LIST.
+    pub const DATABASES: u16 = 0x01A8;
+    /// `string` — a listed database's key.
+    pub const LISTED_KEY: u16 = 0x01A9;
+    /// `u32` — a listed database's id.
+    pub const LISTED_DATABASE_ID: u16 = 0x01AA;
+    /// `string` — a database's path on the Host.
+    pub const PATH: u16 = 0x01AB;
+    /// `u8` — a database is present in the registry.
+    pub const PRESENT: u16 = 0x01AC;
+    /// `u64` — DATABASE_STATUS: the MANIFEST's journal offset.
+    pub const JOURNAL_OFFSET: u16 = 0x01AD;
+    /// `u8` — DATABASE_DROP: 1.
+    pub const DROPPED: u16 = 0x01AE;
 }

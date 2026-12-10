@@ -10,6 +10,16 @@ and, where a contract decision is involved, its DEC.
 
 ### Added
 
+- **The wire's protocol is 1.1 — the operator block (T-515, DEC-44 and
+  DEC-45, SPEC-02 §12.54–§12.55).** Eight frame types are assigned and
+  pinned by the registry golden: `STATUS`, `CHECKPOINT`, `ADVANCE_TIME`,
+  `REINDEX` and the database lifecycle (`DATABASE_LIST`, `DATABASE_STATUS`,
+  `DATABASE_CREATE`, `DATABASE_DROP`), with their tags and the replies'
+  additive fields. A 1.1 host takes a 1.0 client's HELLO as before; a 1.0
+  host refuses a 1.1 client `VERSION_MISMATCH`. The frames themselves
+  answer one unit at a time under T-515 — which of them exist is said in
+  TASKS.md's row.
+
 - **T-514: the client library, `lattice-client` — the client half of the wire.**
   `lattice_client::open` takes a connection string, credentials (the socket's
   peer, a password by SCRAM-SHA-256, or a certificate) and an options value,

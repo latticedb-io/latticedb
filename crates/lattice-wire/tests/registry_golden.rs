@@ -9,6 +9,7 @@ use lattice_wire::commands::codes;
 use lattice_wire::commands::column_tags as column;
 use lattice_wire::commands::link_tags as link;
 use lattice_wire::commands::tags as write;
+use lattice_wire::control::operator_tags as operator;
 use lattice_wire::control::tags as control;
 use lattice_wire::frame::{Frame, FrameType};
 use lattice_wire::handshake::Capabilities;
@@ -51,6 +52,55 @@ const CONTROL: &[(u16, u16, &str)] = &[
     (control::FIRST_LSN, 0x0092, "reply: first_lsn"),
     (control::LAST_LSN, 0x0093, "reply: last_lsn"),
     (control::STATE, 0x0094, "reply: state"),
+    // §12.55, DEC-45: the replies' additive fields.
+    (control::FIRST_K, 0x0095, "reply: first_k"),
+    (control::COUNT, 0x0096, "reply: count"),
+    (control::FROM, 0x0097, "reply: from"),
+    (control::SPAWNED, 0x0098, "reply: spawned"),
+    (control::CANCELLED, 0x0099, "reply: cancelled"),
+];
+
+/// §12.54, DEC-44: the operator block.
+const OPERATOR: &[(u16, u16, &str)] = &[
+    (operator::TO_US, 0x0190, "to_us"),
+    (operator::KEY, 0x0191, "key"),
+    (operator::SERVER_VERSION, 0x0192, "server_version"),
+    (operator::DATABASE_ID, 0x0193, "database_id"),
+    (operator::GENERATION, 0x0194, "generation"),
+    (operator::SNAPSHOT_ID, 0x0195, "snapshot_id"),
+    (operator::SCHEMA_EPOCH, 0x0196, "schema_epoch"),
+    (operator::LAST_LSN, 0x0197, "last_lsn"),
+    (operator::LOGICAL_US, 0x0198, "logical_us"),
+    (
+        operator::JOURNAL_BYTES_SINCE_CHECKPOINT,
+        0x0199,
+        "journal_bytes_since_checkpoint",
+    ),
+    (operator::AUTO_CHECKPOINTS, 0x019A, "auto_checkpoints"),
+    (operator::CHECKPOINT_FAILURES, 0x019B, "checkpoint_failures"),
+    (operator::CURSORS_OPEN, 0x019C, "cursors_open"),
+    (operator::INDEX_HITS, 0x019D, "index_hits"),
+    (operator::INDEX_SCANS, 0x019E, "index_scans"),
+    (operator::TXN, 0x019F, "txn"),
+    (operator::PARTS, 0x01A0, "parts"),
+    (operator::CELLS, 0x01A1, "cells"),
+    (operator::CREATED_LSN, 0x01A2, "created_lsn"),
+    (operator::FIRED, 0x01A3, "fired"),
+    (operator::NODE, 0x01A4, "fired: node"),
+    (operator::TRANSITION, 0x01A5, "fired: transition"),
+    (operator::VIEWS, 0x01A6, "views"),
+    (operator::REBUILDS, 0x01A7, "rebuilds"),
+    (operator::DATABASES, 0x01A8, "databases"),
+    (operator::LISTED_KEY, 0x01A9, "databases: key"),
+    (
+        operator::LISTED_DATABASE_ID,
+        0x01AA,
+        "databases: database_id",
+    ),
+    (operator::PATH, 0x01AB, "path"),
+    (operator::PRESENT, 0x01AC, "present"),
+    (operator::JOURNAL_OFFSET, 0x01AD, "journal_offset"),
+    (operator::DROPPED, 0x01AE, "dropped"),
 ];
 
 const WRITE: &[(u16, u16, &str)] = &[
@@ -156,6 +206,8 @@ const NODE: &[(u16, u16, &str)] = &[
     (node::TAIL, 0x00B9, "node: tail"),
     (node::K, 0x00BA, "node: k"),
     (node::PARENT, 0x00BB, "node: parent"),
+    // §12.55, DEC-45: the node's row epoch.
+    (node::EPOCH, 0x00BC, "node: epoch"),
 ];
 
 /// §12.32: a DATA_ARROW frame's header.
@@ -238,6 +290,7 @@ fn every_number_is_the_specs() {
     check("node", NODE);
     check("arrow", ARROW);
     check("notice", NOTICE);
+    check("operator", OPERATOR);
     check("codes", CODES);
     for (code, _, name) in CODES {
         assert_eq!(codes::name(*code), *name, "the registry names its codes");
@@ -525,6 +578,17 @@ fn the_pools_above_zero_are_where_the_spec_puts_them() {
     assert!(overlaps(&notice, &result).is_empty());
     // The notice kinds are two.
     assert_eq!((notice::WATCH_PAUSED, notice::WATCH_RESUMED), (1, 2));
+
+    // §12.54, DEC-44: the operator block is one contiguous run, and shares
+    // no number with any other family.
+    let operator = check("operator", OPERATOR);
+    in_pool("operator", &operator, (0x0190, 0x01AE));
+    for other in [&arrow, &cursor, &result, &notice] {
+        assert!(
+            overlaps(&operator, other).is_empty(),
+            "the operator block stands alone ({other:#06x?})"
+        );
+    }
 }
 
 /// §12.33: the schema plane's numbers, the op kinds in registry order, and
@@ -607,6 +671,15 @@ fn frame_types_are_the_registry() {
         (FrameType::Event, 0x42),
         (FrameType::WatchSub, 0x50),
         (FrameType::WatchUnsub, 0x51),
+        // §12.54, DEC-44: the operator block.
+        (FrameType::Status, 0x60),
+        (FrameType::Checkpoint, 0x61),
+        (FrameType::AdvanceTime, 0x62),
+        (FrameType::Reindex, 0x63),
+        (FrameType::DatabaseList, 0x64),
+        (FrameType::DatabaseStatus, 0x65),
+        (FrameType::DatabaseCreate, 0x66),
+        (FrameType::DatabaseDrop, 0x67),
     ];
     let mut seen = Vec::new();
     for (ft, spec) in table {
@@ -617,9 +690,10 @@ fn frame_types_are_the_registry() {
         seen.push(b);
     }
     // Reserved, unused: the AUTH continuation, §2's WATCH_EVENT (the event
-    // reply is EVENT 0x42), and the rest of the blocks. (0x0D went to STARTTLS
-    // by §12.25 and 0x0E to NOTICE by §12.32.)
-    for unused in [0x04u8, 0x0F, 0x52, 0x60, 0xA0, 0xFF] {
+    // reply is EVENT 0x42), the operator block's own reserve (DEC-44), and
+    // the rest of the blocks. (0x0D went to STARTTLS by §12.25, 0x0E to
+    // NOTICE by §12.32 and 0x60–0x67 to the operator block by DEC-44.)
+    for unused in [0x04u8, 0x0F, 0x52, 0x68, 0x6F, 0x70, 0xA0, 0xFF] {
         assert_eq!(
             FrameType::from_byte(unused),
             None,
