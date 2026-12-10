@@ -2,7 +2,7 @@
 //! removed when the test that owns it passes, kept when it fails, and a
 //! removal that cannot be made says what holds the directory.
 
-use latticedb_tests::scratch::{Scratch, release};
+use latticedb_tests::scratch::{Scratch, outlives, release, sweep};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -57,6 +57,111 @@ fn a_passing_test_s_directory_goes_and_a_failing_test_s_stays() {
     std::fs::remove_dir_all(&failed).expect("inspected, then removed by hand");
 }
 
+/// A directory is never taken from under what this process made in it: a
+/// guard dropped while a file of it is still open fails the test by name,
+/// and the directory stays — until the file is dropped, then it goes.
+#[test]
+fn a_directory_is_never_taken_from_under_a_live_descriptor() {
+    let scratch = Scratch::made("scratch-live");
+    let open = std::fs::File::create(scratch.join("journal")).expect("a file");
+    let said = release(scratch.path()).expect_err("still in use");
+    assert!(
+        said.contains("this process itself still holds a descriptor")
+            && said.contains("return it with what it made")
+            && said.contains(&scratch.path().display().to_string()),
+        "{said}"
+    );
+    assert!(scratch.is_dir(), "kept");
+    drop(open);
+    release(scratch.path()).expect("nothing of it is open now");
+    assert!(!scratch.exists());
+}
+
+/// The order that bites: a `let`'s bindings drop in reverse, a tuple's
+/// fields in order. So what is made in a scratch must be bound AFTER it in
+/// one `let` — then it is gone before the scratch releases the directory;
+/// bound before it, the directory is kept and the test fails by name.
+#[test]
+fn what_a_scratch_made_is_bound_after_it() {
+    fn made() -> (Scratch, std::fs::File) {
+        let scratch = Scratch::made("scratch-order");
+        let open = std::fs::File::create(scratch.join("open")).expect("a file");
+        (scratch, open)
+    }
+    // A helper hands the scratch back first: bind it first, and what it
+    // made is gone before it — the directory goes.
+    let (dir, open) = made();
+    let path = dir.path().to_path_buf();
+    drop(open);
+    drop(dir);
+    assert!(!path.exists(), "released once nothing of it is open");
+
+    // The other way round — the file bound before the scratch — the
+    // directory is kept and the failure says why.
+    let kept = Arc::new(Mutex::new(None::<PathBuf>));
+    let into = Arc::clone(&kept);
+    let said = std::panic::catch_unwind(move || {
+        let (_open, dir) = {
+            let (scratch, open) = made();
+            (open, scratch)
+        };
+        *into.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(dir.path().to_path_buf());
+        assert!(dir.is_dir());
+    });
+    let said = match said {
+        Err(payload) => payload
+            .downcast_ref::<String>()
+            .map_or_else(|| "another panic".into(), Clone::clone),
+        Ok(()) => panic!("the directory was taken from under the open file"),
+    };
+    assert!(
+        said.contains("this process itself still holds a descriptor under it"),
+        "{said}"
+    );
+    let kept = kept
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .expect("the scratch was made");
+    release(&kept).expect("nothing of it is open now: it goes");
+}
+
+/// A directory handed over — to the process-wide log writer, say — is not
+/// released by the test that made it, however long its file stays open:
+/// it is swept when the process ends, and only by the process that took it.
+#[test]
+fn a_handed_over_directory_is_swept_when_the_process_ends() {
+    let (path, open) = {
+        let scratch = Scratch::made("scratch-handed-over");
+        let open = std::fs::File::create(scratch.join("latticedb.log")).expect("the log");
+        let path = scratch.path().to_path_buf();
+        outlives(scratch);
+        (path, open)
+    };
+    open.metadata().expect("its file is still open");
+    assert!(path.is_dir(), "not released with the test");
+    drop(open);
+    sweep();
+    assert!(!path.exists(), "swept");
+    sweep();
+}
+
+/// A Host's run directory is never inside its data, so a test puts it
+/// beside the scratch: said so, it goes with the scratch.
+#[test]
+fn a_directory_beside_the_scratch_goes_with_it() {
+    let scratch = Scratch::made("scratch-beside");
+    let run = PathBuf::from(format!("{}.run", scratch.path().display()));
+    std::fs::create_dir_all(&run).expect("the run directory");
+    scratch.also_removes(run.clone());
+    let path = scratch.path().to_path_buf();
+    assert!(run.is_dir());
+    drop(scratch);
+    assert!(!run.exists(), "gone with it");
+    assert!(!path.exists());
+}
+
 /// Clones share one directory: it goes when the last of them is dropped,
 /// and not before.
 #[test]
@@ -107,7 +212,17 @@ fn a_child_still_holding_the_directory_is_named() {
     assert!(scratch.is_dir(), "kept while the child holds it");
     child.kill().expect("the child is stopped");
     child.wait().expect("the child is reaped");
-    release(scratch.path()).expect("nothing holds it now");
+
+    // A child that ended and was not reaped yet holds nothing: it is not
+    // named, and the directory goes.
+    let mut gone = Command::new("true").spawn().expect("`true` spawns");
+    let by = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while gone.try_wait().expect("the child").is_none() {
+        assert!(std::time::Instant::now() < by, "`true` ends");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    release(scratch.path()).expect("nothing holds it now: an unreaped child is not a holder");
+    gone.wait().expect("reaped all the same");
     assert!(!scratch.exists());
 
     // The same through an open descriptor.

@@ -939,6 +939,7 @@ fn wpt_6_2_a_stalled_watch_consumer_slows_no_one_and_resumes_on_credit() {
         let fx = Fixture {
             dir: fx.dir.clone(),
             sock: fx.sock.clone(),
+            sock_dir: fx.sock_dir.clone(),
             options: fx.options.clone(),
         };
         let tune = tune.clone();

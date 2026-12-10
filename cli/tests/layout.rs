@@ -12,19 +12,11 @@ use latticedb_tests::alone::alone;
 use latticedb_tests::evidence;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "latticedb-layout-{name}-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch dir");
-    dir
+/// A scratch directory (TASKS.md T-525): never a name that exists,
+/// removed when the test that owns it passes, kept when it fails.
+fn scratch(name: &str) -> latticedb_tests::scratch::Scratch {
+    latticedb_tests::scratch::Scratch::made(&format!("layout-{name}"))
 }
 
 /// The tool with `args` (the binary's name is the tool's), run in `dir`
@@ -72,10 +64,11 @@ fn tool_in(
 /// a data directory with a database, and `config.toml` beside it naming
 /// the data (`host.data_dir = "."`), the files beside it, the socket
 /// outside the data tree.
-fn portable(name: &str) -> (PathBuf, HostConfig) {
+fn portable(name: &str) -> (latticedb_tests::scratch::Scratch, PathBuf, HostConfig) {
     let root = scratch(name);
     let data = root.join("data");
-    make_portable(&data)
+    let (data, config) = make_portable(&data);
+    (root, data, config)
 }
 
 fn make_portable(data: &Path) -> (PathBuf, HostConfig) {
@@ -117,7 +110,7 @@ fn clean(name: &str) -> Vec<(String, String)> {
 #[test]
 fn the_dir_flag_takes_the_configuration_beside_the_data() {
     let _alone = alone();
-    let (data, _) = portable("dir-flag");
+    let (_root, data, _) = portable("dir-flag");
     let elsewhere = scratch("elsewhere");
     let env = clean("dir-env");
     let (code, out, err) = tool_in(

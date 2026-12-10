@@ -836,6 +836,7 @@ dependencies = [
  "lattice-core",
  "lattice-schema",
  "lattice-wire",
+ "latticedb-tests",
  "rustls",
  "rustls-pemfile",
 ]
@@ -887,6 +888,7 @@ version = "0.1.0-alpha.2"
 dependencies = [
  "lattice-core",
  "lattice-schema",
+ "latticedb-tests",
  "toml",
  "tracing",
  "zstd",
@@ -901,6 +903,7 @@ dependencies = [
  "lattice-schema",
  "lattice-storage",
  "lattice-validate",
+ "latticedb-tests",
  "tracing",
  "tracing-subscriber",
 ]
@@ -924,6 +927,7 @@ dependencies = [
  "lattice-engine",
  "lattice-schema",
  "lattice-tx",
+ "latticedb-tests",
  "libc",
  "rcgen",
  "rustls",
@@ -991,6 +995,7 @@ dependencies = [
 name = "latticedb-tests"
 version = "0.1.0-alpha.2"
 dependencies = [
+ "libc",
  "serde_json",
  "toml",
 ]

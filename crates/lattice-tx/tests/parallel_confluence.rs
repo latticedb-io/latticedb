@@ -19,13 +19,17 @@ use lattice_tx::{
     Command, Kernel, KernelHandle, Reply, Row, Subject, SubtreeLockTable, WriterPool, codes,
     conflict_domain, shutdown_shared,
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A database with the fixture schema, `projects` projects and `tasks` tasks
 /// spread under them.
-fn database(name: &str, projects: usize, tasks: usize) -> (PathBuf, Kernel, Vec<NodeId>) {
+fn database(
+    name: &str,
+    projects: usize,
+    tasks: usize,
+) -> (latticedb_tests::scratch::Scratch, Kernel, Vec<NodeId>) {
     let dir = test_dir(name);
     let mut kernel = Kernel::create(&dir, 1, options()).expect("create database");
     kernel

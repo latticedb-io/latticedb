@@ -68,7 +68,14 @@ fn append(kernel: &mut Kernel, node: NodeId, cells: &[i64], first_k: u64) {
         .expect("row append");
 }
 
-fn open(name: &str) -> (Kernel, std::path::PathBuf, NodeId, Vec<NodeId>) {
+fn open(
+    name: &str,
+) -> (
+    latticedb_tests::scratch::Scratch,
+    Kernel,
+    NodeId,
+    Vec<NodeId>,
+) {
     let dir = test_dir(name);
     let mut kernel = Kernel::create(&dir, 1, options()).expect("create database");
     kernel
@@ -78,7 +85,7 @@ fn open(name: &str) -> (Kernel, std::path::PathBuf, NodeId, Vec<NodeId>) {
     let tasks: Vec<NodeId> = (0..5)
         .map(|_| create(&mut kernel, "task", Some(project)))
         .collect();
-    (kernel, dir, project, tasks)
+    (dir, kernel, project, tasks)
 }
 
 /// Drain a cursor of `attr` — with a kernel, or the cells themselves — to the
@@ -160,7 +167,7 @@ fn shape(kernel: &mut Kernel, tasks: &[NodeId]) {
 
 #[test]
 fn latest_per_node_is_the_last_cell_of_a_column_cursor_per_node() {
-    let (mut kernel, _dir, _project, tasks) = open("kernels-latest");
+    let (_dir, mut kernel, _project, tasks) = open("kernels-latest");
     shape(&mut kernel, &tasks);
     let cells = cells_per_node(&mut kernel, "log", CursorFilter::default());
     for page in [1usize, 2, 100] {
@@ -190,7 +197,7 @@ fn latest_per_node_is_the_last_cell_of_a_column_cursor_per_node() {
 
 #[test]
 fn top_k_keeps_the_last_or_the_first_k_cells_of_each_node() {
-    let (mut kernel, _dir, _project, tasks) = open("kernels-topk");
+    let (_dir, mut kernel, _project, tasks) = open("kernels-topk");
     shape(&mut kernel, &tasks);
     let cells = cells_per_node(&mut kernel, "log", CursorFilter::default());
     /// Which of a node's cells a kernel keeps, by their count.
@@ -260,7 +267,7 @@ fn top_k_keeps_the_last_or_the_first_k_cells_of_each_node() {
 
 #[test]
 fn aggregate_folds_each_node_s_cells() {
-    let (mut kernel, _dir, _project, tasks) = open("kernels-aggregate");
+    let (_dir, mut kernel, _project, tasks) = open("kernels-aggregate");
     shape(&mut kernel, &tasks);
     let cells = cells_per_node(&mut kernel, "log", CursorFilter::default());
     let f64s = cells_per_node(&mut kernel, "reading", CursorFilter::default());
@@ -387,7 +394,7 @@ fn aggregate_folds_each_node_s_cells() {
     }
     // Strings: min / max by order, count, first, latest — but never a sum.
     // `note` reaches the task type through a set of its own (DEC-08).
-    let (mut kernel, _dir, _project, tasks) = open("kernels-aggregate-strings");
+    let (_dir, mut kernel, _project, tasks) = open("kernels-aggregate-strings");
     kernel
         .execute(
             0,
@@ -492,7 +499,7 @@ fn aggregate_folds_each_node_s_cells() {
 /// cells first.
 #[test]
 fn a_filter_applies_before_the_kernel() {
-    let (mut kernel, _dir, _project, tasks) = open("kernels-filter");
+    let (_dir, mut kernel, _project, tasks) = open("kernels-filter");
     shape(&mut kernel, &tasks);
     let filter = CursorFilter {
         k: Some((1, 3)),
@@ -529,7 +536,7 @@ fn a_filter_applies_before_the_kernel() {
 /// cursor stays usable.
 #[test]
 fn a_sum_that_does_not_fit_is_refused_and_nothing_else_happens() {
-    let (mut kernel, _dir, _project, tasks) = open("kernels-overflow");
+    let (_dir, mut kernel, _project, tasks) = open("kernels-overflow");
     kernel
         .execute(
             0,
@@ -578,7 +585,7 @@ fn a_sum_that_does_not_fit_is_refused_and_nothing_else_happens() {
 /// `cells_head`'s three facts.
 #[test]
 fn mct_4_3_a_huge_vector_yields_at_most_n_cells() {
-    let (mut kernel, _dir, _project, tasks) = open("kernels-huge");
+    let (_dir, mut kernel, _project, tasks) = open("kernels-huge");
     const N: u64 = 100_000;
     for chunk in 0..10u64 {
         let rows: Vec<Row> = (0..N / 10)
@@ -631,7 +638,7 @@ fn mct_4_3_a_huge_vector_yields_at_most_n_cells() {
 /// The same answers from the staging tail and from parts after a checkpoint.
 #[test]
 fn the_kernels_read_the_tail_and_the_parts_alike() {
-    let (mut kernel, _dir, _project, tasks) = open("kernels-parts");
+    let (_dir, mut kernel, _project, tasks) = open("kernels-parts");
     shape(&mut kernel, &tasks);
     let answers = |kernel: &mut Kernel| -> Vec<Vec<(u32, u64, u64, Value)>> {
         [

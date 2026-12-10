@@ -14,19 +14,11 @@ use latticedb_tests::evidence;
 use serde_json::Value as Json;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "latticedb-audit-{name}-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch dir");
-    dir
+/// A scratch directory (TASKS.md T-525): never a name that exists,
+/// removed when the test that owns it passes, kept when it fails.
+fn scratch(name: &str) -> latticedb_tests::scratch::Scratch {
+    latticedb_tests::scratch::Scratch::made(&format!("audit-{name}"))
 }
 
 fn repo_root() -> PathBuf {
@@ -38,6 +30,9 @@ fn repo_root() -> PathBuf {
 
 /// A fresh Host directory, and a work directory beside it.
 struct Lab {
+    /// The tree the lab lives in: the scratch that removes it when the test
+    /// passes. Read by nothing — held, for its drop.
+    _base: latticedb_tests::scratch::Scratch,
     host: PathBuf,
     work: PathBuf,
     key: &'static str,
@@ -50,6 +45,7 @@ impl Lab {
             host: base.join("host"),
             work: base.join("work"),
             key,
+            _base: base,
         };
         std::fs::create_dir_all(&lab.host).expect("host dir");
         std::fs::create_dir_all(&lab.work).expect("work dir");

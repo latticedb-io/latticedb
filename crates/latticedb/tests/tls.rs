@@ -993,6 +993,9 @@ fn the_host_serves_tls_from_its_files_and_refuses_what_the_policy_needs() {
     secrets.save(&host_dir.join("secrets.toml")).expect("save");
     std::fs::write(host_dir.join("identity.toml"), "[uds]\n").expect("the identity map");
 
+    // The run directory is beside the data (SPEC-02 §12.49), and goes with
+    // it (TASKS.md T-525).
+    host_dir.also_removes(format!("{}.run", host_dir.path().display()));
     let config = |cert: &str, key: &str, ca: &str| {
         let mut config = latticedb::config::profiles::load_profile("dev").expect("the dev profile");
         config.network.listen_tcp = "127.0.0.1:0".into();

@@ -5,21 +5,13 @@
 //! name and writes nothing.
 
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn tmpdir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "latticedb-audit-cli-{name}-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("dir");
-    dir
+/// A scratch directory (TASKS.md T-525): never a name that exists,
+/// removed when the test that owns it passes, kept when it fails.
+fn tmpdir(name: &str) -> latticedb_tests::scratch::Scratch {
+    latticedb_tests::scratch::Scratch::made(&format!("audit-cli-{name}"))
 }
 
 fn run(args: &[&str], stdin: &str) -> (i32, String, String) {

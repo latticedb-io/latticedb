@@ -22,8 +22,7 @@ fn run(args: &[&str]) -> (i32, String, String) {
 
 #[test]
 fn cli_manages_database_across_processes() {
-    let base = std::env::temp_dir().join(format!("latticedb-cli-managed-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = latticedb_tests::scratch::Scratch::new("cli-managed");
     let base_str = base.to_str().expect("utf8 temp path");
     let db = base.join("smoke-a");
     let db_str = db.to_str().expect("utf8 temp path");

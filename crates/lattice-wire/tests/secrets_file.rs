@@ -14,14 +14,11 @@ use std::path::{Path, PathBuf};
 /// RFC 5802 §9 for salt `0x0A × 16`, password "correct horse battery staple".
 const GOLDEN: &str = "SCRAM-SHA-256$4096:CgoKCgoKCgoKCgoKCgoKCg==$3loHc1P0XkDCuwipRBWwASOEI3mv5QjDtKUxstEGBos=:gKVZm4orXDdHmh0NS4JcFzXg0ULLGgiOsxqGoiHco/s=";
 
-static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn temp_file(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "latticedb-secrets-{name}-{}-{}.toml",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ))
+/// A secrets file's path, in a scratch directory of its own (TASKS.md
+/// T-525) — keep the directory for as long as the file is read.
+fn temp_file(name: &str) -> (PathBuf, latticedb_tests::scratch::Scratch) {
+    let dir = latticedb_tests::scratch::Scratch::made(&format!("wire-secrets-{name}"));
+    (dir.join(format!("{name}.toml")), dir)
 }
 
 fn mode(path: &Path) -> u32 {
@@ -182,7 +179,7 @@ fn save_then_load_round_trips_at_mode_0600() {
         eprintln!("skipped: running as root, file modes do not restrict");
         return;
     }
-    let path = temp_file("roundtrip");
+    let (path, _dir) = temp_file("roundtrip");
     let mut file = SecretsFile::default();
     file.set_password("alice", "correct horse battery staple", &[0x0A; 16])
         .expect("set");
@@ -213,7 +210,7 @@ fn a_file_readable_by_others_is_refused() {
         eprintln!("skipped: running as root, file modes do not restrict");
         return;
     }
-    let path = temp_file("open");
+    let (path, _dir) = temp_file("open");
     std::fs::write(&path, "").expect("file");
     let mut perms = std::fs::metadata(&path).expect("meta").permissions();
     use std::os::unix::fs::PermissionsExt;
@@ -379,7 +376,7 @@ fn a_subject_s_name_is_a_key() {
 /// An absent file is a host without subjects.
 #[test]
 fn an_absent_file_loads_empty() {
-    let path = temp_file("absent");
+    let (path, _dir) = temp_file("absent");
     let _ = std::fs::remove_file(&path);
     let mut file = SecretsFile::load(&path).expect("loads");
     assert!(file.is_empty());

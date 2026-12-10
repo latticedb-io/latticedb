@@ -43,7 +43,13 @@ fn create(kernel: &mut Kernel, node_type: &str, parent: Option<NodeId>, title: &
 }
 
 /// A database with cells in PARTS: three tasks with `log` rows, a checkpoint.
-fn populated(name: &str) -> (PathBuf, Vec<(u32, Vec<i64>)>, String) {
+fn populated(
+    name: &str,
+) -> (
+    latticedb_tests::scratch::Scratch,
+    Vec<(u32, Vec<i64>)>,
+    String,
+) {
     let dir = test_dir(name);
     let mut kernel = Kernel::create(&dir, 1, options()).expect("create database");
     kernel

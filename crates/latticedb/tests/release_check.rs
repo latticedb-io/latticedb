@@ -300,11 +300,11 @@ fn every_crate_of_this_repository_inherits_the_one_version() {
 
 /// A git repository with a changelog, a Cargo.toml on the line and commits —
 /// the check and the cut over the real thing.
-fn repo(name: &str) -> std::path::PathBuf {
+/// A scratch directory (TASKS.md T-525): never a name that exists,
+/// removed when the test that owns it passes, kept when it fails.
+fn repo(name: &str) -> latticedb_tests::scratch::Scratch {
     use std::process::Command;
-    let dir = std::env::temp_dir().join(format!("latticedb-release-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("the directory");
+    let dir = latticedb_tests::scratch::Scratch::made(&format!("release-{name}"));
     let git = |args: &[&str]| {
         let out = Command::new("git")
             .args(args)

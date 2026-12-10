@@ -281,11 +281,9 @@ pub fn unsafe_socket_dir(socket: &Path, data_dir: &Path) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("latticedb-layout-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
+    /// A scratch directory (TASKS.md T-525).
+    fn scratch(name: &str) -> latticedb_tests::scratch::Scratch {
+        latticedb_tests::scratch::Scratch::new(&format!("layout-{name}"))
     }
 
     /// The three layouts, by their roots (DEC-49 D1, D6): the system one is
@@ -345,12 +343,6 @@ mod tests {
             portable_socket_name(Path::new("/tmp/opencode/other")),
             "another database, another name"
         );
-        let _ = std::fs::remove_dir_all(
-            scratch("home")
-                .parent()
-                .map(|_| scratch("home"))
-                .unwrap_or_default(),
-        );
     }
 
     fn home_dir(home: &Option<std::ffi::OsString>, default: &str) -> PathBuf {
@@ -394,16 +386,19 @@ mod tests {
         let dir = scratch("runtime");
         std::fs::create_dir_all(&dir).expect("the directory");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).expect("open");
-        match runtime_dir(Some(dir.clone()), uid) {
+        match runtime_dir(Some(dir.to_path_buf()), uid) {
             Err(LayoutError::RuntimeNotPrivate { dir: found, reason }) => {
-                assert_eq!(found, dir);
+                assert_eq!(found, dir.path());
                 assert!(reason.contains("0777"), "{reason}");
             }
             other => panic!("refused, got {other:?}"),
         }
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("private");
-        assert_eq!(runtime_dir(Some(dir.clone()), uid), Ok((dir.clone(), None)));
-        match runtime_dir(Some(dir.clone()), uid + 1) {
+        assert_eq!(
+            runtime_dir(Some(dir.to_path_buf()), uid),
+            Ok((dir.to_path_buf(), None))
+        );
+        match runtime_dir(Some(dir.to_path_buf()), uid + 1) {
             Err(LayoutError::RuntimeNotPrivate { reason, .. }) => {
                 assert!(reason.contains("owned by uid"), "{reason}")
             }

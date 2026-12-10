@@ -38,14 +38,14 @@ fn create_of(node_type: &str, parent: Option<lattice_core::ids::NodeId>) -> Comm
 
 /// A kernel over a clock the test moves, the fixture schema installed; and
 /// its directory, for the journal's inspection.
-fn kernel_with_clock(name: &str, clock: TestClock) -> (Kernel, std::path::PathBuf) {
+fn kernel_with_clock(name: &str, clock: TestClock) -> (latticedb_tests::scratch::Scratch, Kernel) {
     let dir = test_dir(name);
     let mut kernel =
         Kernel::create(&dir, 1, options_with(Arc::clone(&clock))).expect("create database");
     kernel
         .execute(0, &subject(), &Command::SchemaTxn { ops: schema_ops() })
         .expect("fixture schema");
-    (kernel, dir)
+    (dir, kernel)
 }
 
 /// The journal's own span — the first frame's LSN, the last frame's, and
@@ -72,7 +72,7 @@ fn journal_lsns(dir: &std::path::Path) -> (u64, u64, usize) {
 #[test]
 fn wpt_11_1_the_counters_are_exact_and_the_lsn_rate_matches_the_journal() {
     let clock = test_clock();
-    let (mut kernel, dir) = kernel_with_clock("metrics-truth", Arc::clone(&clock));
+    let (dir, mut kernel) = kernel_with_clock("metrics-truth", Arc::clone(&clock));
     // The schema is one unit, one op; the workload is measured from here.
     let baseline = kernel.metrics();
     assert_eq!(counters_of(&baseline, OpKind::SchemaTxn).committed, 1);
@@ -143,7 +143,7 @@ fn wpt_11_1_the_counters_are_exact_and_the_lsn_rate_matches_the_journal() {
 /// discarded because the state moved under it.
 #[test]
 fn every_attempted_op_is_committed_refused_or_rolled_back_exactly_once() {
-    let (mut kernel, _dir) = kernel_with_clock("metrics-outcomes", test_clock());
+    let (_dir, mut kernel) = kernel_with_clock("metrics-outcomes", test_clock());
     // Refused: a node type the schema does not have.
     let refused = kernel.execute(0, &subject(), &create_of("no_such_type", None));
     assert!(refused.is_err());
@@ -207,7 +207,7 @@ fn every_attempted_op_is_committed_refused_or_rolled_back_exactly_once() {
 /// A txn the state moved under is discarded: what joined it is rolled back.
 #[test]
 fn a_txn_discarded_for_a_moving_state_counts_its_ops_as_rolled_back() {
-    let (mut kernel, _dir) = kernel_with_clock("metrics-conflict", test_clock());
+    let (_dir, mut kernel) = kernel_with_clock("metrics-conflict", test_clock());
     kernel.begin_txn(1).expect("begin");
     kernel.execute(1, &subject(), &create(None)).expect("joins");
     kernel
@@ -232,7 +232,7 @@ fn a_txn_discarded_for_a_moving_state_counts_its_ops_as_rolled_back() {
 #[test]
 fn reads_are_counted_and_the_exposition_is_the_snapshot() {
     let clock = test_clock();
-    let (mut kernel, _dir) = kernel_with_clock("metrics-exposition", Arc::clone(&clock));
+    let (_dir, mut kernel) = kernel_with_clock("metrics-exposition", Arc::clone(&clock));
     // The clock moves between the units: a rate exists to expose.
     clock.fetch_add(10_000, Ordering::SeqCst);
     kernel
@@ -325,10 +325,12 @@ fn a_contended_acquire_is_counted_and_the_snapshot_takes_the_locks() {
     let stats = table.stats().expect("stats");
     assert_eq!(stats.acquisitions, 3);
     assert_eq!(stats.contentions, 1, "one acquire found a key held");
-    let snapshot = kernel_with_clock("metrics-locks", test_clock())
-        .0
-        .metrics()
-        .with_locks(stats.clone());
+    let snapshot = {
+        // Bound, not a whole tuple: a tuple drops its first field first, a
+        // `let` its last binding first — the kernel goes either way.
+        let (_dir, kernel) = kernel_with_clock("metrics-locks", test_clock());
+        kernel.metrics().with_locks(stats.clone())
+    };
     assert_eq!(snapshot.lock, stats);
     assert!(
         snapshot

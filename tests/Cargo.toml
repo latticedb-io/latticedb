@@ -10,6 +10,8 @@ repository.workspace = true
 toml = "0.9"
 # The evidence records are JSON Lines.
 serde_json = "1"
+# The handler that removes a handed-over scratch when the process ends.
+libc = "0.2"
 
 [lints]
 workspace = true

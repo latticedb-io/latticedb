@@ -17,19 +17,12 @@ use lattice_schema::key::Key;
 use lattice_schema::txn::SchemaOp;
 use lattice_tx::{Command, KernelLimits, KernelOptions, Reply, Subject};
 use latticedb::host::{Host, HostError, REGISTRY_FILE, REGISTRY_TMP_FILE};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
-static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn test_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "latticedb-host-{name}-{}-{}",
-        std::process::id(),
-        DIR_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
+/// A scratch directory (TASKS.md T-525): never a name that exists,
+/// removed when the test that owns it passes, kept when it fails.
+fn test_dir(name: &str) -> latticedb_tests::scratch::Scratch {
+    latticedb_tests::scratch::Scratch::new(&format!("host-{name}"))
 }
 
 fn key(s: &str) -> Key {
@@ -463,7 +456,7 @@ fn nothing_is_adopted_silently() {
     assert_eq!(
         Host::open(&foreign).err(),
         Some(HostError::NotAHost {
-            dir: foreign.clone()
+            dir: foreign.to_path_buf()
         }),
         "a directory with content and no registry is not a Host"
     );
@@ -517,11 +510,16 @@ fn nothing_is_adopted_silently() {
     std::fs::write(both.join("notes.txt"), "x").expect("a file");
     assert_eq!(
         Host::open(&both).err(),
-        Some(HostError::NotAHost { dir: both.clone() }),
+        Some(HostError::NotAHost {
+            dir: both.to_path_buf(),
+        }),
         "other content is still not adopted"
     );
 
-    let mut host = Host::open(&test_dir("empty")).expect("host");
+    // The Host outlives the call, and writes here again: its directory is
+    // bound, not a temporary (TASKS.md T-525).
+    let dir = test_dir("empty");
+    let mut host = Host::open(&dir).expect("host");
     std::fs::create_dir_all(host.dir()).expect("dir");
     let unregistered = host.dir().join("loose");
     std::fs::create_dir_all(&unregistered).expect("loose dir");

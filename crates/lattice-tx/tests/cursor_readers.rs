@@ -20,7 +20,6 @@ use lattice_tx::{
     AlignedFilter, Budget, Command, CursorFilter, Kernel, KeyScope, Read, ReadReply, Reply, Row,
     Selector,
 };
-use std::path::PathBuf;
 
 const ANY_BYTES: usize = usize::MAX;
 const ROWS: u64 = 5;
@@ -72,7 +71,7 @@ fn row(node: u32, k: u64) -> Row {
 }
 
 /// `nodes` tasks under one project, each with `ROWS` rows in the staging tail.
-fn populated(name: &str, nodes: usize) -> (PathBuf, Kernel, Vec<NodeId>) {
+fn populated(name: &str, nodes: usize) -> (latticedb_tests::scratch::Scratch, Kernel, Vec<NodeId>) {
     let dir = test_dir(name);
     let mut kernel = Kernel::create(&dir, 1, options()).expect("create database");
     kernel

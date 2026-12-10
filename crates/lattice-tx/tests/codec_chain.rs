@@ -211,17 +211,17 @@ fn size_of(dir: &Path, kernel: &Kernel, attr: &str) -> u64 {
         .len()
 }
 
-fn fresh(name: &str, ops: Vec<SchemaOp>) -> (Kernel, std::path::PathBuf) {
+fn fresh(name: &str, ops: Vec<SchemaOp>) -> (latticedb_tests::scratch::Scratch, Kernel) {
     let dir = test_dir(name);
     let mut kernel = Kernel::create(&dir, 1, framed(3)).expect("create");
     install(&mut kernel, ops);
-    (kernel, dir)
+    (dir, kernel)
 }
 
 /// SPEC-03 §5 as §9.14 reads it, attribute kind by attribute kind.
 #[test]
 fn every_attribute_kind_gets_its_chain_and_bool_gets_no_frame() {
-    let (mut kernel, dir) = fresh("chain-kinds", schema_with_bool());
+    let (dir, mut kernel) = fresh("chain-kinds", schema_with_bool());
     let task = write_everything(&mut kernel);
     kernel.checkpoint().expect("checkpoint");
 
@@ -287,7 +287,7 @@ fn an_override_pins_the_whole_chain_and_wins_over_the_default() {
     if let SchemaOp::CreateAttributeSet(set) = set {
         set.members.push(key("pinned"));
     }
-    let (mut kernel, dir) = fresh("chain-override", ops);
+    let (dir, mut kernel) = fresh("chain-override", ops);
     let text = "the same long line of text, repeated, repeated, repeated";
     let project = match kernel
         .execute(
@@ -364,7 +364,7 @@ fn an_unknown_override_name_fails_the_checkpoint_by_name() {
     if let SchemaOp::CreateAttributeSet(set) = set {
         set.members.push(key("odd"));
     }
-    let (mut kernel, _dir) = fresh("chain-unknown", ops);
+    let (_dir, mut kernel) = fresh("chain-unknown", ops);
     let project = match kernel
         .execute(
             0,
@@ -404,7 +404,7 @@ fn an_unknown_override_name_fails_the_checkpoint_by_name() {
 /// nothing (replay identity).
 #[test]
 fn framed_parts_read_back_identically_before_and_after_a_restart() {
-    let (mut kernel, dir) = fresh("chain-restart", schema_with_bool());
+    let (dir, mut kernel) = fresh("chain-restart", schema_with_bool());
     let task = write_everything(&mut kernel);
     kernel.checkpoint().expect("checkpoint");
     let cells = |kernel: &mut Kernel| {
@@ -462,7 +462,7 @@ fn framed_parts_read_back_identically_before_and_after_a_restart() {
     let digest_before = digest(kernel.state());
     kernel.close().expect("close");
 
-    let mut reopened = Kernel::open(Path::new(&dir), framed(3)).expect("reopen").0;
+    let mut reopened = Kernel::open(dir.path(), framed(3)).expect("reopen").0;
     assert_eq!(
         cells(&mut reopened),
         before,

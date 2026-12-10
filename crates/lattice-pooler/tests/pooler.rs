@@ -127,22 +127,27 @@ fn host_with(
 /// The pooler in front of the Host: UDS for its clients, TLS to the Host
 /// with its own certificate — from `POOLER_IP` for a client's handshake,
 /// from `RESUME_IP` to resume.
-fn pooler_for(name: &str, front: &Front, resume_wait: Option<Duration>) -> PoolerHandle {
+fn pooler_for(
+    name: &str,
+    front: &Front,
+    resume_wait: Option<Duration>,
+) -> (PoolerHandle, latticedb_tests::scratch::Scratch) {
     pooler_from(name, front, resume_wait, Some(RESUME_IP))
 }
 
 /// The same, saying from which address the pooler's own connections are
 /// made: `None`, the same address as the clients' — one address for both.
+/// The pooler's directory comes back with it (TASKS.md T-525): it holds
+/// the socket, and is removed when the test that keeps it passes.
 fn pooler_from(
     name: &str,
     front: &Front,
     resume_wait: Option<Duration>,
     resume_from: Option<std::net::IpAddr>,
-) -> PoolerHandle {
-    let fx_dir = test_dir(&format!("{name}-pooler"));
-    std::fs::create_dir_all(&fx_dir).expect("the pooler's directory");
+) -> (PoolerHandle, latticedb_tests::scratch::Scratch) {
+    let fx_dir = latticedb_tests::scratch::Scratch::made(&format!("{name}-pooler"));
     let (cert, key) = front.pki.client("pooler", &[]);
-    lattice_pooler::start(Config {
+    let started = lattice_pooler::start(Config {
         listen_uds: Some(fx_dir.join("pool.sock")),
         listen_tcp: None,
         listen_tls: None,
@@ -163,7 +168,8 @@ fn pooler_from(
         max_clients: 64,
         max_frame_bytes: lattice_wire::frame::DEFAULT_MAX_FRAME,
     })
-    .expect("the pooler starts")
+    .expect("the pooler starts");
+    (started, fx_dir)
 }
 
 /// SCRAM through the pooler, on a fresh connection: the PARAMS the client
@@ -243,7 +249,7 @@ fn epochs(events: &[TlvMap], watch: u64) -> Vec<u64> {
 #[test]
 fn wpt_5_7_a_lost_upstream_is_replaced_and_the_client_never_learns() {
     let (_fx, handle, front) = host("pooler-churn", 3_600_000, 500);
-    let pooler = pooler_for("pooler-churn", &front, None);
+    let (pooler, _pooler_dir) = pooler_for("pooler-churn", &front, None);
     let (mut client, ready, params) = through(&pooler, 1);
     assert_eq!(
         params.get_u64(CAPABILITIES),
@@ -308,7 +314,7 @@ fn wpt_5_7_a_lost_upstream_is_replaced_and_the_client_never_learns() {
 #[test]
 fn a_client_that_comes_back_after_an_upstream_loss_resumes_by_its_own_token() {
     let (fx, handle, front) = host("pooler-come-back", 3_600_000, 500);
-    let pooler = pooler_for("pooler-come-back", &front, None);
+    let (pooler, _pooler_dir) = pooler_for("pooler-come-back", &front, None);
     let (mut client, _, _) = through(&pooler, 1);
     let sub = decode(&client.request(FrameType::WatchSub, TlvMap::new()));
     let watch = sub.get_u64(WATCH_ID).expect("watch id");
@@ -387,7 +393,8 @@ fn a_client_that_comes_back_after_an_upstream_loss_resumes_by_its_own_token() {
 #[test]
 fn a_host_that_stays_away_ends_the_clients_connection() {
     let (_fx, handle, front) = host("pooler-host-away", 3_600_000, 500);
-    let pooler = pooler_for("pooler-host-away", &front, Some(Duration::from_millis(400)));
+    let (pooler, _pooler_dir) =
+        pooler_for("pooler-host-away", &front, Some(Duration::from_millis(400)));
     let (mut client, _, _) = through(&pooler, 1);
     node_of(&client.create("project", None));
     // The Host goes: its listener closes, and the connection is lost.
@@ -419,7 +426,7 @@ fn a_client_that_stops_answering_is_not_resumed() {
     // The reclaim needs the short interval; the handshake of a loaded
     // machine needs a budget wider than 40 ms × 3 (as WPT-5.6's test says).
     let (_fx, handle, front) = host("pooler-silent", 40, 25);
-    let pooler = pooler_for("pooler-silent", &front, None);
+    let (pooler, _pooler_dir) = pooler_for("pooler-silent", &front, None);
     // A raw connection that authenticates and then reads nothing.
     let mut conn = Conn::uds(pooler.uds_path().expect("a UDS listener"));
     hello(&mut conn, CAPS, 64 * 1024);
@@ -471,7 +478,7 @@ fn a_client_that_stops_answering_is_not_resumed() {
 #[test]
 fn the_methods_a_pooler_cannot_carry_are_refused_by_name() {
     let (_fx, handle, front) = host("pooler-refusals", 3_600_000, 500);
-    let pooler = pooler_for("pooler-refusals", &front, None);
+    let (pooler, _pooler_dir) = pooler_for("pooler-refusals", &front, None);
     for (method, why) in [
         ("uds_peer", "the peer would be the pooler"),
         ("client_cert", "the pooler's certificate, not the server's"),
@@ -554,7 +561,7 @@ fn versions() -> Vec<&'static rustls::SupportedProtocolVersion> {
 #[test]
 fn a_client_with_one_keepalive_unanswered_is_still_resumed() {
     let (_fx, handle, front) = host("pooler-one-ping", 100, 500);
-    let pooler = pooler_for("pooler-one-ping", &front, None);
+    let (pooler, _pooler_dir) = pooler_for("pooler-one-ping", &front, None);
     let (mut client, _, _) = through(&pooler, 1);
     node_of(&client.create("project", None));
     // The first keepalive reaches the client and stays unread; the second
@@ -618,7 +625,7 @@ fn append_cells(s: &mut Session, node: u32, attr: &str, count: u64, per: u64) {
 #[test]
 fn a_bulk_fetch_through_the_pooler_completes() {
     let (_fx, handle, front) = host("pooler-bulk", 3_600_000, 500);
-    let pooler = pooler_for("pooler-bulk", &front, None);
+    let (pooler, _pooler_dir) = pooler_for("pooler-bulk", &front, None);
     let (mut client, ready, _) = through_caps(&pooler, 1, CAPS | ARROW_CAP);
     assert!(
         ready.get(POOLER_TOKEN).is_none(),
@@ -685,7 +692,7 @@ fn a_bulk_fetch_through_the_pooler_completes() {
 fn the_pooler_on_one_address_absorbs_the_churn() {
     common::install_capture_subscriber();
     let (_fx, handle, front) = host_one_address("pooler-one-address", 3_600_000, 500);
-    let pooler = pooler_from("pooler-one-address", &front, None, None);
+    let (pooler, _pooler_dir) = pooler_from("pooler-one-address", &front, None, None);
     let (mut client, ready, _) = through(&pooler, 1);
     assert!(
         ready.get(POOLER_TOKEN).is_none(),

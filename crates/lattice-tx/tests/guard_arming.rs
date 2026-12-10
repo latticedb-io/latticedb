@@ -177,7 +177,7 @@ fn meet_requirements(kernel: &mut Kernel, target: NodeId, source: NodeId) {
 /// BLOCKERS agrees: the guard is not pending.
 #[test]
 fn a_guard_armed_on_a_source_already_in_sigma_fires_at_the_link() {
-    let mut kernel = kernel("dec10_link_fire");
+    let (_dir, mut kernel) = kernel("dec10_link_fire");
     let (project, tasks) = running_tasks(&mut kernel, 2);
     let [source, target] = [tasks[0], tasks[1]];
     action(&mut kernel, source, "fail");
@@ -242,8 +242,8 @@ fn truth(kernel: &mut Kernel) -> String {
 /// — give ONE outcome in either order: a GUARD, and a MIRROR.
 #[test]
 fn the_order_of_the_motion_and_the_edge_does_not_matter() {
-    let mut linked_first = kernel("dec10_link_first");
-    let mut moved_first = kernel("dec10_move_first");
+    let (_dir, mut linked_first) = kernel("dec10_link_first");
+    let (_dir, mut moved_first) = kernel("dec10_move_first");
     let mut final_states = Vec::new();
     for (kernel, link_first) in [(&mut linked_first, true), (&mut moved_first, false)] {
         let (_project, tasks) = running_tasks(kernel, 3);
@@ -284,7 +284,7 @@ fn the_order_of_the_motion_and_the_edge_does_not_matter() {
 /// A MIRROR asserted while the states already differ copies at the link.
 #[test]
 fn a_mirror_linked_while_the_states_already_differ_copies_at_the_link() {
-    let mut kernel = kernel("dec10_mirror");
+    let (_dir, mut kernel) = kernel("dec10_mirror");
     let (_project, tasks) = running_tasks(&mut kernel, 1);
     let source = tasks[0];
     action(&mut kernel, source, "fail");
@@ -303,7 +303,7 @@ fn a_mirror_linked_while_the_states_already_differ_copies_at_the_link() {
 /// block until then. Either order of "arm" and "clear" ends in the same state.
 #[test]
 fn a_guard_blocked_at_arming_fires_when_the_block_clears() {
-    let mut kernel = kernel("dec10_blocked");
+    let (_dir, mut kernel) = kernel("dec10_blocked");
     let (project, tasks) = running_tasks(&mut kernel, 3);
     let [source, target, late] = [tasks[0], tasks[1], tasks[2]];
     auto_close(&mut kernel);

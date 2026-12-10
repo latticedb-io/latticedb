@@ -10,20 +10,12 @@ use latticedb::audit::{self, AUDIT_CHANNEL, AUDIT_FORMAT, AuditError, SECRET_FIE
 use latticedb::logging::{LogDest, LogFormat, LoggingConfig, Rotation};
 use serde_json::Value;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn tmpdir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "latticedb-audit-{name}-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    dir
+/// A scratch directory (TASKS.md T-525): never a name that exists,
+/// removed when the test that owns it passes, kept when it fails.
+fn tmpdir(name: &str) -> latticedb_tests::scratch::Scratch {
+    latticedb_tests::scratch::Scratch::new(&format!("audit-{name}"))
 }
 
 /// Seven lines of a Host log as the subscriber writes them (JSON, the event
@@ -737,7 +729,7 @@ fn z_a_real_log_exports() {
         level: tracing::Level::INFO,
         format: LogFormat::Json,
         dest: LogDest::File {
-            directory: dir.clone(),
+            directory: dir.to_path_buf(),
             file_name: "latticedb.log".into(),
             rotation: Rotation::Never,
         },
@@ -854,4 +846,7 @@ fn z_a_real_log_exports() {
     // And the digest the file computes is the header's.
     let read = audit::import(&exported.text().unwrap()).expect("the real export reads back");
     assert_eq!(read.header.digest, digest(&as_refs(&read.records)));
+    // The process-wide writer holds this log until the process ends: the
+    // directory is handed over, and swept then (TASKS.md T-525).
+    latticedb_tests::scratch::outlives(dir);
 }

@@ -612,14 +612,13 @@ mod tests {
     /// The parent half: launch the child test as a product, then read what
     /// it recorded — and check the window the parent measured itself.
     fn parent() {
-        let dir = std::env::temp_dir().join(format!("latticedb-evidence-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::scratch::Scratch::new("evidence");
         let exe = std::env::current_exe().expect("the test binary");
         let before = SystemTime::now();
         let output = Command::new(&exe)
             .args(["--exact", CASE, "--nocapture"])
             .env(CHILD, "1")
-            .env(DIR, &dir)
+            .env(DIR, dir.as_os_str())
             .output()
             .expect("the child test runs");
         let after = SystemTime::now();

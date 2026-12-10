@@ -16,18 +16,11 @@ use latticedb_tests::evidence;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::Output;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn test_host(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "latticedb-cli-{name}-{}-{}",
-        std::process::id(),
-        DIR_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
+/// A scratch directory (TASKS.md T-525): never a name that exists,
+/// removed when the test that owns it passes, kept when it fails.
+fn test_host(name: &str) -> latticedb_tests::scratch::Scratch {
+    latticedb_tests::scratch::Scratch::new(&format!("cli-{name}"))
 }
 
 fn run(args: &[&str]) -> (i32, String, String) {
@@ -437,10 +430,7 @@ fn rebuild_from_snapshot_through_the_binary() {
         "create",
         "pm",
     ]);
-    let work =
-        std::env::temp_dir().join(format!("latticedb-cli-rebuild-work-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).expect("work dir");
+    let work = latticedb_tests::scratch::Scratch::made("cli-rebuild-work");
     let schema = work.join("schema.txt");
     std::fs::write(
         &schema,

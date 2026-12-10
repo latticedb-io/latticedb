@@ -12,17 +12,14 @@ use latticedb_tests::evidence;
 
 const BIN: &str = env!("CARGO_BIN_EXE_lattice-pooler");
 
-struct Dir(PathBuf);
+/// A directory the test writes its configuration in (TASKS.md T-525).
+struct Dir(latticedb_tests::scratch::Scratch);
 
 impl Dir {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "lattice-pooler-binary-{name}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a directory");
-        Self(dir)
+        Self(latticedb_tests::scratch::Scratch::made(&format!(
+            "pooler-binary-{name}"
+        )))
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -31,12 +28,6 @@ impl Dir {
 
     fn text(&self, name: &str) -> String {
         self.path(name).display().to_string()
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

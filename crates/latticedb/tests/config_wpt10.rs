@@ -626,8 +626,7 @@ fn the_host_binary_takes_the_config_verbs() {
         "workers derive from this host's CPUs"
     );
 
-    let dir = std::env::temp_dir().join(format!("latticedb-config-verb-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = latticedb_tests::scratch::Scratch::made("config-verb");
     let good = dir.join("good.toml");
     std::fs::write(&good, DEV_TOML).expect("write");
     let (code, stdout, stderr) = out(&["config", "validate", good.to_str().expect("utf8")]);

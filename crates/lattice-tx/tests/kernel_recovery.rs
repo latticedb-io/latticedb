@@ -343,7 +343,7 @@ fn durable_image(dir: &Path, kernel: &Kernel) -> DurableImage {
 #[test]
 fn sft_1_1_kernel_form_replay_identity_and_three_fresh_copies() {
     for seed in [0x5EED_F00Du64, 0xC0FF_EE42] {
-        let dirs: Vec<PathBuf> = (0..3)
+        let dirs: Vec<latticedb_tests::scratch::Scratch> = (0..3)
             .map(|i| test_dir(&format!("sft_1_1_{seed:x}_{i}")))
             .collect();
         let mut digests = Vec::new();

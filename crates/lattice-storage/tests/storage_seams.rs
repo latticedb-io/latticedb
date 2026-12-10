@@ -8,20 +8,13 @@
 
 use lattice_storage::journal::{JournalWriter, RecordKind, TxnLsns};
 use lattice_storage::manifest::{Manifest, gc_snapshots, open_db_dir};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::time::Duration;
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn test_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "latticedb-storage-{name}-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
+/// A scratch directory (TASKS.md T-525): never a name that exists,
+/// removed when the test that owns it passes, kept when it fails.
+fn test_dir(name: &str) -> latticedb_tests::scratch::Scratch {
+    latticedb_tests::scratch::Scratch::new(&format!("storage-{name}"))
 }
 
 /// One committed txn: `(first_lsn, last_lsn, data records)`.
@@ -146,7 +139,7 @@ fn superseded_snapshots_go_once_past_the_reader_grace() {
     std::fs::write(dir.join("snapshot.vx"), b"x").unwrap();
 
     // Grace 10 s: v1 is past it, v3 is not, v2 is the live one.
-    assert_eq!(gc_snapshots(&dir, 2, 10).unwrap(), vec![1]);
+    assert_eq!(gc_snapshots(dir.path(), 2, 10).unwrap(), vec![1]);
     assert!(dir.join("snapshot.v2").is_file());
     assert!(dir.join("snapshot.v3").is_file());
     assert!(
@@ -154,14 +147,16 @@ fn superseded_snapshots_go_once_past_the_reader_grace() {
         "unrelated files are left alone"
     );
     // Grace 1 s: now v3 goes too.
-    assert_eq!(gc_snapshots(&dir, 2, 1).unwrap(), vec![3]);
+    assert_eq!(gc_snapshots(dir.path(), 2, 1).unwrap(), vec![3]);
     assert!(
         dir.join("snapshot.v2").is_file(),
         "the live snapshot always stays"
     );
     assert_eq!(
-        gc_snapshots(&dir, 2, 0).unwrap(),
-        vec![],
+        gc_snapshots(dir.path(), 2, 0).unwrap(),
+        // Said plainly: `latticedb_tests` brings `serde_json`, whose
+        // `u64 == Value` leaves an empty `vec![]` two ways to read.
+        Vec::<u64>::new(),
         "nothing left to remove"
     );
 }
@@ -189,7 +184,7 @@ fn a_zero_grace_removes_at_once_whatever_the_clock_says() {
     touch(2, Duration::ZERO);
     touch(3, Duration::from_millis(500));
     assert_eq!(
-        gc_snapshots(&dir, 2, 0).unwrap(),
+        gc_snapshots(dir.path(), 2, 0).unwrap(),
         vec![1, 3],
         "both superseded snapshots go now"
     );
@@ -213,7 +208,7 @@ fn a_timed_grace_is_read_in_full_not_truncated_to_seconds() {
     touch(2, Duration::ZERO);
     touch(3, Duration::from_millis(900));
     assert_eq!(
-        gc_snapshots(&dir, 2, 1).unwrap(),
+        gc_snapshots(dir.path(), 2, 1).unwrap(),
         vec![1],
         "past a second in full, not in the truncated reading"
     );
@@ -239,7 +234,7 @@ fn the_generation_the_previous_manifest_names_stays() {
     std::fs::write(dir.join("MANIFEST.prev"), previous.to_toml().expect("toml")).unwrap();
 
     // Live is 3: 3 and the previous generation's 2 stay; 1 and 4 are nobody's.
-    assert_eq!(gc_snapshots(&dir, 3, 0).unwrap(), vec![1, 4]);
+    assert_eq!(gc_snapshots(dir.path(), 3, 0).unwrap(), vec![1, 4]);
     assert!(dir.join("snapshot.v2").is_file(), "the fallback's snapshot");
     assert!(dir.join("snapshot.v3").is_file(), "the live one");
 
@@ -249,7 +244,7 @@ fn the_generation_the_previous_manifest_names_stays() {
         ..Manifest::fresh()
     };
     std::fs::write(dir.join("MANIFEST.prev"), previous.to_toml().expect("toml")).unwrap();
-    assert_eq!(gc_snapshots(&dir, 4, 0).unwrap(), vec![2]);
+    assert_eq!(gc_snapshots(dir.path(), 4, 0).unwrap(), vec![2]);
     assert!(dir.join("snapshot.v3").is_file(), "now the fallback's");
 }
 

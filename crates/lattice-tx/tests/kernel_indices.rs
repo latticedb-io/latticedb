@@ -137,20 +137,31 @@ fn schema(kernel: &mut Kernel, ops: Vec<SchemaOp>) {
 }
 
 /// A fresh database with the fixture catalog — and, optionally, the indices.
-fn fresh(name: &str, with_indices: bool) -> Kernel {
-    let mut kernel = Kernel::create(&test_dir(name), 1, options()).expect("create database");
+/// The directory comes back with the kernel (TASKS.md T-525): a guard
+/// dropped here would take it from under the kernel.
+fn fresh(name: &str, with_indices: bool) -> (latticedb_tests::scratch::Scratch, Kernel) {
+    let dir = test_dir(name);
+    let mut kernel = Kernel::create(&dir, 1, options()).expect("create database");
     let mut ops = schema_ops();
     if with_indices {
         ops.extend(index_ops());
     }
     schema(&mut kernel, ops);
-    kernel
+    (dir, kernel)
 }
 
 /// A fresh database with the fixture catalog, the indices, a project and
 /// `tasks` tasks titled `task {i}`.
-fn populated(name: &str, tasks: usize) -> (Kernel, NodeId, Vec<NodeId>) {
-    let mut kernel = fresh(name, true);
+fn populated(
+    name: &str,
+    tasks: usize,
+) -> (
+    latticedb_tests::scratch::Scratch,
+    Kernel,
+    NodeId,
+    Vec<NodeId>,
+) {
+    let (dir, mut kernel) = fresh(name, true);
     let project = create(&mut kernel, "project", None, vec![]);
     let nodes = (0..tasks)
         .map(|i| {
@@ -162,7 +173,7 @@ fn populated(name: &str, tasks: usize) -> (Kernel, NodeId, Vec<NodeId>) {
             )
         })
         .collect();
-    (kernel, project, nodes)
+    (dir, kernel, project, nodes)
 }
 
 // -- manual filters: the oracle, read straight off the base data ------------
@@ -341,7 +352,7 @@ fn assert_rebuild_is_identity(kernel: &mut Kernel) {
 /// the identical view; with the index dropped the scan answers the same.
 #[test]
 fn sgt_12_1_by_state_index_equals_the_manual_filter_and_drop_rebuild_is_identical() {
-    let (mut kernel, _project, tasks) = populated("sgt_12_1", 100);
+    let (_dir, mut kernel, _project, tasks) = populated("sgt_12_1", 100);
     let mut expected: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
     for (i, task) in tasks.iter().enumerate() {
         let state = match i % 4 {
@@ -765,7 +776,7 @@ fn selectors_fall_back_to_the_scan_only_while_no_index_is_declared() {
 /// delete — and a forced full rebuild is always the identity on them.
 #[test]
 fn index_views_follow_every_mutation_path() {
-    let mut kernel = fresh("mutation_paths", true);
+    let (_dir, mut kernel) = fresh("mutation_paths", true);
     let mut roster = Roster::default();
     assert!(
         kernel
@@ -1118,7 +1129,7 @@ fn index_views_follow_every_mutation_path() {
 /// only, and a child inheriting them, are indexed by exactly those.
 #[test]
 fn set_presence_counts_the_sets_a_type_inherits() {
-    let mut kernel = fresh("set_presence", true);
+    let (_dir, mut kernel) = fresh("set_presence", true);
     let node_type = |key_name: &str, parent: Option<&str>, sets: Vec<&str>| {
         SchemaOp::CreateNodeType(lattice_schema::entities::NodeType {
             key: key(key_name),

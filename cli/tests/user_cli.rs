@@ -18,21 +18,21 @@ use latticedb::host::Host;
 use latticedb::kernel_options::{kernel_options, monotonic_clock};
 use latticedb_tests::alone::alone;
 use latticedb_tests::evidence;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
+/// A scratch directory (TASKS.md T-525): never a name that exists,
+/// removed when the test that owns it passes, kept when it fails.
+/// A scratch directory (TASKS.md T-525).
+fn temp(name: &str) -> latticedb_tests::scratch::Scratch {
+    latticedb_tests::scratch::Scratch::new(&format!("user-{name}"))
+}
 
-fn temp(name: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "latticedb-user-{name}-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    let _ = std::fs::remove_file(&path);
-    path
+/// A secrets file's path, in a scratch directory made for it — keep the
+/// directory for as long as the file is.
+fn temp_file(name: &str) -> (std::path::PathBuf, latticedb_tests::scratch::Scratch) {
+    let dir = latticedb_tests::scratch::Scratch::made(&format!("user-{name}"));
+    (dir.join(name), dir)
 }
 
 fn argv(parts: &[&str]) -> Vec<String> {
@@ -109,7 +109,7 @@ fn root() -> bool {
 #[test]
 fn create_list_passwd_drop_through_the_binary() {
     let _alone = alone();
-    let secrets = temp("secrets.toml");
+    let (secrets, _secrets_dir) = temp_file("secrets.toml");
     let s = secrets.to_str().expect("utf8");
     let base = ["--profile", "dev", "--secrets", s];
     let with = |extra: &[&str]| -> Vec<String> {
@@ -197,7 +197,7 @@ fn create_list_passwd_drop_through_the_binary() {
 #[test]
 fn drop_is_refused_while_the_subject_holds_a_grant() {
     let _alone = alone();
-    let secrets = temp("grants.toml");
+    let (secrets, _secrets_dir) = temp_file("grants.toml");
     let s = secrets.to_str().expect("utf8");
     let host = temp("host");
     let h = host.to_str().expect("utf8");
@@ -347,7 +347,7 @@ fn drop_is_refused_while_the_subject_holds_a_grant() {
 #[test]
 fn audit_events_name_the_subject_and_never_a_verifier() {
     let _alone = alone();
-    let secrets = temp("audit.toml");
+    let (secrets, _secrets_dir) = temp_file("audit.toml");
     let s = secrets.to_str().expect("utf8");
     let base = ["--profile", "laptop", "--secrets", s];
     let with = |extra: &[&str]| -> Vec<String> {
@@ -439,7 +439,7 @@ fn audit_events_name_the_subject_and_never_a_verifier() {
 #[test]
 fn a_password_never_rides_an_argument() {
     let _alone = alone();
-    let secrets = temp("args.toml");
+    let (secrets, _secrets_dir) = temp_file("args.toml");
     let s = secrets.to_str().expect("utf8");
     let stderr = fails(
         2,
@@ -515,7 +515,7 @@ fn a_secrets_file_readable_by_others_is_refused() {
         eprintln!("skipped: running as root, file modes do not restrict");
         return;
     }
-    let secrets = temp("open.toml");
+    let (secrets, _secrets_dir) = temp_file("open.toml");
     let s = secrets.to_str().expect("utf8");
     ok(
         &[
@@ -595,7 +595,7 @@ fn kernel_events_go_to_stderr_as_json_lines() {
 #[test]
 fn a_subject_s_name_is_a_key() {
     let _alone = alone();
-    let secrets = temp("subject-keys.toml");
+    let (secrets, _secrets_dir) = temp_file("subject-keys.toml");
     let s = secrets.to_str().expect("utf8");
     let with = |extra: &[&str]| -> Vec<String> {
         let mut all: Vec<String> = vec![

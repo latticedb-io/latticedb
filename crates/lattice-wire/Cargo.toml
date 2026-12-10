@@ -25,6 +25,8 @@ rustls = { version = "0.23", default-features = false, features = [
 rustls-pemfile = "2"
 
 [dev-dependencies]
+# A test's scratch directory (TASKS.md T-525).
+latticedb-tests = { path = "../../tests" }
 tracing-subscriber = { version = "0.3", features = ["json", "registry"] }
 rcgen = "0.13"
 libc = "0.2"

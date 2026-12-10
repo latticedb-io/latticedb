@@ -16,7 +16,6 @@ use lattice_engine::dispatch::kinds;
 use lattice_schema::entities::*;
 use lattice_schema::txn::SchemaOp;
 use lattice_tx::{Command, Kernel, Read, ReadReply, Reply, codes};
-use std::path::PathBuf;
 
 /// One day, in µs — the unit of `ADVANCE_TIME`.
 const DAY: u64 = 86_400_000_000;
@@ -351,13 +350,13 @@ fn schema() -> Vec<SchemaOp> {
     ]
 }
 
-fn open(name: &str) -> (Kernel, PathBuf) {
+fn open(name: &str) -> (latticedb_tests::scratch::Scratch, Kernel) {
     let dir = test_dir(name);
     let mut kernel = Kernel::create(&dir, 1, options()).expect("create database");
     kernel
         .execute(0, &subject(), &Command::SchemaTxn { ops: schema() })
         .expect("schema");
-    (kernel, dir)
+    (dir, kernel)
 }
 
 fn node(kernel: &mut Kernel, node_type: &str, attrs: Vec<(&str, Value)>) -> NodeId {
@@ -464,7 +463,7 @@ fn blockers(kernel: &mut Kernel, node: NodeId) -> Vec<(String, String)> {
 /// predicate keeps the €12,000 report's payment waiting for a human.
 #[test]
 fn dec_13_the_predicate_is_evaluated_on_the_source() {
-    let (mut kernel, dir) = open("guard-predicate");
+    let (dir, mut kernel) = open("guard-predicate");
     let small = node(&mut kernel, "report", vec![("amount", Value::I64(500))]);
     let large = node(&mut kernel, "report", vec![("amount", Value::I64(12_000))]);
     let pay_small = node(&mut kernel, "payment", vec![]);
@@ -506,7 +505,7 @@ fn dec_13_the_predicate_is_evaluated_on_the_source() {
 /// disarms it.
 #[test]
 fn dec_13_a_predicate_is_re_read_when_its_cell_is_written() {
-    let (mut kernel, _dir) = open("guard-predicate-flip");
+    let (_dir, mut kernel) = open("guard-predicate-flip");
     let sensor = node(&mut kernel, "sensor", vec![]);
     let project = node(&mut kernel, "project", vec![]);
     // `activate` is how σ is reached; `owner` is what the predicate reads.
@@ -537,7 +536,7 @@ fn dec_13_a_predicate_is_re_read_when_its_cell_is_written() {
 /// starts over.
 #[test]
 fn dec_13_leaving_sigma_inside_the_lag_disarms_and_forgets() {
-    let (mut kernel, _dir) = open("guard-disarm");
+    let (_dir, mut kernel) = open("guard-disarm");
     let sensor = node(&mut kernel, "sensor", vec![]);
     let project = node(&mut kernel, "project", vec![]);
     guard(
@@ -575,7 +574,7 @@ fn dec_13_leaving_sigma_inside_the_lag_disarms_and_forgets() {
     assert_eq!(state_of(&kernel, project), "running", "day 6, not day 4");
 
     // A predicate that turns false inside the lag disarms too.
-    let (mut kernel, _dir) = open("guard-disarm-rule");
+    let (_dir, mut kernel) = open("guard-disarm-rule");
     let contract = node(&mut kernel, "contract", vec![("budget", Value::I64(5_000))]);
     let project = node(&mut kernel, "project", vec![]);
     let g = with_rule(
@@ -620,7 +619,7 @@ fn dec_13_leaving_sigma_inside_the_lag_disarms_and_forgets() {
 fn dec_13_the_edge_lag_counts_from_arming_in_both_orders() {
     const LAG: u64 = 3 * DAY_MS;
     // Order A.
-    let (mut kernel, _dir) = open("guard-lag-a");
+    let (_dir, mut kernel) = open("guard-lag-a");
     let contract = node(&mut kernel, "contract", vec![]);
     let project = node(&mut kernel, "project", vec![]); // `planned` from day 0
     guard(
@@ -659,7 +658,7 @@ fn dec_13_the_edge_lag_counts_from_arming_in_both_orders() {
     );
 
     // Order C.
-    let (mut kernel, _dir) = open("guard-lag-c");
+    let (_dir, mut kernel) = open("guard-lag-c");
     let contract = node(&mut kernel, "contract", vec![]);
     advance(&mut kernel, days(10));
     act(&mut kernel, contract, "sign");
@@ -692,7 +691,7 @@ fn dec_13_the_edge_lag_counts_from_arming_in_both_orders() {
 fn dec_13_the_arming_moment_is_replayed_and_after_a_checkpoint_counts_from_the_open() {
     const LAG: u64 = 3 * DAY_MS;
     // Plain replay.
-    let (mut kernel, dir) = open("guard-lag-replay");
+    let (dir, mut kernel) = open("guard-lag-replay");
     let contract = node(&mut kernel, "contract", vec![]);
     let project = node(&mut kernel, "project", vec![]);
     guard(
@@ -722,7 +721,7 @@ fn dec_13_the_arming_moment_is_replayed_and_after_a_checkpoint_counts_from_the_o
 
     // After a checkpoint, reopened while the lag runs: the sidecar carries
     // the arming moment — the same day as live, not a day later.
-    let (mut kernel, dir) = open("guard-lag-checkpoint");
+    let (dir, mut kernel) = open("guard-lag-checkpoint");
     let contract = node(&mut kernel, "contract", vec![]);
     let project = node(&mut kernel, "project", vec![]);
     guard(
@@ -752,7 +751,7 @@ fn dec_13_the_arming_moment_is_replayed_and_after_a_checkpoint_counts_from_the_o
 /// entry, and the edge's from arming — the later one decides.
 #[test]
 fn dec_13_the_edge_lag_and_the_transition_s_own_lag_both_hold() {
-    let (mut kernel, _dir) = open("guard-both-lags");
+    let (_dir, mut kernel) = open("guard-both-lags");
     kernel
         .execute(
             0,
@@ -804,7 +803,7 @@ fn dec_13_the_edge_lag_and_the_transition_s_own_lag_both_hold() {
 /// looked at and the project stayed in `cooling` forever.
 #[test]
 fn ed_40_two_guards_on_one_pair_are_both_evaluated() {
-    let (mut kernel, _dir) = open("guard-parallel");
+    let (_dir, mut kernel) = open("guard-parallel");
     let contract = node(&mut kernel, "contract", vec![]);
     let project = node(&mut kernel, "project_cool", vec![]);
     guard(
@@ -834,7 +833,7 @@ fn ed_40_two_guards_on_one_pair_are_both_evaluated() {
 #[test]
 fn the_lag_marker_dies_with_its_edge_and_with_its_source() {
     // Unlinked while the lag runs.
-    let (mut kernel, _dir) = open("guard-unlinked");
+    let (_dir, mut kernel) = open("guard-unlinked");
     let sensor = node(&mut kernel, "sensor", vec![]);
     let project = node(&mut kernel, "project", vec![]);
     let edge = guard(
@@ -860,7 +859,7 @@ fn the_lag_marker_dies_with_its_edge_and_with_its_source() {
     );
 
     // Deleted while the lag runs.
-    let (mut kernel, _dir) = open("guard-dead-source");
+    let (_dir, mut kernel) = open("guard-dead-source");
     let sensor = node(&mut kernel, "sensor", vec![]);
     let project = node(&mut kernel, "project", vec![]);
     guard(
@@ -896,7 +895,7 @@ fn the_lag_marker_dies_with_its_edge_and_with_its_source() {
 
 #[test]
 fn an_unresolved_predicate_is_refused_at_the_link() {
-    let (mut kernel, _dir) = open("guard-validation");
+    let (_dir, mut kernel) = open("guard-validation");
     let contract = node(&mut kernel, "contract", vec![]);
     let project = node(&mut kernel, "project", vec![]);
     let err = kernel

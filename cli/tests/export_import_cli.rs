@@ -10,9 +10,6 @@ use lattice_storage::backup;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static SEQ: AtomicU64 = AtomicU64::new(0);
 
 const SCHEMA: &str = "graph create pm \"Project management\"
 key-type create ordinal dense ordinal
@@ -28,6 +25,9 @@ node-type create project \"Project\" --model task_flow --key-type ordinal --set 
 /// A fresh Host directory, and a work directory beside it (never inside: a
 /// Host with foreign content is refused).
 struct Lab {
+    /// The tree the lab lives in: the scratch that removes it when the test
+    /// passes. Read by nothing — held, for its drop.
+    _base: latticedb_tests::scratch::Scratch,
     host: PathBuf,
     work: PathBuf,
 }
@@ -98,15 +98,11 @@ fn copy_tree(from: &Path, to: &Path) {
 
 impl Lab {
     fn new(name: &str) -> Self {
-        let base = std::env::temp_dir().join(format!(
-            "latticedb-export-{name}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = latticedb_tests::scratch::Scratch::made(&format!("export-{name}"));
         let lab = Self {
             host: base.join("host"),
             work: base.join("work"),
+            _base: base,
         };
         std::fs::create_dir_all(&lab.host).expect("host dir");
         std::fs::create_dir_all(&lab.work).expect("work dir");

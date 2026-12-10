@@ -17,6 +17,8 @@ default = ["zstd"]
 zstd = ["dep:zstd"]
 
 [dev-dependencies]
+# A test's scratch directory (TASKS.md T-525).
+latticedb-tests = { path = "../../tests" }
 lattice-schema = { path = "../lattice-schema" }
 toml = "0.9"
 

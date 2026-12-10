@@ -17,7 +17,6 @@ use lattice_schema::entities::*;
 use lattice_schema::key::Key;
 use lattice_schema::txn::SchemaOp;
 use lattice_tx::{Command, EventKind, Kernel, Read, ReadReply, Reply, codes};
-use std::path::PathBuf;
 
 type Refusal = Result<Reply, lattice_tx::KernelError>;
 
@@ -133,13 +132,13 @@ fn archive_ops() -> Vec<SchemaOp> {
     ops
 }
 
-fn open(name: &str) -> (Kernel, PathBuf) {
+fn open(name: &str) -> (latticedb_tests::scratch::Scratch, Kernel) {
     let dir = test_dir(name);
     let mut kernel = Kernel::create(&dir, 1, options()).expect("create database");
     kernel
         .execute(0, &subject(), &Command::SchemaTxn { ops: archive_ops() })
         .expect("schema");
-    (kernel, dir)
+    (dir, kernel)
 }
 
 /// A titled, funded task under `parent`, started (in `running`).
@@ -184,7 +183,7 @@ fn enabled_flips(kernel: &mut Kernel, node: NodeId, lsn: u64) -> Vec<(String, bo
 /// back when a child is created, and forth when one is deleted.
 #[test]
 fn sgt_13_4_children_state_flips_exactly_when_the_third_child_succeeds() {
-    let (mut kernel, _dir) = open("aggregation");
+    let (_dir, mut kernel) = open("aggregation");
     let project = create(&mut kernel, "pm", "project", None);
     // No children: not "all".
     let err = action(&mut kernel, project, "archive").expect_err("no children");
@@ -214,7 +213,7 @@ fn sgt_13_4_children_state_flips_exactly_when_the_third_child_succeeds() {
     action(&mut kernel, project, "archive").expect("all three done");
 
     // `any` flips with the first child.
-    let (mut kernel, _dir) = open("aggregation-any");
+    let (_dir, mut kernel) = open("aggregation-any");
     let project = create(&mut kernel, "pm", "project", None);
     let first = running_task(&mut kernel, project, "a");
     let _second = running_task(&mut kernel, project, "b");
@@ -224,7 +223,7 @@ fn sgt_13_4_children_state_flips_exactly_when_the_third_child_succeeds() {
     action(&mut kernel, project, "any_archive").expect("one is enough");
 
     // A new child flips `all` back to false.
-    let (mut kernel, _dir) = open("aggregation-new-child");
+    let (_dir, mut kernel) = open("aggregation-new-child");
     let project = create(&mut kernel, "pm", "project", None);
     for t in ["a", "b"] {
         let task = running_task(&mut kernel, project, t);
@@ -252,7 +251,7 @@ fn sgt_13_4_children_state_flips_exactly_when_the_third_child_succeeds() {
 /// (DEC-10) — with no command on the guarded node at all.
 #[test]
 fn a_guard_blocked_by_an_aggregation_fires_when_the_last_child_succeeds() {
-    let (mut kernel, dir) = open("aggregation-guard");
+    let (dir, mut kernel) = open("aggregation-guard");
     let project = create(&mut kernel, "pm", "project", None);
     let tasks: Vec<NodeId> = ["a", "b", "c"]
         .into_iter()
@@ -318,7 +317,7 @@ fn a_guard_blocked_by_an_aggregation_fires_when_the_last_child_succeeds() {
 
     // The other way the block clears: a child is deleted. Two done and one
     // open; deleting the open one leaves "all done".
-    let (mut kernel, _dir) = open("aggregation-guard-delete");
+    let (_dir, mut kernel) = open("aggregation-guard-delete");
     let project = create(&mut kernel, "pm", "project", None);
     let a = running_task(&mut kernel, project, "a");
     let b = running_task(&mut kernel, project, "b");
@@ -372,7 +371,7 @@ fn a_guard_blocked_by_an_aggregation_fires_when_the_last_child_succeeds() {
 /// deleted. After a reopen the index is warm: no phantom flips.
 #[test]
 fn the_parent_s_enabled_flips_are_announced_exactly_then() {
-    let (mut kernel, _dir) = open("aggregation-enabled");
+    let (_dir, mut kernel) = open("aggregation-enabled");
     let project = create(&mut kernel, "pm", "project", None);
     let a = running_task(&mut kernel, project, "a");
     let b = running_task(&mut kernel, project, "b");
@@ -401,7 +400,7 @@ fn the_parent_s_enabled_flips_are_announced_exactly_then() {
         vec![("archive".to_string(), true)]
     );
     // A fresh database, two done and one open: deleting the open one flips it.
-    let (mut kernel, dir) = open("aggregation-enabled-delete");
+    let (dir, mut kernel) = open("aggregation-enabled-delete");
     let project = create(&mut kernel, "pm", "project", None);
     let a = running_task(&mut kernel, project, "a");
     let b = running_task(&mut kernel, project, "b");
@@ -449,7 +448,7 @@ fn the_parent_s_enabled_flips_are_announced_exactly_then() {
 /// just the same: the unit's records alone would not reach the parent.
 #[test]
 fn a_child_s_derived_motion_flips_the_parent_s_enabled_set() {
-    let (mut kernel, _dir) = open("aggregation-derived");
+    let (_dir, mut kernel) = open("aggregation-derived");
     let project = create(&mut kernel, "pm", "project", None);
     let a = running_task(&mut kernel, project, "a");
     let b = running_task(&mut kernel, project, "b");

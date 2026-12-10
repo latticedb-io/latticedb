@@ -28,7 +28,6 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 // -- the wire contract, as SPEC-02 numbers it ------------------------------------
@@ -49,17 +48,10 @@ const EVENT_TRANSITION: u16 = 0x0079;
 const PIPELINE: u64 = 1 << 6;
 const WATCH: u64 = 1 << 3;
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn test_host(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "latticedb-host-serve-{name}-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+/// A scratch directory (TASKS.md T-525): never a name that exists,
+/// removed when the test that owns it passes, kept when it fails.
+fn test_host(name: &str) -> latticedb_tests::scratch::Scratch {
+    latticedb_tests::scratch::Scratch::made(&format!("host-serve-{name}"))
 }
 
 fn my_uid() -> u32 {
@@ -233,14 +225,22 @@ fn two_databases(dir: &Path, options: &KernelOptions) {
 
 /// The Host directory's sibling `*.run/`: the socket's directory — runtime
 /// is not data, and never `/tmp` itself (SPEC-02 §12.49).
-fn run_dir(dir: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.run", dir.display()))
+/// The Host's run directory: beside its data — never inside it (SPEC-02
+/// §12.49) — and gone with it (TASKS.md T-525).
+fn run_dir(dir: &latticedb_tests::scratch::Scratch) -> PathBuf {
+    let run = PathBuf::from(format!("{}.run", dir.path().display()));
+    dir.also_removes(run.clone());
+    run
 }
 
 /// The command for a Host directory whose configuration is the profile
 /// with its paths placed for this test: the auth files beside the data (as
 /// `write_auth_files` writes them), the socket in the run directory.
-fn command_for(config: &HostConfig, dir: &Path, databases: &[&str]) -> ServeCommand {
+fn command_for(
+    config: &HostConfig,
+    dir: &latticedb_tests::scratch::Scratch,
+    databases: &[&str],
+) -> ServeCommand {
     let mut config = config.clone();
     config.host.data_dir = ".".into();
     config.network.listen_uds = run_dir(dir).join("latticedb.sock").display().to_string();
@@ -248,7 +248,7 @@ fn command_for(config: &HostConfig, dir: &Path, databases: &[&str]) -> ServeComm
     config.auth.verifier_path = "secrets.toml".into();
     config.auth.identity_map_path = "identity.toml".into();
     ServeCommand {
-        located: latticedb::locate::Located::from_parts(config, dir, dir),
+        located: latticedb::locate::Located::from_parts(config, dir.path(), dir.path()),
         databases: databases.iter().map(|d| d.to_string()).collect(),
     }
 }

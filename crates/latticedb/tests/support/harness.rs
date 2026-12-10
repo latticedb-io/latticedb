@@ -207,8 +207,12 @@ impl Default for Tune {
 
 #[derive(Clone)]
 struct Fixture {
-    dir: PathBuf,
+    /// The database's directory (TASKS.md T-525): never a name that exists,
+    /// removed when the test that owns it passes and kept when it fails.
+    dir: latticedb_tests::scratch::Scratch,
+    /// The listener's socket — in a directory of its own, for the same reason.
     sock: PathBuf,
+    sock_dir: latticedb_tests::scratch::Scratch,
     options: lattice_tx::KernelOptions,
 }
 
@@ -221,11 +225,13 @@ fn database(name: &str) -> Fixture {
 /// The same, over explicit kernel options.
 fn database_with(name: &str, options: lattice_tx::KernelOptions) -> Fixture {
     let dir = test_dir(name);
+    let sock_dir = test_dir(&format!("{name}-sock"));
     let mut kernel = Kernel::create(&dir, 1, options.clone()).expect("create database");
     install_fixture(&mut kernel);
     Fixture {
         dir,
-        sock: test_dir(name).join("host.sock"),
+        sock: sock_dir.join("host.sock"),
+        sock_dir,
         options,
     }
 }

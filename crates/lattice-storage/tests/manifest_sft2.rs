@@ -6,13 +6,12 @@ use lattice_storage::manifest::{
     Manifest, archive_dir_of, open_db_dir, read_manifest, retire_segments, swap_manifest,
 };
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-fn tmpdir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("latticedb-manifest-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&d);
-    fs::create_dir_all(&d).unwrap();
-    d
+/// A scratch directory (TASKS.md T-525): never a name that exists,
+/// removed when the test that owns it passes, kept when it fails.
+fn tmpdir(name: &str) -> latticedb_tests::scratch::Scratch {
+    latticedb_tests::scratch::Scratch::made(&format!("manifest-{name}"))
 }
 
 fn manifest_with_generation(generation: u64) -> Manifest {

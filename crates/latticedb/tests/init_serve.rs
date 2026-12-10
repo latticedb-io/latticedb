@@ -31,28 +31,22 @@ use latticedb::layout;
 use latticedb_tests::alone::alone;
 use std::net::TcpListener;
 use std::process::{Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-
-static SEQ: AtomicU64 = AtomicU64::new(0);
 
 const PASSWORD: &str = "the first subject's password";
 
-fn scratch(name: &str) -> PathBuf {
-    // Absent: every file below is the binaries' own.
-    let dir = std::env::temp_dir().join(format!(
-        "latticedb-init-{name}-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
+/// A scratch directory (TASKS.md T-525): never a name that exists,
+/// removed when the test that owns it passes, kept when it fails.
+/// Absent: every file below is the binaries' own.
+fn scratch(name: &str) -> latticedb_tests::scratch::Scratch {
+    latticedb_tests::scratch::Scratch::new(&format!("init-{name}"))
 }
 
 /// A scratch tree with the XDG bases every test isolates itself in: a
 /// developer's own `~/.config/latticedb` must never be what a test finds.
 struct Bases {
-    root: PathBuf,
+    /// The tree's root: the scratch the whole tree lives in.
+    root: latticedb_tests::scratch::Scratch,
     data: PathBuf,
     config: PathBuf,
     runtime: PathBuf,

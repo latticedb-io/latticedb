@@ -8,8 +8,7 @@ use lattice_storage::journal::{
 
 #[test]
 fn a_record_over_the_limit_is_refused_before_any_byte_reaches_the_segment() {
-    let dir = std::env::temp_dir().join(format!("latticedb-rlimit-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = latticedb_tests::scratch::Scratch::new("rlimit");
     let mut journal = JournalWriter::create(&dir, 1 << 30).expect("create");
     journal
         .limit_record_bytes(4 * 1024)
@@ -56,8 +55,7 @@ fn a_record_over_the_limit_is_refused_before_any_byte_reaches_the_segment() {
 
 #[test]
 fn the_limit_cannot_exceed_the_format_constant_and_defaults_to_it() {
-    let dir = std::env::temp_dir().join(format!("latticedb-rlimit2-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = latticedb_tests::scratch::Scratch::new("rlimit2");
     let mut journal = JournalWriter::create(&dir, 1 << 30).expect("create");
     assert_eq!(journal.max_record_bytes(), MAX_RECORD_BYTES);
     assert!(matches!(

@@ -12,20 +12,12 @@ use lattice_tx::{Command, Kernel, Reply, Subject};
 use latticedb::clock::{ClockError, JournalClock};
 use latticedb::config::{HostConfig, parse_config, profiles::DEV_TOML};
 use latticedb::kernel_options::{kernel_options, monotonic_clock};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn test_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "latticedb-journal-clock-{name}-{}-{}",
-        std::process::id(),
-        DIR_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
+/// A scratch directory (TASKS.md T-525): never a name that exists,
+/// removed when the test that owns it passes, kept when it fails.
+fn test_dir(name: &str) -> latticedb_tests::scratch::Scratch {
+    latticedb_tests::scratch::Scratch::new(&format!("journal-clock-{name}"))
 }
 
 fn key(s: &str) -> Key {

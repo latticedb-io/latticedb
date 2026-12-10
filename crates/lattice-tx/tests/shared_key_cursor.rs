@@ -1203,12 +1203,9 @@ fn shared_key_cursor_refuses_what_it_cannot_mean() {
 #[test]
 fn shared_key_cursor_pages_under_both_budgets_and_belongs_to_its_session() {
     let clock = test_clock();
-    let mut kernel = Kernel::create(
-        &test_dir("shared_paging"),
-        1,
-        options_with(Arc::clone(&clock)),
-    )
-    .expect("create database");
+    let dir = test_dir("shared_paging");
+    let mut kernel =
+        Kernel::create(&dir, 1, options_with(Arc::clone(&clock))).expect("create database");
     install(&mut kernel, false);
     let project = create(&mut kernel, "pm", "project", None, vec![]);
     let task = create(&mut kernel, "pm", "task", Some(project.0), titled("t"));

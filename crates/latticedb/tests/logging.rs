@@ -4,20 +4,12 @@
 use latticedb::logging::{
     LogDest, LogFormat, LoggingConfig, LoggingError, Rotation, flush, init, set_level,
 };
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn test_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "latticedb-log-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
+/// A scratch directory (TASKS.md T-525): never a name that exists,
+/// removed when the test that owns it passes, kept when it fails.
+fn test_dir() -> latticedb_tests::scratch::Scratch {
+    latticedb_tests::scratch::Scratch::new("log")
 }
 
 /// The non-blocking writer flushes shortly after each event: wait for the
@@ -40,7 +32,7 @@ fn one_subscriber_json_lines_security_floor_and_live_level() {
         level: tracing::Level::INFO,
         format: LogFormat::Json,
         dest: LogDest::File {
-            directory: dir.clone(),
+            directory: dir.to_path_buf(),
             file_name: "latticedb.log".into(),
             rotation: Rotation::Never,
         },

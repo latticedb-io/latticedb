@@ -23,11 +23,11 @@ type Refusal = Result<Reply, lattice_tx::KernelError>;
 
 const WHO: &str = "test-subject";
 
-fn open(name: &str) -> (Kernel, std::path::PathBuf) {
+fn open(name: &str) -> (latticedb_tests::scratch::Scratch, Kernel) {
     let dir = test_dir(name);
     let mut kernel = Kernel::create(&dir, 1, options()).expect("create database");
     schema(&mut kernel, schema_ops()).expect("fixture schema");
-    (kernel, dir)
+    (dir, kernel)
 }
 
 fn schema(kernel: &mut Kernel, ops: Vec<SchemaOp>) -> Refusal {
@@ -326,7 +326,7 @@ fn k(s: &str) -> Option<Key> {
 /// made it — read off the record — and the action event the actor.
 #[test]
 fn an_actions_events_carry_the_motion_and_who_made_it() {
-    let (mut kernel, _dir) = open("refs-action");
+    let (_dir, mut kernel) = open("refs-action");
     let project = create(&mut kernel, "project", None, vec![("title", string("P"))]);
     let before = kernel.last_lsn();
     action(&mut kernel, project, "start").expect("running");
@@ -367,7 +367,7 @@ fn an_actions_events_carry_the_motion_and_who_made_it() {
 /// endpoint named.
 #[test]
 fn an_attribute_event_names_the_attribute_and_structure_events_say_what_happened() {
-    let (mut kernel, _dir) = open("refs-structure");
+    let (_dir, mut kernel) = open("refs-structure");
     let before = kernel.last_lsn();
     let project = create(&mut kernel, "project", None, vec![]);
     let task = create(&mut kernel, "task", Some(project), vec![]);
@@ -459,7 +459,7 @@ fn an_attribute_event_names_the_attribute_and_structure_events_say_what_happened
 /// the state the target left.
 #[test]
 fn a_guards_firing_and_a_mirrors_copy_say_what_moved_the_node() {
-    let (mut kernel, _dir) = open("refs-derived");
+    let (_dir, mut kernel) = open("refs-derived");
     let project = create(&mut kernel, "project", None, vec![("title", string("P"))]);
     let task = create(
         &mut kernel,
@@ -525,7 +525,7 @@ fn a_guards_firing_and_a_mirrors_copy_say_what_moved_the_node() {
 /// its initial state is the effect's — not an action's.
 #[test]
 fn a_spawned_node_is_added_by_an_effect() {
-    let (mut kernel, _dir) = open("refs-spawn");
+    let (_dir, mut kernel) = open("refs-spawn");
     let project = create(&mut kernel, "project", None, vec![("title", string("P"))]);
     let task = create(
         &mut kernel,
@@ -577,7 +577,7 @@ fn a_spawned_node_is_added_by_an_effect() {
 /// its own.
 #[test]
 fn a_cancelled_sibling_is_said_with_its_motion() {
-    let (mut kernel, _dir) = open("refs-cancel");
+    let (_dir, mut kernel) = open("refs-cancel");
     schema(
         &mut kernel,
         vec![timed_op(
@@ -651,7 +651,7 @@ fn a_cancelled_sibling_is_said_with_its_motion() {
 /// event says `cause: timer`.
 #[test]
 fn a_deadline_fires_as_the_timer() {
-    let (mut kernel, wait_dir) = open("refs-deadline");
+    let (wait_dir, mut kernel) = open("refs-deadline");
     schema(&mut kernel, deadline_ops()).expect("a deadline");
     let wait = create(&mut kernel, "wait", None, vec![]);
     action(&mut kernel, wait, "begin").expect("pending: `finish` is armed");
@@ -723,7 +723,7 @@ fn a_deadline_fires_as_the_timer() {
 /// enabled transition — or one a state change alone closed — carries none.
 #[test]
 fn a_disabled_transition_names_the_rules_it_misses() {
-    let (mut kernel, _dir) = open("refs-missing");
+    let (_dir, mut kernel) = open("refs-missing");
     schema(&mut kernel, gated_ops()).expect("a gate on the title");
     let gate = key("begin_work");
     let flips = |kernel: &Kernel, before: u64, node: NodeId| -> Vec<(bool, Vec<String>)> {
@@ -799,7 +799,7 @@ fn a_disabled_transition_names_the_rules_it_misses() {
 /// anywhere but the record and the state at its own application.
 #[test]
 fn replay_emits_the_same_references_event_for_event() {
-    let (mut kernel, dir) = open("refs-replay");
+    let (dir, mut kernel) = open("refs-replay");
     schema(&mut kernel, deadline_ops()).expect("a deadline");
     schema(
         &mut kernel,

@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-09 (T-514 in review; SQ-81 and SQ-82 open for the owner) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-10 (T-514 and T-525 in review; SQ-81, SQ-82 and ED-90 open for the owner) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,34 +10,36 @@
 
 ## Where we are
 
-- **START HERE: T-514 is in `review` — T-525 is next; two questions wait
-  for the owner (SQ-81, SQ-82), and neither blocks T-525.** The owner's
-  standing instruction (2026-12-09): *go on with the rest, auto-approving
-  minor decisions where the option is clear, until faced with a real
-  decision; do not stop for any other reason.* The plan is TASKS.md §"The
-  client/server plan (2026-12-08)": T-521 ✓ → T-517 ✓ → T-513 ✓ (`review`)
-  → T-524 ✓ (`review`) → **T-514 ✓ (`review`)** → **T-525** → T-515 → T-516
-  → T-520 → T-519 → T-518 → T-522 → T-523.
-  **T-514 is whole** (tags `t514a-dec50` … `t514h-binary-and-cancel`;
-  **844 green ×3; 42 mutants, 42 killed** — `tools/mutation/
-  mutants_t514{a,b,f,g,h}.py` and `mutants_dec52.py`): DEC-50; the fences;
-  the crate `lattice-client` — `connect`, `error`, `transport`, `frame`,
-  `scram` (the server's proof checked; `method()`), `handshake`, `session`
-  (`reply` / `reply_frame`, `poll`, `transport`, `set_credit`,
-  `reply_waiting`, `cancel`, `cancel_here`), `request` (every write class
-  of §7, the transaction's three frames, `ack_of`), `read` (`Read::Snapshot`,
-  `Read::Node`, `arrow_of`), `client::open`; DEC-52. The test harness
-  speaks on the crate (`Conn` is a struct that keeps what the crate read:
-  `mark` / `read_since`; `Session` wraps `lattice_client::Session<Conn>`).
-  WPT-1.1 in its full form: `wpt11_client` 8 — the workload of every
-  command class, 22 journal units pinned unit by unit, and a node and a
-  snapshot read back, equal from library calls, a Unix socket and TCP with
-  TLS; CANCEL driven both ways; and `init_serve`'s
-  `the_server_binary_is_driven_by_the_client_crate` — the real `init`, the
-  real `serve`, the crate over both sockets, no test server in process
-  (`tests/support/workload.rs` is the workload both test files include).
-  **Open for the owner — found by WPT-1.1, each in BACKLOG with options
-  and a recommendation; both are kernel rules outside T-514's row:**
+- **START HERE: T-514 and T-525 are in `review` — T-515 is next; three
+  questions wait for the owner (SQ-81, SQ-82, ED-90), and none blocks
+  T-515.** The owner's standing instruction (2026-12-09): *go on with the
+  rest, auto-approving minor decisions where the option is clear, until
+  faced with a real decision; do not stop for any other reason.* The plan
+  is TASKS.md §"The client/server plan (2026-12-08)": T-521 ✓ → T-517 ✓ →
+  T-513 ✓ (`review`) → T-524 ✓ (`review`) → **T-514 ✓ (`review`)** →
+  **T-525 ✓ (`review`)** → **T-515** → T-516 → T-520 → T-519 → T-518 →
+  T-522 → T-523.
+  **T-514 (2026-12-09; tags `t514a-dec50` … `t514h-binary-and-cancel`)** is
+  whole: the crate `lattice-client` — `connect`, `error`, `transport`,
+  `frame`, `scram`, `handshake`, `session` (`reply` / `reply_frame`, `poll`,
+  `transport`, `set_credit`, `reply_waiting`, `cancel`, `cancel_here`),
+  `request` (every write class of §7, the transaction's three frames,
+  `ack_of`), `read` (`Read::Snapshot`, `Read::Node`, `arrow_of`),
+  `client::open`; DEC-50, DEC-52; the test harness speaks on the crate.
+  WPT-1.1 in its full form: the workload of every command class — 22 journal
+  units pinned unit by unit — and a node and a snapshot read back typed,
+  equal from library calls, a Unix socket and TCP with TLS; CANCEL driven
+  both ways; and the shipped BINARY driven by the crate
+  (`init_serve`'s `the_server_binary_is_driven_by_the_client_crate`).
+  **T-525 (2026-12-10; tags `t525a-scratch-helper`, `t525-scratch`)** is
+  whole: `latticedb_tests::scratch` — a name never met
+  (`latticedb-<label>-<seq>-<run>`), removed when the test passes and kept
+  when it fails, a removal that fails naming what holds the directory; 50
+  copies gone; a whole-suite run leaves no `latticedb-*` entry under `/tmp`.
+  **The workspace: 855 green ×3.** Mutants for the two tasks: 42 + 10, all
+  killed (`tools/mutation/mutants_t514{f,g,h}.py`, `mutants_t525.py`).
+  **Open for the owner — each in BACKLOG with options and a
+  recommendation; none is a kernel or a tool change made here:**
   - **SQ-81** — a write sent behind a failed command inside an explicit
     txn is refused `NO_OPEN_TXN` over the wire until ROLLBACK or COMMIT
     (SPEC-02 §12.30), and runs as auto-commit through library calls (the
@@ -45,61 +47,71 @@
     kernel — a small task before T-516, which meets it ("identical text in
     both modes").
   - **SQ-82** — the Host's clock tick inside an open explicit txn refuses
-    its commit `ORDER_CONFLICT` (every tick commits an `ADVANCE_TIME` unit,
+    its commit `ORDER_CONFLICT` (every tick commits an `ADVANCE_TIME` unit
     and `commit_txn` refuses when `write_seq` moved): about one run in two
-    at `dev`'s 10 ms tick, nearly every multi-round-trip txn at `server`'s
+    at `dev`'s 10 ms, nearly every multi-round-trip txn at `server`'s
     1 ms. Library calls never saw it. **Rec. (1):** an `ADVANCE_TIME` that
-    fired nothing is not a write — a small task before T-516. Until it is
-    decided the workload retries the commit, bounded.
-  **Fixed on the way:** ED-88 (the host's ACK of a transaction frame echoed
-  no request id — `serve.rs`, SPEC-02 §2/§12.19); ED-89
-  (`tools/test-evidence/gaps.toml` did not parse since the morning — an
-  unescaped quote; the evidence runner would have raised on the next
-  report).
-  **Lessons of T-514 (the ones that bite).** (1) A running Host is a
-  journal author: its LSNs are not a library caller's — against the binary
-  assert the exact relation (`workload::same_commands`), never filter and
-  call it equal. (2) The harness's `events()` reads what is on the wire
-  RAW and renews nothing: two credit-stall tests in `serve.rs` assert what
-  arrives before anyone renews — reading them through the crate's `poll`
-  (which renews under the floor) failed both. (3) A stalled session has no
-  credit for the host's PING either: with a one-frame grant the keepalive
-  closes it at its budget — observe a stall in short slices, and set the
-  keepalive far out when the stall is under test (WPT-6.2's test does).
-  (4) A typed client finds what an in-order harness cannot: it *requires*
-  the request id of every ACK (ED-88). (5) A pattern in a mutants file must
-  occur exactly once — take the line above it into the pattern
-  (`serve.rs` has `t.put_u64(REQUEST_ID, request_id)` three times); a
-  mutant that does not compile is BROKEN, never a kill (D05: `?` on an
-  `Option` in a `Result`). (6) A test file that launches a binary takes
-  `alone()` in EVERY test (`tests/src/alone.rs`): that is why the
-  binary-distance test lives in `init_serve.rs`, which already does. (7)
-  List the receivers before a regex over a test file
-  (`rg -o '\b[\w]+\.conn\b' | sort | uniq -c`) — `host_serve.rs` has a
-  `self.conn` of its own and takes none of the harness.
-  **Next: T-525** (test scratch: names that cannot repeat, removed on
-  success, kept on failure — the leftover of ED-87, the owner's "3-
-  approved" 2026-12-09): one helper in `tests/src` (the crate
-  `latticedb-tests`), 18 test files' own copies replaced (71 call sites, 121
-  tests), a guard that removes on a normal end and keeps on unwinding; the
-  kernel crates' tests take `latticedb-tests` as a dev-dependency unless
-  the layout fence objects (then a small test-only crate). Re-read the row
-  and its dependencies first (rule 10).
+    fired nothing is not a write — a small task before T-516. The workload
+    retries the commit, bounded, until then.
+  - **ED-90** — the product's own scratch under `/tmp` (`latticedb-cli`'s
+    `verify` and `database import`, the kernel's prefix check) is named
+    by a pid that comes round with the removal's error dropped. Nothing
+    leaked (0 of each kind measured). For T-516 / T-503: whether the
+    product keeps one at all.
+  **Also for the owner to know.** The old names' backlog is still under
+  `/tmp`: 38 138 `latticedb-*` entries on 2026-12-10 (the largest:
+  `latticedb-kernel-wpt-*`, 5 593). A green run adds none now; the backlog
+  stays until someone sweeps it — not done here, as decided ("a sweep by
+  the run scripts: not taken"). Fixed on the way: ED-88 (the host's ACK of
+  a transaction frame echoed no request id), ED-89 (`gaps.toml` did not
+  parse). ARCHITECTURE §3 says what `lattice-client` depends on (core,
+  schema, wire).
+  **Lessons of T-525 (the ones that bite).** (1) A `let`'s bindings drop
+  in reverse and a tuple's fields in order: what a scratch made is bound
+  AFTER it — `let (dir, kernel) = …`, never `let (kernel, dir) = …`, never
+  a whole tuple held as a temporary. The helper's release refuses a
+  directory this process still holds open, so the wrong order fails the
+  test by name: 54 failed at once when the helpers returned the scratch
+  second. Helpers return the scratch FIRST; a struct that holds both takes
+  it as its LAST field. (2) An inline temporary (`Kernel::create(&test_dir(
+  "x"), …)`) is right only when nothing made in it outlives the call; a
+  kernel, a Host or a log writer that does needs the scratch bound beside
+  it. Three tests ran on removed directories for months that way. (3) A
+  scratch's name can be a socket's path, and `UnixListener::bind` needs it
+  shorter than 108 bytes: keep labels short; the pid left the name for
+  that. (4) A process mid-`execve` cannot have `/proc/<pid>/fd` listed even
+  by its parent; one that ended mid-scan answers `ESRCH`, not `NotFound`.
+  (5) Adding a dev-dependency can make old code ambiguous
+  (`serde_json`'s `u64 == Value` against an empty `vec![]`). (6) A
+  transformers' exact-shape match is worth writing once (15 copies in one
+  pass) — but every site it cannot match is by hand, and the audit for
+  "claims a scratch, returns something else" is the list to walk.
+  **Next: T-515 — the wire's completion** (D7, D8: additive frames for
+  `status`, `checkpoint`, `advance-time`, `reindex` and the database
+  lifecycle; the reply fields the embedded tool prints and the wire did not
+  carry). Re-read first (rule 10): the row, SPEC-02 §7–§8, §12.19–§12.23,
+  §12.44–§12.45 (DEC-44, DEC-45), and TASKS.md's plan decisions R1, R2 —
+  numbers are assigned by DEC in the registry, never guessed. SQ-81 and
+  SQ-82 touch T-516 (the tool's `txn` over the wire), not T-515.
   **Rules the owner set this session, beyond AGENTS.md:** a problem is
   brought as options with pros and cons and one recommendation, one problem
   at a time; the TODO list is kept current; a stop needs a real decision.
   **Working notes.** Write a mutant file from the TREE (a heredoc written
   with the tool's workdir on the copy lands there and the next sync deletes
-  it). The harness's reader maps a reset to EOF: use `ends_cleanly` /
-  `try_write` / `try_write_socket` to say what TCP says. After any ERROR
-  the host closes the connection (DEC-51). `lattice_wire::tls::TlsStream::
-  read` answers `WouldBlock` when a record carries no plaintext. Tests that
-  fork for real go in a binary of their own (`lattice-tx`'s `forked_child`).
-  The harness is `include!`d, so `cargo fmt` never touches it; a test that
-  needs the socket under a session reads it through `Session::conn()`, and
-  one that needs bytes that are not frames through `Conn::tcp_socket()`.
-  `cargo fmt` does not touch `tests/support/*.rs` either: a patch script
-  must read the text as it is, never as rustfmt would have it.
+  it). In zsh an unmatched glob aborts the whole command line: `setopt
+  nonomatch`, or `find -name`. A suite that leaves nothing behind is an
+  assertion like any other: count `latticedb-*` under `/tmp` before and
+  after `cargo test --workspace` (38 138 and 38 138 on 2026-12-10). A
+  failing test's scratch is KEPT: after a red run sweep what it left by
+  hand (`find /tmp -maxdepth 1 -name 'latticedb-*' -newer <a mark file>`).
+  The harness's reader maps a reset to EOF: use `ends_cleanly` / `try_write`
+  / `try_write_socket` to say what TCP says. After any ERROR the host
+  closes the connection (DEC-51). `lattice_wire::tls::TlsStream::read`
+  answers `WouldBlock` when a record carries no plaintext. Tests that fork
+  for real go in a binary of their own (`lattice-tx`'s `forked_child`). A
+  test that launches a binary takes `alone()` in every test of its binary
+  (`tests/src/alone.rs`). `cargo fmt` touches neither the harness nor
+  `tests/support/*.rs`: a patch script must read the text as it is.
 - **2026-12-09 — SQ-80 → DEC-52: channel binding is negotiated by the offer.** The
   owner's direction, with my three corrections accepted (the host cannot choose
   plain inside a bound exchange; the refusal of a binding is named apart from a

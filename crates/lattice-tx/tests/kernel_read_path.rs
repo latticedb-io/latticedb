@@ -301,7 +301,15 @@ fn column_reads_equal_the_engine_store_in_every_layer_state() {
 // -- WPT-8.1 --------------------------------------------------------------------
 
 /// A project with `tasks` tasks titled `task {i}`.
-fn populated(name: &str, tasks: usize) -> (std::path::PathBuf, Kernel, NodeId, Vec<NodeId>) {
+fn populated(
+    name: &str,
+    tasks: usize,
+) -> (
+    latticedb_tests::scratch::Scratch,
+    Kernel,
+    NodeId,
+    Vec<NodeId>,
+) {
     let dir = test_dir(name);
     let mut kernel = Kernel::create(&dir, 1, options()).expect("create database");
     kernel

@@ -859,7 +859,6 @@ mod tests {
         BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
         KeyPair, SanType,
     };
-    use std::sync::atomic::{AtomicU32, Ordering};
 
     struct Authority {
         cert: Certificate,
@@ -1146,13 +1145,7 @@ mod tests {
     /// key named without its partner is refused by name.
     #[test]
     fn material_loads_from_pem_files_and_names_the_key_at_fault() {
-        static SERIAL: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "latticedb-tls-{}-{}",
-            std::process::id(),
-            SERIAL.fetch_add(1, Ordering::SeqCst)
-        ));
-        std::fs::create_dir_all(&dir).expect("a temp dir");
+        let dir = latticedb_tests::scratch::Scratch::made("wire-tls");
         let ca = authority();
         let key = KeyPair::generate().expect("a server key");
         let mut params = CertificateParams::new(vec!["localhost".to_string()]).expect("params");

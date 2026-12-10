@@ -82,7 +82,7 @@ fn roles() -> Vec<SchemaOp> {
     ]
 }
 
-fn open(name: &str) -> (Kernel, std::path::PathBuf) {
+fn open(name: &str) -> (latticedb_tests::scratch::Scratch, Kernel) {
     let dir = test_dir(name);
     let mut kernel = Kernel::create(&dir, 1, options()).expect("create database");
     let mut ops = schema_ops();
@@ -90,7 +90,7 @@ fn open(name: &str) -> (Kernel, std::path::PathBuf) {
     kernel
         .execute(0, &subject(), &Command::SchemaTxn { ops })
         .expect("schema");
-    (kernel, dir)
+    (dir, kernel)
 }
 
 fn create(kernel: &mut Kernel, node_type: &str, parent: Option<NodeId>, title: &str) -> NodeId {
@@ -226,7 +226,7 @@ fn state_of(kernel: &Kernel, node: NodeId) -> String {
 /// is `FORBIDDEN`, and the journal holds the deny — one unit of one record.
 #[test]
 fn sgt_14_1_a_read_only_subject_cannot_act_and_the_journal_holds_the_deny() {
-    let (mut kernel, dir) = open("authz-14-1");
+    let (dir, mut kernel) = open("authz-14-1");
     let [p, t, ..] = two_subtrees(&mut kernel);
     grant(&mut kernel, "reader", "bob", GrantTarget::Node(p)).expect("grant");
     let bob = scoped("bob", &ALL);
@@ -270,7 +270,7 @@ fn sgt_14_1_a_read_only_subject_cannot_act_and_the_journal_holds_the_deny() {
 /// needs a covered parent, and a root needs the graph.
 #[test]
 fn sgt_14_2_a_subtree_grant_lets_writes_inside_and_rejects_the_sibling() {
-    let (mut kernel, dir) = open("authz-14-2");
+    let (dir, mut kernel) = open("authz-14-2");
     let [p, t, q, _u] = two_subtrees(&mut kernel);
     grant(&mut kernel, "writer", "w", GrantTarget::Node(p)).expect("grant");
     let w = scoped("w", &ALL);
@@ -328,7 +328,7 @@ fn sgt_14_2_a_subtree_grant_lets_writes_inside_and_rejects_the_sibling() {
 /// outside node.
 #[test]
 fn the_boundaries_crossing_edges_derived_effects_and_cascades() {
-    let (mut kernel, _dir) = open("authz-boundaries");
+    let (_dir, mut kernel) = open("authz-boundaries");
     let [p, t, q, u] = two_subtrees(&mut kernel);
     grant(&mut kernel, "writer", "w", GrantTarget::Node(p)).expect("grant");
     grant(&mut kernel, "actor", "w", GrantTarget::Node(p)).expect("grant");
@@ -412,7 +412,7 @@ fn the_boundaries_crossing_edges_derived_effects_and_cascades() {
 /// database-wide only; a grant-checked subject never moves journal time.
 #[test]
 fn write_scope_administer_and_journal_time() {
-    let (mut kernel, _dir) = open("authz-scopes");
+    let (_dir, mut kernel) = open("authz-scopes");
     let [p, t, q, _u] = two_subtrees(&mut kernel);
     grant(&mut kernel, "writer", "w", GrantTarget::Node(p)).expect("grant");
     grant(&mut kernel, "admin", "boss", GrantTarget::Database).expect("grant");
@@ -465,7 +465,7 @@ fn write_scope_administer_and_journal_time() {
 /// is `ORDER_CONFLICT` at commit.
 #[test]
 fn sgt_14_3_a_revoke_applies_to_the_next_command() {
-    let (mut kernel, dir) = open("authz-14-3");
+    let (dir, mut kernel) = open("authz-14-3");
     let [p, t, ..] = two_subtrees(&mut kernel);
     grant(&mut kernel, "writer", "w", GrantTarget::Node(p)).expect("grant");
     let w = scoped("w", &ALL);
@@ -517,7 +517,7 @@ fn sgt_14_3_a_revoke_applies_to_the_next_command() {
 /// ceiling: a granted scope the session's ceiling lacks is still refused.
 #[test]
 fn wpt_7_5_the_grant_round_trip_leaves_two_decisions_in_the_journal() {
-    let (mut kernel, dir) = open("authz-7-5");
+    let (dir, mut kernel) = open("authz-7-5");
     let [p, t, ..] = two_subtrees(&mut kernel);
     let w = scoped("w", &ALL);
     grant(&mut kernel, "writer", "w", GrantTarget::Node(p)).expect("grant");
@@ -576,7 +576,7 @@ fn wpt_7_5_the_grant_round_trip_leaves_two_decisions_in_the_journal() {
 /// scopes it does not hold; nobody else may grant.
 #[test]
 fn who_may_grant() {
-    let (mut kernel, _dir) = open("authz-grants");
+    let (_dir, mut kernel) = open("authz-grants");
     let [p, ..] = two_subtrees(&mut kernel);
     grant(&mut kernel, "admin", "boss", GrantTarget::Database).expect("grant");
     grant(&mut kernel, "writer", "w", GrantTarget::Node(p)).expect("grant");
@@ -598,7 +598,7 @@ fn who_may_grant() {
 /// graph.
 #[test]
 fn reads_are_refused_by_name_or_filtered() {
-    let (mut kernel, _dir) = open("authz-reads");
+    let (_dir, mut kernel) = open("authz-reads");
     let [p, t, q, u] = two_subtrees(&mut kernel);
     grant(&mut kernel, "reader", "r", GrantTarget::Node(p)).expect("grant");
     let r = scoped("r", &ALL);
@@ -725,7 +725,7 @@ fn reads_are_refused_by_name_or_filtered() {
 /// grants, while the trusted host sees every one.
 #[test]
 fn a_filtered_snapshot_counts_no_vector_outside_the_grant() {
-    let (mut kernel, _dir) = open("authz-vector-counts");
+    let (_dir, mut kernel) = open("authz-vector-counts");
     let [p, t, _q, u] = two_subtrees(&mut kernel);
     let rows = |node: NodeId, values: &[i64]| Command::RowAppend {
         node,
@@ -776,7 +776,7 @@ fn a_filtered_snapshot_counts_no_vector_outside_the_grant() {
 /// ignores `AUTHZ` records.
 #[test]
 fn the_trusted_subject_leaves_no_decision_and_the_digest_ignores_them() {
-    let (mut trusted, dir_a) = open("authz-trusted-a");
+    let (dir_a, mut trusted) = open("authz-trusted-a");
     let [p, t, ..] = two_subtrees(&mut trusted);
     // The same work, grant included — the host makes the grant in both.
     grant(&mut trusted, "writer", "w", GrantTarget::Node(p)).expect("grant");
@@ -792,7 +792,7 @@ fn the_trusted_subject_leaves_no_decision_and_the_digest_ignores_them() {
         "a trusted subject writes no decision"
     );
 
-    let (mut kernel, dir_b) = open("authz-trusted-b");
+    let (dir_b, mut kernel) = open("authz-trusted-b");
     let [p2, t2, ..] = two_subtrees(&mut kernel);
     grant(&mut kernel, "writer", "w", GrantTarget::Node(p2)).expect("grant");
     let w = scoped("w", &ALL);
@@ -810,7 +810,7 @@ fn the_trusted_subject_leaves_no_decision_and_the_digest_ignores_them() {
 /// never cover a new node.
 #[test]
 fn a_grant_on_a_deleted_node_is_inert() {
-    let (mut kernel, _dir) = open("authz-dead-grant");
+    let (_dir, mut kernel) = open("authz-dead-grant");
     let [p, t, ..] = two_subtrees(&mut kernel);
     grant(&mut kernel, "writer", "w", GrantTarget::Node(t)).expect("grant");
     let w = scoped("w", &ALL);
@@ -837,7 +837,7 @@ fn a_grant_on_a_deleted_node_is_inert() {
 /// another, on their intersection.
 #[test]
 fn two_grants_union_their_roles() {
-    let (mut kernel, _dir) = open("authz-union");
+    let (_dir, mut kernel) = open("authz-union");
     let [p, t, ..] = two_subtrees(&mut kernel);
     grant(&mut kernel, "reader", "w", GrantTarget::Node(p)).expect("grant");
     grant(&mut kernel, "actor", "w", GrantTarget::Node(p)).expect("grant");
@@ -852,7 +852,7 @@ fn two_grants_union_their_roles() {
 /// command does.
 #[test]
 fn a_denial_inside_a_txn_aborts_it() {
-    let (mut kernel, _dir) = open("authz-txn");
+    let (_dir, mut kernel) = open("authz-txn");
     let [p, t, ..] = two_subtrees(&mut kernel);
     grant(&mut kernel, "writer", "w", GrantTarget::Node(p)).expect("grant");
     let w = scoped("w", &ALL);
@@ -872,7 +872,7 @@ fn a_denial_inside_a_txn_aborts_it() {
 /// of one the same way, and a refusal journals nothing.
 #[test]
 fn a_grant_names_its_subject_by_a_key() {
-    let (mut kernel, _dir) = open("authz-subject-key");
+    let (_dir, mut kernel) = open("authz-subject-key");
     let [p, ..] = two_subtrees(&mut kernel);
     let before = kernel.last_lsn();
     for name in ["agent-7", "Alice", "svc.alice", "bob@example", "7even", ""] {

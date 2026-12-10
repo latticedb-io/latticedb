@@ -390,9 +390,13 @@ fn a_failing_automatic_checkpoint_never_fails_the_command() {
     }
     // A trigger the fixture's schema txn provably does not reach, so the
     // first checkpoint that is due happens with `parts` already read-only.
-    let probe = fresh(&test_dir("trigger-probe"), 0);
+    // The directory outlives the kernel made in it (TASKS.md T-525): a
+    // guard dropped here took it away, and the measure below read nothing.
+    let probe_dir = test_dir("trigger-probe");
+    let probe = fresh(&probe_dir, 0);
     let schema_bytes = probe.journal_bytes_since_checkpoint();
     probe.close().expect("close");
+    drop(probe_dir);
     let trigger = schema_bytes + 600;
 
     let dir = test_dir("trigger-failure");

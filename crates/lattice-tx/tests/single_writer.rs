@@ -115,7 +115,7 @@ fn a_second_writer_is_refused_and_the_first_keeps_writing() {
     assert_eq!(
         refused,
         Some(TxError::DatabaseLocked {
-            dir: dir.clone(),
+            dir: dir.to_path_buf(),
             held_by: Some(std::process::id()),
         }),
         "a second writer is refused, naming the directory and the process that last took the lock (DEC-50)"
@@ -139,7 +139,7 @@ fn a_second_writer_is_refused_and_the_first_keeps_writing() {
     assert_eq!(
         Kernel::open(&dir, options()).err(),
         Some(TxError::DatabaseLocked {
-            dir: dir.clone(),
+            dir: dir.to_path_buf(),
             held_by: Some(std::process::id()),
         }),
         "still locked while the first writer lives"
@@ -273,7 +273,7 @@ fn a_lock_that_names_nothing_is_said_to_name_nothing() {
     assert_eq!(
         refused,
         Some(TxError::DatabaseLocked {
-            dir: dir.clone(),
+            dir: dir.to_path_buf(),
             held_by: None,
         })
     );

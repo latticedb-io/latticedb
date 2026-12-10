@@ -106,7 +106,7 @@ fn schema() -> Vec<SchemaOp> {
     ]
 }
 
-fn open(name: &str) -> (Kernel, std::path::PathBuf, NodeId) {
+fn open(name: &str) -> (latticedb_tests::scratch::Scratch, Kernel, NodeId) {
     let dir = test_dir(name);
     let mut kernel = Kernel::create(&dir, 1, options()).expect("create database");
     kernel
@@ -128,7 +128,7 @@ fn open(name: &str) -> (Kernel, std::path::PathBuf, NodeId) {
         Reply::Created(id) => id,
         other => panic!("{other:?}"),
     };
-    (kernel, dir, order)
+    (dir, kernel, order)
 }
 
 fn advance(kernel: &mut Kernel, to_us: u64) {
@@ -151,8 +151,8 @@ fn state_of(kernel: &Kernel, node: NodeId) -> String {
 /// the live one's; nothing of the sidecar is in any digest.
 #[test]
 fn the_sidecar_is_derived_state_and_the_work_is_reproducible() {
-    let run = |name: &str| -> (std::path::PathBuf, Vec<u8>, String) {
-        let (mut kernel, dir, order) = open(name);
+    let run = |name: &str| -> (latticedb_tests::scratch::Scratch, Vec<u8>, String) {
+        let (dir, mut kernel, order) = open(name);
         advance(&mut kernel, 40_000);
         kernel.checkpoint().expect("checkpoint");
         let live = digest(kernel.state());
@@ -181,7 +181,7 @@ fn the_sidecar_is_derived_state_and_the_work_is_reproducible() {
 #[test]
 fn a_deadline_survives_a_restart() {
     for checkpoint in [false, true] {
-        let (mut kernel, dir, order) = open(if checkpoint {
+        let (dir, mut kernel, order) = open(if checkpoint {
             "sidecar-cp"
         } else {
             "sidecar-nocp"
@@ -213,7 +213,7 @@ fn a_deadline_survives_a_restart() {
 /// journal is read whole again.
 #[test]
 fn a_missing_sidecar_falls_back_to_the_scan() {
-    let (mut kernel, dir, order) = open("sidecar-fallback");
+    let (dir, mut kernel, order) = open("sidecar-fallback");
     advance(&mut kernel, 70_000);
     kernel.checkpoint().expect("checkpoint");
     let live = digest(kernel.state());
@@ -232,7 +232,7 @@ fn a_missing_sidecar_falls_back_to_the_scan() {
 /// of a scan that may not be possible.
 #[test]
 fn a_damaged_sidecar_refuses_the_open() {
-    let (mut kernel, dir, _order) = open("sidecar-damaged");
+    let (dir, mut kernel, _order) = open("sidecar-damaged");
     kernel.checkpoint().expect("checkpoint");
     kernel.close().expect("close");
     let path = dir.join("machine.v2");
@@ -254,7 +254,7 @@ fn a_damaged_sidecar_refuses_the_open() {
 /// and older ones go with their snapshots.
 #[test]
 fn old_sidecars_go_with_their_snapshots() {
-    let (mut kernel, dir, _order) = open("sidecar-gc");
+    let (dir, mut kernel, _order) = open("sidecar-gc");
     kernel.checkpoint().expect("checkpoint");
     kernel.checkpoint().expect("checkpoint");
     let mut kept: Vec<String> = std::fs::read_dir(&dir)

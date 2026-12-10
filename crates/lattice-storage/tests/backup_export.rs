@@ -16,19 +16,12 @@ use lattice_storage::machine::{self, MachineFacts};
 use lattice_storage::manifest::{Manifest, swap_manifest};
 use lattice_storage::snapshot::encode_snapshot;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn tmpdir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "latticedb-backup-{name}-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    dir
+/// A scratch directory (TASKS.md T-525): never a name that exists,
+/// removed when the test that owns it passes, kept when it fails.
+fn tmpdir(name: &str) -> latticedb_tests::scratch::Scratch {
+    latticedb_tests::scratch::Scratch::new(&format!("backup-{name}"))
 }
 
 /// CRC-32C's published check value: `"123456789"` → `e3069283`.
@@ -38,7 +31,7 @@ const TXNS: u64 = 12;
 
 /// A database directory as an export finds one: a MANIFEST, a snapshot with
 /// its sidecar, two listed parts, a journal of several segments.
-fn database(name: &str) -> PathBuf {
+fn database(name: &str) -> latticedb_tests::scratch::Scratch {
     let db = tmpdir(name);
     {
         let mut writer = JournalWriter::create(&db.join("journal"), 160).expect("journal");
@@ -123,7 +116,12 @@ fn with_transients(db: &Path) {
 }
 
 /// A database and a good export of it.
-fn good_export(name: &str) -> (PathBuf, PathBuf) {
+fn good_export(
+    name: &str,
+) -> (
+    latticedb_tests::scratch::Scratch,
+    latticedb_tests::scratch::Scratch,
+) {
     let db = database(name);
     with_transients(&db);
     let export = tmpdir(&format!("{name}-export"));
@@ -526,7 +524,7 @@ fn verify_refuses_each_damage_by_name() {
     assert_eq!(
         verify_dir(&export),
         Err(BackupError::NotAnExport {
-            dir: export.clone()
+            dir: export.to_path_buf()
         })
     );
 
@@ -681,7 +679,7 @@ fn an_export_never_overwrites_a_directory() {
     assert_eq!(
         export_dir(&db, &taken),
         Err(BackupError::Destination {
-            dir: taken.clone(),
+            dir: taken.to_path_buf(),
             reason: "it exists and is not empty — an export never overwrites".into()
         })
     );
@@ -717,7 +715,7 @@ fn a_restore_copies_the_verified_files_and_nothing_else() {
     assert_eq!(
         copy_verified(&export, &manifest, &to),
         Err(BackupError::Destination {
-            dir: to.clone(),
+            dir: to.to_path_buf(),
             reason: "it exists — a restore never writes over a directory".into()
         })
     );

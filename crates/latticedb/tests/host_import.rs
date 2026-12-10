@@ -12,19 +12,12 @@ use lattice_schema::txn::SchemaOp;
 use lattice_storage::backup::{self, EXPORT_NAME};
 use lattice_tx::{Command, Kernel, KernelLimits, KernelOptions, Reply, Subject};
 use latticedb::host::{Host, HostError};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn test_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "latticedb-import-{name}-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
+/// A scratch directory (TASKS.md T-525): never a name that exists,
+/// removed when the test that owns it passes, kept when it fails.
+fn test_dir(name: &str) -> latticedb_tests::scratch::Scratch {
+    latticedb_tests::scratch::Scratch::new(&format!("import-{name}"))
 }
 
 fn key(s: &str) -> Key {
@@ -152,7 +145,8 @@ fn shape(kernel: &Kernel) -> String {
 
 /// A Host whose databases are populated, checkpointed, then written to
 /// again: `pm` (id 1) and `ops` (id 2).
-fn populated_host(name: &str) -> Host {
+/// The Host's directory comes back with it (TASKS.md T-525).
+fn populated_host(name: &str) -> (latticedb_tests::scratch::Scratch, Host) {
     let host = test_dir(name);
     let mut host_dir = Host::open(&host).expect("host");
     for name in ["pm", "ops"] {
@@ -163,12 +157,12 @@ fn populated_host(name: &str) -> Host {
         named(&mut kernel, 2);
         kernel.close().expect("close");
     }
-    host_dir
+    (host, host_dir)
 }
 
 /// Export `key`'s database: the export's directory, the last LSN it folded
 /// in, and everything the database held as text.
-fn export_database(host: &mut Host, key: &str) -> (PathBuf, u64, String) {
+fn export_database(host: &mut Host, key: &str) -> (latticedb_tests::scratch::Scratch, u64, String) {
     let (mut kernel, _) = host.open_database(key, options()).expect("open");
     let generation = kernel.manifest().generation;
     let before = shape(&kernel);
@@ -236,7 +230,7 @@ fn first_part(manifest: &backup::ExportManifest) -> String {
 /// the id after it; the export itself is untouched.
 #[test]
 fn a_restore_gives_the_database_back_whole_under_its_own_id() {
-    let mut origin = populated_host("whole");
+    let (_origin_dir, mut origin) = populated_host("whole");
     let (export, created_lsn, before) = export_database(&mut origin, "pm");
     let manifest = backup::verify_dir(&export).expect("the export verifies");
     let exported = files_under(&export);
@@ -299,7 +293,7 @@ fn a_restore_gives_the_database_back_whole_under_its_own_id() {
 /// Every refusal is by name, and a failed import leaves nothing behind.
 #[test]
 fn import_refuses_by_name_and_leaves_nothing_behind() {
-    let mut origin = populated_host("refusals");
+    let (_origin_dir, mut origin) = populated_host("refusals");
     let (export, _, _) = export_database(&mut origin, "pm");
     let (other_export, _, _) = export_database(&mut origin, "ops");
     let good = backup::verify_dir(&export).expect("verifies");
@@ -324,7 +318,7 @@ fn import_refuses_by_name_and_leaves_nothing_behind() {
     let found = host.import_database("pm", &damaged, &options());
     assert!(
         matches!(&found, Err(HostError::Export { source, reason })
-            if source == &damaged
+            if source.as_path() == damaged.path()
                 && reason.starts_with(&first_part(&good))
                 && reason.contains("CRC32C")),
         "{found:?}"
@@ -338,7 +332,7 @@ fn import_refuses_by_name_and_leaves_nothing_behind() {
     assert_eq!(
         host.import_database("pm", &empty, &options()),
         Err(HostError::Export {
-            source: empty.clone(),
+            source: empty.to_path_buf(),
             reason: format!("{} holds no {EXPORT_NAME}: not an export", empty.display())
         })
     );
@@ -348,7 +342,7 @@ fn import_refuses_by_name_and_leaves_nothing_behind() {
     assert!(matches!(
         host.import_database("pm", &hollow, &options()),
         Err(HostError::Export { source, reason })
-            if source == hollow && reason.ends_with("MANIFEST: missing")
+            if source.as_path() == hollow.path() && reason.ends_with("MANIFEST: missing")
     ));
 
     // A key outside the grammar is a malformed argument.
@@ -423,7 +417,7 @@ fn import_refuses_by_name_and_leaves_nothing_behind() {
     let found = host.import_database("z", &lying, &options());
     assert!(
         matches!(&found, Err(HostError::Export { source, reason })
-            if source == &lying
+            if source.as_path() == lying.path()
                 && reason.contains("its files are database 1 at generation")
                 && reason.contains("its EXPORT says database 9 at generation")),
         "{found:?}"
@@ -440,7 +434,7 @@ fn import_refuses_by_name_and_leaves_nothing_behind() {
 /// overwritten — and does not stop the Host from opening.
 #[test]
 fn an_unregistered_directory_is_reported_never_replaced() {
-    let mut origin = populated_host("unregistered");
+    let (_origin_dir, mut origin) = populated_host("unregistered");
     let (export, _, _) = export_database(&mut origin, "ops");
     let other = test_dir("unregistered-host");
     let mut host = Host::open(&other).expect("host");
@@ -463,7 +457,7 @@ fn an_unregistered_directory_is_reported_never_replaced() {
 /// refused export changes nothing.
 #[test]
 fn the_export_is_the_one_writer_s_and_a_refused_one_changes_nothing() {
-    let mut origin = populated_host("writer");
+    let (_origin_dir, mut origin) = populated_host("writer");
     let (export, _, _) = export_database(&mut origin, "pm");
     let manifest = backup::verify_dir(&export).expect("verifies");
     let segments = manifest
@@ -521,7 +515,7 @@ fn the_export_is_the_one_writer_s_and_a_refused_one_changes_nothing() {
 /// export's standing is what the MANIFEST says the moment it was taken.
 #[test]
 fn the_export_checkpoint_resets_the_trigger() {
-    let origin = populated_host("trigger");
+    let (_origin_dir, origin) = populated_host("trigger");
     let (mut kernel, _) = origin.open_database("pm", options()).expect("open");
     named(&mut kernel, 2);
     assert!(

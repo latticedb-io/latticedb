@@ -187,11 +187,11 @@ fn vector_cells(kernel: &mut Kernel, node: NodeId, attr: &str) -> Vec<(u64, Valu
     out
 }
 
-fn open_fixture(name: &str) -> (Kernel, std::path::PathBuf) {
+fn open_fixture(name: &str) -> (latticedb_tests::scratch::Scratch, Kernel) {
     let dir = test_dir(name);
     let mut kernel = Kernel::create(&dir, 1, options()).expect("create database");
     schema(&mut kernel, schema_ops()).expect("fixture schema");
-    (kernel, dir)
+    (dir, kernel)
 }
 
 // -- SPEC-01 §4: EnumType ------------------------------------------------------
@@ -201,7 +201,7 @@ fn open_fixture(name: &str) -> (Kernel, std::path::PathBuf) {
 /// removal succeeds and the journal replays to the same catalog.
 #[test]
 fn sgt_4_1_an_enum_value_a_live_cell_holds_cannot_be_removed() {
-    let (mut kernel, dir) = open_fixture("sgt-4-1");
+    let (dir, mut kernel) = open_fixture("sgt-4-1");
     let add = SchemaOp::AddEnumValue {
         enum_key: key("prio"),
         value: key("urgent"),
@@ -310,7 +310,7 @@ fn sgt_4_2_an_enum_may_not_exceed_256_values() {
 /// the journal still replays every epoch it saw.
 #[test]
 fn sgt_4_3_an_unused_deprecated_value_drains_and_is_removed() {
-    let (mut kernel, dir) = open_fixture("sgt-4-3");
+    let (dir, mut kernel) = open_fixture("sgt-4-3");
     schema(
         &mut kernel,
         vec![
@@ -358,7 +358,7 @@ fn sgt_4_3_an_unused_deprecated_value_drains_and_is_removed() {
 /// and cells written on the way still replay.
 #[test]
 fn sgt_5_4_a_field_still_referenced_cannot_be_removed_until_it_is_not() {
-    let (mut kernel, dir) = open_fixture("sgt-5-4");
+    let (dir, mut kernel) = open_fixture("sgt-5-4");
     schema(
         &mut kernel,
         vec![SchemaOp::CreateRule(NamedRule {
@@ -433,7 +433,7 @@ fn sgt_5_4_a_field_still_referenced_cannot_be_removed_until_it_is_not() {
 /// set at the same `k` and leaves the unaddressed ones absent there.
 #[test]
 fn sgt_6_1_a_row_append_aligns_the_addressed_vectors_and_leaves_the_rest_absent() {
-    let (mut kernel, _dir) = open_fixture("sgt-6-1");
+    let (_dir, mut kernel) = open_fixture("sgt-6-1");
     let project = create(&mut kernel, "project", None, vec![]);
     let task = create(&mut kernel, "task", Some(project), vec![]);
     kernel
@@ -545,7 +545,7 @@ fn sgt_6_1_a_row_append_aligns_the_addressed_vectors_and_leaves_the_rest_absent(
 /// not a byte of the existing cells changes.
 #[test]
 fn sgt_6_3_a_write_below_the_greatest_k_is_refused_and_changes_nothing() {
-    let (mut kernel, _dir) = open_fixture("sgt-6-3");
+    let (_dir, mut kernel) = open_fixture("sgt-6-3");
     let project = create(&mut kernel, "project", None, vec![]);
     let task = create(&mut kernel, "task", Some(project), vec![]);
     let append = |kernel: &mut Kernel, cells: Vec<(u64, Value)>| {
@@ -716,7 +716,7 @@ fn sgt_6_4_a_sparse_key_type_takes_irregular_keys_and_reads_back_only_what_exist
 /// takes a higher one.
 #[test]
 fn sgt_7_1_a_monotone_attribute_refuses_a_write_against_its_direction() {
-    let (mut kernel, _dir) = open_fixture("sgt-7-1");
+    let (_dir, mut kernel) = open_fixture("sgt-7-1");
     let project = create(&mut kernel, "project", None, vec![]);
     let task = create(
         &mut kernel,
@@ -746,7 +746,7 @@ fn sgt_7_1_a_monotone_attribute_refuses_a_write_against_its_direction() {
 /// writes, a transition out widens them, and no lock is ever edited.
 #[test]
 fn sgt_7_3_locks_follow_state() {
-    let (mut kernel, _dir) = open_fixture("sgt-7-3");
+    let (_dir, mut kernel) = open_fixture("sgt-7-3");
     // `sealed_task` (fixture): while `running`, only `task_table` is writable.
     let project = create(&mut kernel, "project", None, vec![]);
     let task = create(
@@ -799,7 +799,7 @@ fn sgt_7_3_locks_follow_state() {
 /// declare the monotonicity §7 asks for (SGT-13.2).
 #[test]
 fn sgt_13_1_the_whitelist_is_closed_and_rules_are_referenced_by_key() {
-    let (mut kernel, _dir) = open_fixture("sgt-13-1");
+    let (_dir, mut kernel) = open_fixture("sgt-13-1");
     schema(
         &mut kernel,
         vec![attribute(
@@ -928,7 +928,7 @@ fn sgt_13_1_the_whitelist_is_closed_and_rules_are_referenced_by_key() {
 /// leave the deprecated state, existing nodes still take writes.
 #[test]
 fn sgt_16_4_tightening_binds_future_writes_only() {
-    let (mut kernel, _dir) = open_fixture("sgt-16-4");
+    let (_dir, mut kernel) = open_fixture("sgt-16-4");
     let project = create(&mut kernel, "project", None, vec![("prio", Value::Enum(1))]);
     let task = create(
         &mut kernel,
@@ -1019,7 +1019,7 @@ fn sgt_16_4_tightening_binds_future_writes_only() {
 /// the node has left, the catalog's own references are what block.
 #[test]
 fn r13_a_state_a_live_node_occupies_cannot_be_removed() {
-    let (mut kernel, _dir) = open_fixture("r13-state");
+    let (_dir, mut kernel) = open_fixture("r13-state");
     let project = create(&mut kernel, "project", None, vec![]);
     let task = create(
         &mut kernel,
@@ -1297,7 +1297,7 @@ fn estimate_ops() -> Vec<SchemaOp> {
 /// lose the attribute. Unknown and unattached names are refused.
 #[test]
 fn dec_08_a_node_type_takes_and_gives_up_sets() {
-    let (mut kernel, dir) = open_fixture("dec-08");
+    let (dir, mut kernel) = open_fixture("dec-08");
     let project = create(&mut kernel, "project", None, vec![]);
     let task = create(&mut kernel, "task", Some(project), vec![]);
     refused(
@@ -1394,7 +1394,7 @@ fn dec_08_a_node_type_takes_and_gives_up_sets() {
 /// cell, goes — and the next attribute gets the next id (ids are never reused).
 #[test]
 fn dec_07_an_attribute_is_deprecated_then_removed() {
-    let (mut kernel, dir) = open_fixture("dec-07");
+    let (dir, mut kernel) = open_fixture("dec-07");
     schema(&mut kernel, estimate_ops()).expect("attach `task_cost`");
     let project = create(&mut kernel, "project", None, vec![]);
     let task = create(&mut kernel, "task", Some(project), vec![]);
@@ -1699,7 +1699,7 @@ fn compiled_id(kernel: &Kernel, attr: &str) -> u16 {
 /// validators are, at the schema commit; the catalog does not move.
 #[test]
 fn dec_06_a_default_must_conform_to_its_type() {
-    let (mut kernel, _dir) = open_fixture("dec-06-default");
+    let (_dir, mut kernel) = open_fixture("dec-06-default");
     let before = epoch(&kernel);
     refused(
         schema(
@@ -1759,7 +1759,7 @@ fn dec_06_a_default_must_conform_to_its_type() {
 /// state" — asked on the way out, never at creation.
 #[test]
 fn dec_06_required_means_a_value_before_leaving_the_initial_state() {
-    let (mut kernel, _dir) = open_fixture("dec-06-required");
+    let (_dir, mut kernel) = open_fixture("dec-06-required");
     let ticket = AttributeDef {
         key: key("ticket"),
         attr_type: AttrType::Scalar(ScalarType::String),
@@ -1797,7 +1797,7 @@ fn dec_06_required_means_a_value_before_leaving_the_initial_state() {
 /// DEC-06: an action payload must conform to the transition's `payload_type`.
 #[test]
 fn dec_06_an_action_payload_must_conform_to_the_declared_type() {
-    let (mut kernel, _dir) = open_fixture("dec-06-payload");
+    let (_dir, mut kernel) = open_fixture("dec-06-payload");
     schema(
         &mut kernel,
         vec![SchemaOp::AddTransition(
@@ -1871,7 +1871,7 @@ fn dec_06_an_action_payload_must_conform_to_the_declared_type() {
 /// DEC-06: `write_scope` names one of the five kernel scopes and nothing else.
 #[test]
 fn dec_06_write_scope_names_a_kernel_scope() {
-    let (mut kernel, _dir) = open_fixture("dec-06-scope");
+    let (_dir, mut kernel) = open_fixture("dec-06-scope");
     let with_scope = |scope: &str| AttributeDef {
         key: key("scoped"),
         attr_type: AttrType::Scalar(ScalarType::I64),
@@ -1917,7 +1917,7 @@ fn dec_06_write_scope_names_a_kernel_scope() {
 /// and a type-shared transition is checked against the acting node's type.
 #[test]
 fn ed_17_a_spawn_lands_under_the_declared_parent_type() {
-    let (mut kernel, _dir) = open_fixture("ed-17");
+    let (_dir, mut kernel) = open_fixture("ed-17");
     // The fixture's `spawn_sub` spawns a `subtask`, whose parent type is
     // `task`; `project` uses the same model but is not that parent. The
     // transition compiled because a `task` can host it…
@@ -1978,7 +1978,7 @@ fn ed_17_a_spawn_lands_under_the_declared_parent_type() {
 /// every node in a later state.
 #[test]
 fn ed_19_only_the_last_state_of_a_model_can_be_removed() {
-    let (mut kernel, _dir) = open_fixture("ed-19");
+    let (_dir, mut kernel) = open_fixture("ed-19");
     schema(
         &mut kernel,
         vec![
@@ -2188,10 +2188,10 @@ fn timed_ops() -> Vec<SchemaOp> {
     ]
 }
 
-fn open_timed(name: &str) -> (Kernel, std::path::PathBuf) {
-    let (mut kernel, dir) = open_fixture(name);
+fn open_timed(name: &str) -> (latticedb_tests::scratch::Scratch, Kernel) {
+    let (dir, mut kernel) = open_fixture(name);
     schema(&mut kernel, timed_ops()).expect("timed schema");
-    (kernel, dir)
+    (dir, kernel)
 }
 
 fn advance(kernel: &mut Kernel, to_us: u64) -> Refusal {
@@ -2234,7 +2234,7 @@ fn kinds(unit: &[RecordData]) -> Vec<RecordKind> {
 
 #[test]
 fn sgt_9_3_kernel_a_deadline_fires_through_the_journal_as_a_timer_authored_action() {
-    let (mut kernel, dir) = open_timed("jt-9-3");
+    let (dir, mut kernel) = open_timed("jt-9-3");
     let order = create(&mut kernel, "order", None, vec![]);
     assert_eq!(kernel.logical_us(), 0, "journal time starts at 0");
     assert_eq!(state_key(&kernel, order), "pending");
@@ -2296,7 +2296,7 @@ fn sgt_9_3_kernel_a_deadline_fires_through_the_journal_as_a_timer_authored_actio
 
 #[test]
 fn journal_time_is_monotone_and_a_refusal_appends_nothing() {
-    let (mut kernel, dir) = open_timed("jt-monotone");
+    let (dir, mut kernel) = open_timed("jt-monotone");
     advance(&mut kernel, 1_000).expect("the first advance");
     let lsn = kernel.last_lsn();
     let units = journal_units(&dir).len();
@@ -2319,7 +2319,7 @@ fn journal_time_is_monotone_and_a_refusal_appends_nothing() {
 /// time. The wheel keeps the two apart.
 #[test]
 fn a_transition_may_carry_both_a_lag_and_a_deadline() {
-    let (mut kernel, _dir) = open_timed("jt-both");
+    let (_dir, mut kernel) = open_timed("jt-both");
     schema(
         &mut kernel,
         vec![timed_op(
@@ -2380,7 +2380,7 @@ fn a_transition_may_carry_both_a_lag_and_a_deadline() {
 
 #[test]
 fn a_deadline_whose_transition_fired_in_time_is_dropped() {
-    let (mut kernel, dir) = open_timed("jt-in-time");
+    let (dir, mut kernel) = open_timed("jt-in-time");
     let order = create(&mut kernel, "order", None, vec![]);
     advance(&mut kernel, 50_000).expect("advance");
     assert!(matches!(
@@ -2411,7 +2411,7 @@ fn a_deadline_whose_transition_fired_in_time_is_dropped() {
 
 #[test]
 fn the_engine_fires_an_on_deadline_transition_whatever_actors_it_declares() {
-    let (mut kernel, _dir) = open_timed("jt-actors");
+    let (_dir, mut kernel) = open_timed("jt-actors");
     // `mark_expired` is a transition users may invoke too; as an
     // `on_deadline` the engine still fires it by its own authority
     // (SPEC-01 §9). It is due at 50 ms, `approve`'s at 100 ms.
@@ -2464,7 +2464,7 @@ fn the_engine_fires_an_on_deadline_transition_whatever_actors_it_declares() {
 
 #[test]
 fn a_deleted_node_s_timers_die_with_it() {
-    let (mut kernel, dir) = open_timed("jt-dead");
+    let (dir, mut kernel) = open_timed("jt-dead");
     let order = create(&mut kernel, "order", None, vec![]);
     let armed = |kernel: &Kernel| {
         kernel
@@ -2548,7 +2548,7 @@ fn engine_spawns(tau: &str, from: &str, to: &str, effects: Vec<Effect>) -> Vec<S
 /// could not see it (ED-17), and it is never a poison.
 #[test]
 fn dec_11_a_deadline_fires_the_transition_s_spawn_as_engine_authored_vertices() {
-    let (mut kernel, dir) = open_timed("dec-11-deadline");
+    let (dir, mut kernel) = open_timed("dec-11-deadline");
     let project = create(&mut kernel, "project", None, vec![]);
     let task = create(&mut kernel, "task", Some(project), vec![]);
     // A deadline whose spawn the project cannot host: refused, time stands still.
@@ -2622,7 +2622,7 @@ fn dec_11_a_deadline_fires_the_transition_s_spawn_as_engine_authored_vertices() 
 /// there, since a guard fires τ with its effects.
 #[test]
 fn dec_11_a_guard_fired_transition_spawns_as_derived_state() {
-    let (mut kernel, dir) = open_fixture("dec-11-guard");
+    let (dir, mut kernel) = open_fixture("dec-11-guard");
     let spawn_review = engine_spawns(
         "spawn_review",
         "open",
@@ -2697,7 +2697,7 @@ fn dec_11_a_guard_fired_transition_spawns_as_derived_state() {
     reopened.close().expect("close");
 
     // The same work in a fresh database gives the same state (D2).
-    let (mut again, _dir) = open_fixture("dec-11-guard-again");
+    let (_dir, mut again) = open_fixture("dec-11-guard-again");
     schema(&mut again, spawn_review).expect("the twin");
     let project = create(&mut again, "project", None, vec![]);
     let task = create(&mut again, "task", Some(project), vec![]);
@@ -2715,7 +2715,7 @@ fn dec_11_a_guard_fired_transition_spawns_as_derived_state() {
 /// motion to the failure terminal — derived, and replayed.
 #[test]
 fn dec_11_a_guard_fired_transition_cancels_siblings_as_derived_state() {
-    let (mut kernel, dir) = open_fixture("dec-11-cancel");
+    let (dir, mut kernel) = open_fixture("dec-11-cancel");
     schema(
         &mut kernel,
         engine_spawns("auto_win", "running", "done", vec![Effect::CancelSiblings]),
@@ -2800,7 +2800,7 @@ fn dec_11_a_guard_fired_transition_cancels_siblings_as_derived_state() {
 /// `on_deadline` target — which the engine fires whatever actors it has.
 #[test]
 fn select_branch_needs_an_invoker() {
-    let (mut kernel, _dir) = open_fixture("dec-11-select");
+    let (_dir, mut kernel) = open_fixture("dec-11-select");
     refused(
         schema(
             &mut kernel,
@@ -2845,7 +2845,7 @@ fn select_branch_needs_an_invoker() {
 
 #[test]
 fn replay_reproduces_journal_time_and_the_place_of_every_cell_on_it() {
-    let (mut kernel, dir) = open_timed("jt-replay");
+    let (dir, mut kernel) = open_timed("jt-replay");
     let order = create(&mut kernel, "order", None, vec![]);
     // `hold`'s title is written at journal time 0.
     let hold = create(&mut kernel, "hold", None, vec![("title", string("kept"))]);
@@ -2940,7 +2940,7 @@ fn replay_reproduces_journal_time_and_the_place_of_every_cell_on_it() {
 
 #[test]
 fn advance_time_never_joins_an_explicit_txn() {
-    let (mut kernel, dir) = open_timed("jt-txn");
+    let (dir, mut kernel) = open_timed("jt-txn");
     kernel.begin_txn(0).expect("begin");
     refused(
         advance(&mut kernel, 1_000),

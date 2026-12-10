@@ -134,7 +134,7 @@ fn no_kernel_crate_reaches_an_async_runtime() {
 /// with the chain that led to it.
 #[test]
 fn the_fence_meets_a_runtime_two_path_dependencies_away() {
-    let dir = std::env::temp_dir().join(format!("latticedb-fence-{}", std::process::id()));
+    let dir = latticedb_tests::scratch::Scratch::made("fence");
     let crate_dir = |name: &str, manifest: &str| {
         let dir = dir.join(name);
         fs::create_dir_all(&dir).expect("a crate directory");

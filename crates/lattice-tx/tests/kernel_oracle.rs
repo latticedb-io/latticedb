@@ -643,10 +643,8 @@ fn command(rng: &mut Rng, world: &mut World, kernel: &Kernel) -> Command {
     }
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = test_dir(&format!("oracle-{name}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
+fn scratch(name: &str) -> latticedb_tests::scratch::Scratch {
+    test_dir(&format!("oracle-{name}"))
 }
 
 /// SFT-1.1 across 1000 randomized logs: the same seed, two fresh databases,

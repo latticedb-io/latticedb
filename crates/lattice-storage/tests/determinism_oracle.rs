@@ -24,7 +24,7 @@ use lattice_storage::journal::{JournalWriter, RecordKind, recover};
 use lattice_storage::manifest::Manifest;
 use lattice_storage::part::{Part, PartBuilder, PartCell, PartValueType, merge};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Deterministic xorshift64* — the fuzz seed.
 struct Rng(u64);
@@ -46,11 +46,10 @@ impl Rng {
     }
 }
 
-fn tmpdir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("latticedb-oracle-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&d);
-    fs::create_dir_all(&d).unwrap();
-    d
+/// A scratch directory (TASKS.md T-525): never a name that exists,
+/// removed when the test that owns it passes, kept when it fails.
+fn tmpdir(name: &str) -> latticedb_tests::scratch::Scratch {
+    latticedb_tests::scratch::Scratch::made(&format!("oracle-{name}"))
 }
 
 /// SFT-1.2: 10k random cells per scalar type — value-codec double-encode

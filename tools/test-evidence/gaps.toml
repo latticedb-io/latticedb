@@ -71,6 +71,11 @@ notes = [
   "Library mode: the smoke goes through the library handle, not a process. The process leg is `cli_smoke_binary`; a smoke that drives `latticedb serve` is not scheduled — **T-505** is where a full-stack smoke would be pinned.",
 ]
 
+[set."latticedb-tests.scratch"]
+notes = [
+  "The shared scratch directory (TASKS.md T-525): a name never met, removed when the test passes and kept when it fails, a child or this process still holding it named. **Not shown:** that a FORKED child's copy of a guard removes nothing (a fork needs a binary of its own); that two runs differ in the run's part of a name (the operating system's randomness); a process vanishing, or a listing refused for good, during the `/proc` scan.",
+]
+
 [set."latticedb-tests.skeleton"]
 notes = [
   "The workspace layout against ARCHITECTURE §3 and the toolchain pins: a fence, not a behaviour test.",
