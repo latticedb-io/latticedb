@@ -246,6 +246,17 @@ struct OpenTxn {
     joined: Vec<OpKind>,
 }
 
+/// The hint of every refusal made under DEC-53: a session's txn that a
+/// failing command ended stays ended until the session ends it by name.
+pub const TXN_ABORTED: &str = "txn aborted";
+
+const ENDS_BEFORE_ANOTHER_COMMAND: &str = "aborted this session's txn; nothing of it was applied — TXN_ROLLBACK or TXN_COMMIT ends it before any other command";
+const NOTHING_WAS_COMMITTED: &str = "aborted this session's txn; nothing was committed";
+
+fn ended_refusal(what: &str, then: &str) -> KernelError {
+    KernelError::new(codes::NO_OPEN_TXN, TXN_ABORTED, format!("{what} {then}"))
+}
+
 /// One page of a cursor, by the cursor's kind.
 enum Fetched {
     Column(Batch),
@@ -338,6 +349,11 @@ pub struct Kernel {
     /// before it was ever held.
     events_open_lsn: u64,
     txn: Option<OpenTxn>,
+    /// A session's explicit txn that a failing command ended, and what
+    /// ended it (DEC-53): it stays ended until that session's rollback or
+    /// commit — a command of the session, and a `begin_txn`, are refused
+    /// meanwhile. Keyed by session: another's is untouched.
+    txns_ended: BTreeMap<u64, String>,
     poisoned: Option<String>,
     /// Parsed parts by id — loaded on first read, dropped at checkpoint.
     parts: BTreeMap<u64, Part>,
@@ -796,6 +812,7 @@ impl Kernel {
             events_dropped: 0,
             events_open_lsn: 0,
             txn: None,
+            txns_ended: BTreeMap::new(),
             poisoned: None,
             parts: BTreeMap::new(),
             columns: BTreeMap::new(),
@@ -900,6 +917,7 @@ impl Kernel {
             events_dropped: 0,
             events_open_lsn: 0,
             txn: None,
+            txns_ended: BTreeMap::new(),
             poisoned: None,
             parts: BTreeMap::new(),
             columns: BTreeMap::new(),
@@ -1386,6 +1404,22 @@ impl Kernel {
             .is_some_and(|open| open.session == session)
     }
 
+    /// What ended the explicit txn of `session`, while it stays ended
+    /// (DEC-53): `None` when the session holds no failed txn. Until the
+    /// session's `rollback_txn` or `commit_txn`, its commands and a
+    /// `begin_txn` are refused `NO_OPEN_TXN`.
+    pub fn txn_ended(&self, session: u64) -> Option<&str> {
+        self.txns_ended.get(&session).map(String::as_str)
+    }
+
+    /// The refusal a command of `session` gets while its failed txn stays
+    /// ended (DEC-53) — for a host that answers before it reads the
+    /// command. `None` when the session holds no failed txn.
+    pub fn ended_refusal(&self, session: u64) -> Option<KernelError> {
+        let failed = self.txns_ended.get(&session)?;
+        Some(ended_refusal(failed, ENDS_BEFORE_ANOTHER_COMMAND))
+    }
+
     /// Dry-run a schema txn (SPEC-01 §16): per-op verdicts, nothing committed.
     pub fn schema_plan(&self, ops: &[SchemaOp]) -> Vec<OpResult> {
         let mut results = self.state.schema.plan(ops);
@@ -1452,7 +1486,19 @@ impl Kernel {
     ) -> Result<Reply, KernelError> {
         self.owner_or_internal()?;
         let kind = OpKind::of(cmd);
+        if let Some(failed) = self.txns_ended.get(&session) {
+            self.metrics.count(kind, Outcome::Refused);
+            return Err(ended_refusal(failed, ENDS_BEFORE_ANOTHER_COMMAND));
+        }
+        let in_txn = self.in_txn(session);
         let reply = self.execute_inner(session, subject, cmd);
+        // DEC-53: any refusal while the session's explicit txn is open ends
+        // it — a denial, a failed plan, the record limit, a command that
+        // never joins one — and it stays ended until the session ends it by
+        // name. At every reach distance the same sequence means the same.
+        if in_txn && reply.is_err() {
+            self.end_failed_txn(session, format!("a failed {}", kind.name()));
+        }
         match &reply {
             Ok(_) => {
                 if let Some(open) = self.txn.as_mut().filter(|open| open.session == session) {
@@ -1573,6 +1619,9 @@ impl Kernel {
 
     fn begin_txn_inner(&mut self, session: u64) -> Result<(), KernelError> {
         self.check_healthy()?;
+        if let Some(failed) = self.txns_ended.get(&session) {
+            return Err(ended_refusal(failed, ENDS_BEFORE_ANOTHER_COMMAND));
+        }
         match &self.txn {
             Some(open) if open.session == session => {
                 return Err(KernelError::new(codes::TXN_NESTED, "", "txn already open"));
@@ -1616,6 +1665,11 @@ impl Kernel {
 
     fn commit_txn_inner(&mut self, session: u64) -> Result<TxnLsns, KernelError> {
         self.check_healthy()?;
+        // A failed txn stays ended until it is ended by name (DEC-53): a
+        // commit of it commits nothing, and ends it.
+        if let Some(failed) = self.txns_ended.remove(&session) {
+            return Err(ended_refusal(&failed, NOTHING_WAS_COMMITTED));
+        }
         let open = self.take_txn(session)?;
         if self.state.write_seq != open.base_seq {
             // Nothing applied, nothing journaled: what joined it is rolled back.
@@ -1643,6 +1697,12 @@ impl Kernel {
     pub fn rollback_txn(&mut self, session: u64) -> Result<(), KernelError> {
         self.owner_or_internal()?;
         self.check_healthy()?;
+        // A failed txn stays ended until it is ended by name (DEC-53): the
+        // rollback is acknowledged — nothing was applied — and ends it.
+        if self.txns_ended.remove(&session).is_some() {
+            self.metrics.count(OpKind::TxnRollback, Outcome::Committed);
+            return Ok(());
+        }
         match self.take_txn(session).map(|open| open.joined) {
             Ok(joined) => {
                 for kind in joined {
@@ -1673,6 +1733,31 @@ impl Kernel {
             }
         }
         Ok(())
+    }
+
+    /// A command of `session` failed before the kernel read it — a frame
+    /// the host could not decode. If the session's explicit txn is open, it
+    /// ends and stays ended exactly as after a refusal the kernel made
+    /// itself (DEC-53); nothing when no txn of that session is open.
+    pub fn fail_txn(&mut self, session: u64, what: &str) -> Result<(), KernelError> {
+        self.owner_or_internal()?;
+        if self.in_txn(session) {
+            self.end_failed_txn(session, what.to_string());
+        }
+        Ok(())
+    }
+
+    /// End the open txn of `session` and keep it ended (DEC-53). A command
+    /// that never joins a txn is refused with its scratch still in place:
+    /// that scratch goes here, counted as rolled back; every other refusal
+    /// dropped it already.
+    fn end_failed_txn(&mut self, session: u64, what: String) {
+        if let Some(open) = self.txn.take().filter(|open| open.session == session) {
+            for kind in open.joined {
+                self.metrics.count(kind, Outcome::RolledBack);
+            }
+        }
+        self.txns_ended.insert(session, what);
     }
 
     fn take_txn(&mut self, session: u64) -> Result<OpenTxn, KernelError> {

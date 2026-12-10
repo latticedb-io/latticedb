@@ -337,9 +337,30 @@ fn run_log(dir: &Path, seed: u64, commands: usize) -> LogOutcome {
         let result = if racing {
             kernel.advance_time(RACER, &subject, step(&world, &mut rng))
         } else {
+            // A client that knows the rule (DEC-53) asks for time from
+            // outside its txn: an ADVANCE_TIME inside it is refused, and the
+            // refusal ends the txn. One time in a hundred that is done on
+            // purpose — the refusal, the latch and the rollback below are
+            // walked. Otherwise it is not sent, and the txn's turn passes
+            // as it passed when the kernel refused it and kept the txn.
             let cmd = command(&mut rng, &mut world, &kernel);
-            let result = kernel.execute(TXN_SESSION, &subject, &cmd);
-            transcript.push(format!("{cmd:?} => {}", answer(&result)));
+            let inside = in_txn && matches!(cmd, Command::AdvanceTime { .. });
+            let on_purpose = inside && rng.chance(1);
+            let result = if inside && !on_purpose {
+                transcript.push("ADVANCE_TIME inside the txn: not sent".to_string());
+                Err(KernelError::new(
+                    lattice_tx::codes::INVALID_KEY,
+                    "",
+                    "not sent: a client asks for time from outside its txn",
+                ))
+            } else {
+                let result = kernel.execute(TXN_SESSION, &subject, &cmd);
+                transcript.push(format!("{cmd:?} => {}", answer(&result)));
+                if on_purpose {
+                    transcript.push("ADVANCE_TIME inside the txn, on purpose".to_string());
+                }
+                result
+            };
             match (&result, &cmd) {
                 (Ok(Reply::Created(id)), _) => world.nodes.push(*id),
                 (Ok(Reply::Edge(id)), _) => world.edges.push(*id),
@@ -385,10 +406,19 @@ fn run_log(dir: &Path, seed: u64, commands: usize) -> LogOutcome {
         } else {
             world.txn_left = 0;
         }
-        // A failed command inside the txn aborted it.
+        // A failed command inside the txn ended it, and it stays ended
+        // until the session ends it by name (DEC-53): the client rolls
+        // back, as it must before any other command.
         if in_txn && !kernel.in_txn(TXN_SESSION) {
             transcript.push("TXN_ABORTED (a command failed)".to_string());
             world.txn_left = 0;
+            if kernel.txn_ended(TXN_SESSION).is_some() {
+                let r = kernel.rollback_txn(TXN_SESSION);
+                transcript.push(format!(
+                    "TXN_ROLLBACK(after a failure) => {}",
+                    answer(&r.map(|()| Reply::Ok))
+                ));
+            }
         }
         // The world is what is LIVE: a rolled-back creation never existed, a
         // cascade took more than its root, a committed txn's nodes did land.
@@ -764,6 +794,10 @@ struct Coverage {
     txn_commits: usize,
     /// Commits refused `ORDER_CONFLICT` — the racer got there first.
     order_conflicts: usize,
+    /// An ADVANCE_TIME asked inside the client's own txn, on purpose: the
+    /// refusal ends the txn, which then stays ended until the rollback
+    /// (DEC-53).
+    ended_by_advance: usize,
     refusals: std::collections::BTreeSet<u16>,
     logs: usize,
 }
@@ -790,6 +824,9 @@ impl Coverage {
             // ORDER_CONFLICT is 0x0312.
             if line.starts_with("TXN_COMMIT => err 786") {
                 self.order_conflicts += 1;
+            }
+            if line.starts_with("ADVANCE_TIME inside the txn, on purpose") {
+                self.ended_by_advance += 1;
             }
             if let Some(code) = line
                 .split("=> err ")
@@ -833,6 +870,11 @@ impl Coverage {
             self.order_conflicts >= scale(500),
             "ORDER_CONFLICT commits: {}",
             self.order_conflicts
+        );
+        assert!(
+            self.ended_by_advance >= scale(5),
+            "ADVANCE_TIME inside the client's own txn, ended and rolled back: {}",
+            self.ended_by_advance
         );
         assert!(
             self.refusals.len() >= 8,

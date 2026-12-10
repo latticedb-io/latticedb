@@ -3571,9 +3571,9 @@ struct SessionState {
     subject: Subject,
     /// The token a reconnect may resume this session by.
     token: String,
-    /// A command failed inside the explicit txn and aborted it: the
-    /// request_id of that command until the client ends the txn
-    /// (SPEC-02 §12.30). Nothing behind it in the pipeline runs.
+    /// The request_id of the command that ended the explicit txn, while the
+    /// kernel keeps that txn ended (DEC-53, SPEC-02 §12.30): the wire names
+    /// the request in its refusals; the kernel holds the rule.
     txn_aborted: Option<u64>,
     watches: BTreeMap<u64, Watch>,
     next_watch: u64,
@@ -3784,38 +3784,53 @@ fn kernel_thread(
                     )));
                     continue;
                 };
-                // A txn a failed command aborted stays ended until the client
-                // commits or rolls it back (SPEC-02 §12.30): nothing behind
-                // that command in the pipeline runs on its own.
-                if let Some(failed) = state.txn_aborted {
-                    let _ = reply.send(Err(error_payload(
-                        request_id,
-                        codes::NO_OPEN_TXN,
-                        "txn aborted",
-                        &format!(
-                            "request {failed} aborted the txn; TXN_ROLLBACK or TXN_COMMIT ends it — this command was not run"
-                        ),
-                    )));
-                    continue;
-                }
                 let subject = state.subject.clone();
-                let in_txn = kernel.in_txn(session);
-                let result = decode_command(frame_type, &payload)
-                    .and_then(|cmd| kernel.execute(session, &subject, &cmd));
-                if in_txn && result.is_err() {
-                    // The kernel ends a txn a command failed in; a command
-                    // that failed before the kernel saw it ends it here.
-                    if kernel.in_txn(session) {
-                        let _ = kernel.rollback_txn(session);
-                    }
-                    if let Some(s) = sessions.get_mut(&session) {
-                        s.txn_aborted = Some(request_id);
-                    }
+                // The kernel holds the rule (DEC-53): a refusal while the
+                // session's txn is open ends it, and it stays ended until
+                // the client's TXN_ROLLBACK or TXN_COMMIT. The wire adds one
+                // thing — the request's number (SPEC-02 §12.30).
+                // Nothing runs behind the failure — not even a frame the
+                // host could not read (SPEC-02 §12.30).
+                let ended_before = kernel.ended_refusal(session);
+                let was_ended = ended_before.is_some();
+                let result = match ended_before {
+                    Some(refused) => Err(refused),
+                    None => decode_command(frame_type, &payload).inspect_err(|_e| {
+                        // A command that failed before the kernel read it
+                        // ends the txn just the same: through the kernel, so
+                        // that the rule is one.
+                        let _ = kernel.fail_txn(
+                            session,
+                            &format!("a {frame_type:?} frame the host could not read"),
+                        );
+                    }),
+                };
+                let result = result.and_then(|cmd| kernel.execute(session, &subject, &cmd));
+                if !was_ended
+                    && result.is_err()
+                    && kernel.txn_ended(session).is_some()
+                    && let Some(s) = sessions.get_mut(&session)
+                {
+                    s.txn_aborted = Some(request_id);
                 }
                 let committed = result.is_ok() && !kernel.in_txn(session);
+                let aborted = sessions.get(&session).and_then(|s| s.txn_aborted);
                 let answer = result
                     .map(|r| ack_payload(request_id, &r))
-                    .map_err(|e| error_from(request_id, &e));
+                    .map_err(|e| {
+                        if e.code == codes::NO_OPEN_TXN && e.hint == lattice_tx::TXN_ABORTED
+                            && let Some(failed) = aborted {
+                                return error_payload(
+                                    request_id,
+                                    codes::NO_OPEN_TXN,
+                                    lattice_tx::TXN_ABORTED,
+                                    &format!(
+                                        "request {failed} aborted the txn; TXN_ROLLBACK or TXN_COMMIT ends it — this command was not run"
+                                    ),
+                                );
+                            }
+                        error_from(request_id, &e)
+                    });
                 if committed {
                     fan_out(&kernel, &mut sessions);
                 }
@@ -3841,29 +3856,40 @@ fn kernel_thread(
                         ),
                     )
                 };
-                let outcome = match (begin, aborted) {
-                    (Some(true), Some(failed)) => Err(refused(failed, false)),
-                    (Some(true), None) => kernel.begin_txn(session).map(|()| TlvMap::new()),
-                    (Some(false), Some(failed)) => {
-                        if let Some(s) = sessions.get_mut(&session) {
-                            s.txn_aborted = None;
-                        }
-                        Err(refused(failed, true))
+                // The kernel holds the rule (DEC-53): a failed txn stays ended
+                // until this frame ends it; the wire names the request.
+                let naming = |e: KernelError, committed: bool| {
+                    if e.code == codes::NO_OPEN_TXN
+                        && e.hint == lattice_tx::TXN_ABORTED
+                        && let Some(failed) = aborted
+                    {
+                        return refused(failed, committed);
                     }
-                    (Some(false), None) => kernel.commit_txn(session).map(|lsns| {
+                    e
+                };
+                let outcome = match begin {
+                    Some(true) => kernel
+                        .begin_txn(session)
+                        .map(|()| TlvMap::new())
+                        .map_err(|e| naming(e, false)),
+                    Some(false) => kernel.commit_txn(session).map(|lsns| {
                         let mut t = TlvMap::new();
                         t.put_u64(FIRST_LSN, lsns.first);
                         t.put_u64(LAST_LSN, lsns.last);
                         t
                     }),
-                    (None, Some(_)) => {
-                        if let Some(s) = sessions.get_mut(&session) {
-                            s.txn_aborted = None;
-                        }
-                        Ok(TlvMap::new())
-                    }
-                    (None, None) => kernel.rollback_txn(session).map(|()| TlvMap::new()),
+                    None => kernel.rollback_txn(session).map(|()| TlvMap::new()),
                 };
+                let outcome = outcome.map_err(|e| naming(e, true));
+                // A ROLLBACK, or a COMMIT that had nothing to commit, ended
+                // the failed txn: the kernel forgot it, and so does the wire.
+                if begin != Some(true)
+                    && aborted.is_some()
+                    && kernel.txn_ended(session).is_none()
+                    && let Some(s) = sessions.get_mut(&session)
+                {
+                    s.txn_aborted = None;
+                }
                 if begin == Some(false) && outcome.is_ok() {
                     fan_out(&kernel, &mut sessions);
                 }
@@ -4082,7 +4108,7 @@ fn kernel_thread(
         .copied()
         .chain(resumable.values().map(|r| r.session))
     {
-        if kernel.in_txn(session) {
+        if kernel.in_txn(session) || kernel.txn_ended(session).is_some() {
             let _ = kernel.rollback_txn(session);
         }
     }
@@ -4189,7 +4215,7 @@ struct Resumed {
 /// A session that will not come back: its explicit txn rolls back and its
 /// place under the cap is free.
 fn finalize(kernel: &mut Kernel, shared: &Shared, session: u64, state: &SessionState) {
-    if kernel.in_txn(session) {
+    if kernel.in_txn(session) || kernel.txn_ended(session).is_some() {
         let _ = kernel.rollback_txn(session);
     }
     // The session's cursors go with it (§8: the server owns their life).

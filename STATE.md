@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-10 (T-514 and T-525 in review; SQ-81, SQ-82 and ED-90 open for the owner) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-10 (T-514, T-525 and T-526 in review; SQ-82 and ED-90 open for the owner) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,15 +10,30 @@
 
 ## Where we are
 
-- **START HERE: T-514 and T-525 are in `review` — T-515 is next; three
-  questions wait for the owner (SQ-81, SQ-82, ED-90), and none blocks
+- **START HERE: T-514, T-525 and T-526 are in `review` — T-515 is next;
+  two questions wait for the owner (SQ-82, ED-90), and neither blocks
   T-515.** The owner's standing instruction (2026-12-09): *go on with the
   rest, auto-approving minor decisions where the option is clear, until
   faced with a real decision; do not stop for any other reason.* The plan
   is TASKS.md §"The client/server plan (2026-12-08)": T-521 ✓ → T-517 ✓ →
   T-513 ✓ (`review`) → T-524 ✓ (`review`) → **T-514 ✓ (`review`)** →
-  **T-525 ✓ (`review`)** → **T-515** → T-516 → T-520 → T-519 → T-518 →
-  T-522 → T-523.
+  **T-525 ✓ (`review`)** → **T-526 ✓ (`review`, 2026-12-10 — SQ-81 →
+  DEC-53, opened and done between T-525 and T-515)** → **T-515** → T-516 →
+  T-520 → T-519 → T-518 → T-522 → T-523.
+  **T-526 (2026-12-10; tag `t526-dec53`) is whole:** SQ-81 → **DEC-53**
+  (SPEC-02 §12.53; §12.30 revised; §5 carries the pointer; MODEL §8a and
+  §11) on the owner's "WPT-1.1 - first option approved!": a failed explicit
+  txn stays ended IN THE KERNEL until the session's `rollback_txn` or
+  `commit_txn` — one rule at every reach distance. The kernel: `txns_ended`
+  (per session), `txn_ended(session)`, `fail_txn(session, what)`,
+  `ended_refusal(session)`, `TXN_ABORTED`; any refusal while the session's
+  txn is open ends it — including a command that never joins one, which
+  used to leave it open. The listener keeps only the failing request's
+  number for the wire's hint. Tests: `lattice-tx` `txn_ended` 7,
+  `kernel_authz` +, `kernel_semantics` one changed, `wpt_sockets` +1,
+  WPT-1.1's library leg now sends the wire legs' own sequence. **863 green
+  ×3 (and once more after the last test); 20/20 mutants**
+  (`tools/mutation/mutants_t526.py`).
   **T-514 (2026-12-09; tags `t514a-dec50` … `t514h-binary-and-cancel`)** is
   whole: the crate `lattice-client` — `connect`, `error`, `transport`,
   `frame`, `scram`, `handshake`, `session` (`reply` / `reply_frame`, `poll`,
@@ -36,16 +51,12 @@
   (`latticedb-<label>-<seq>-<run>`), removed when the test passes and kept
   when it fails, a removal that fails naming what holds the directory; 50
   copies gone; a whole-suite run leaves no `latticedb-*` entry under `/tmp`.
-  **The workspace: 855 green ×3.** Mutants for the two tasks: 42 + 10, all
-  killed (`tools/mutation/mutants_t514{f,g,h}.py`, `mutants_t525.py`).
+  **The workspace: 863 green ×3.** Mutants for the three tasks: 42 + 10 +
+  20, all killed (`tools/mutation/mutants_t514{f,g,h}.py`, `mutants_t525.py`,
+  `mutants_t526.py`).
+  **Decided by the owner and done:** SQ-81 → DEC-53 (T-526, above).
   **Open for the owner — each in BACKLOG with options and a
-  recommendation; none is a kernel or a tool change made here:**
-  - **SQ-81** — a write sent behind a failed command inside an explicit
-    txn is refused `NO_OPEN_TXN` over the wire until ROLLBACK or COMMIT
-    (SPEC-02 §12.30), and runs as auto-commit through library calls (the
-    kernel ended the txn at the failure). **Rec. (1):** one rule in the
-    kernel — a small task before T-516, which meets it ("identical text in
-    both modes").
+  recommendation; neither is done here:**
   - **SQ-82** — the Host's clock tick inside an open explicit txn refuses
     its commit `ORDER_CONFLICT` (every tick commits an `ADVANCE_TIME` unit
     and `commit_txn` refuses when `write_seq` moved): about one run in two
@@ -58,8 +69,26 @@
     by a pid that comes round with the removal's error dropped. Nothing
     leaked (0 of each kind measured). For T-516 / T-503: whether the
     product keeps one at all.
+  **Lessons of T-526.** (1) A rule moves, and what leaned on the old one
+  shows: the determinism oracle's filler command was `ADVANCE_TIME` — the
+  old kernel refused it and KEPT the txn, so its txns still committed; under
+  the rule each ended, and commits per 1000 logs fell from 554 to 334. The
+  oracle's client now asks for time from outside its txn, and one time in
+  a hundred does so on purpose (counted, ≥ 5). Measure a baseline before
+  recalibrating a floor: a throwaway `git worktree` at HEAD, its floor
+  raised so the test prints what it measures. (2) A stand-in command is not
+  a harmless filler: any real command can fail for its own reason. (3) A
+  mutant that survives can be the ASSERTION's fault — K13 lived because
+  my check read only the prefix both wordings share; say the message in
+  full. (4) When the kernel takes a rule from the listener, keep the wire's
+  observable text byte for byte — the request's number is the listener's
+  to add — and refuse a frame behind the failure BEFORE reading it, as the
+  listener used to. (5) Writing a file with the message cut mid-thought
+  lands a broken file: read the tail of what was written before trusting
+  it.
   **Also for the owner to know.** The old names' backlog is still under
-  `/tmp`: 38 138 `latticedb-*` entries on 2026-12-10 (the largest:
+  `/tmp`: 38 138 `latticedb-*` entries on 2026-12-10, plus what red runs
+  kept since (the largest:
   `latticedb-kernel-wpt-*`, 5 593). A green run adds none now; the backlog
   stays until someone sweeps it — not done here, as decided ("a sweep by
   the run scripts: not taken"). Fixed on the way: ED-88 (the host's ACK of
@@ -86,6 +115,11 @@
   transformers' exact-shape match is worth writing once (15 copies in one
   pass) — but every site it cannot match is by hand, and the audit for
   "claims a scratch, returns something else" is the list to walk.
+  **Reported to the owner on T-526:** one thing the approved option's line
+  did not spell out, decided inside it and written into DEC-53: a command
+  that never joins a txn (`SCHEMA_TXN`, `ADVANCE_TIME`) asked inside one
+  now ENDS it, where the kernel used to leave it open — because on the
+  wire every refusal already did, and the rule is one.
   **Next: T-515 — the wire's completion** (D7, D8: additive frames for
   `status`, `checkpoint`, `advance-time`, `reindex` and the database
   lifecycle; the reply fields the embedded tool prints and the wire did not

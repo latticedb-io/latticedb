@@ -292,7 +292,9 @@ pub fn by_wire(session: &mut Client) -> Facts {
     );
 
     // A transaction that fails: nothing of it is applied, and nothing
-    // runs behind the failure as auto-commit (SPEC-02 §12.30).
+    // runs behind the failure as auto-commit — the txn stays ended until
+    // the rollback (SPEC-02 §12.30, DEC-53: one rule at every reach
+    // distance, and the library leg below sends this very sequence).
     txn(session, Txn::Begin);
     let refused = Request::DeleteNode {
         node: root,
@@ -784,12 +786,35 @@ fn workload_library(kernel: &mut Kernel, who: &lattice_tx::Subject) {
         )
         .expect_err("a parent with children is not deleted");
     assert_eq!(refused.code, codes::HAS_DEPENDENTS, "{refused:?}");
-    // Nothing ends the txn here: through library calls the kernel
-    // already ended it at the failure (WPT-5.2) — a rollback is refused
-    // `NO_OPEN_TXN`, and the next command would run as auto-commit.
-    // Over the wire the rollback is acknowledged and the next write is
-    // refused until then (SQ-81, open).
+    // The same sequence the wire legs send (DEC-53): the txn stays ended
+    // until the rollback — nothing runs behind the failure as auto-commit.
     assert!(!kernel.in_txn(0), "the kernel ended the txn at the failure");
+    assert_eq!(
+        kernel.txn_ended(0),
+        Some("a failed delete_node"),
+        "and it stays ended, naming what ended it"
+    );
+    let behind = kernel
+        .execute(
+            0,
+            who,
+            &Command::AttrSet {
+                node: NodeId(task),
+                attr: key("title"),
+                value: string("behind the failure"),
+            },
+        )
+        .expect_err("nothing runs behind a failure");
+    assert_eq!(behind.code, codes::NO_OPEN_TXN, "{behind:?}");
+    assert!(
+        behind.hint == lattice_tx::TXN_ABORTED && behind.detail.starts_with("a failed delete_node"),
+        "{} {behind:?}",
+        behind.hint
+    );
+    let again = kernel.begin_txn(0).expect_err("nothing begins either");
+    assert_eq!(again.code, codes::NO_OPEN_TXN, "{again:?}");
+    kernel.rollback_txn(0).expect("the rollback is acknowledged, and ends it");
+    assert_eq!(kernel.txn_ended(0), None);
 
     run(
         kernel,

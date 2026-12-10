@@ -380,6 +380,20 @@ and, where a contract decision is involved, its DEC.
 
 ### Changed
 
+- **A failed command inside an explicit txn keeps it ended — at every reach
+  distance (DEC-53, SPEC-02 §12.30 revised and §12.53; BACKLOG SQ-81;
+  T-526). Breaking for an alpha library caller.** Through library calls the
+  session's next command used to run as auto-commit after a command failed
+  inside its explicit txn; over the wire it was already refused until the
+  client's rollback or commit. The rule is the kernel's now: any refusal
+  while the session's txn is open ends it, and the session's commands, a
+  `begin_txn` and a `commit_txn` are refused `NO_OPEN_TXN` until its
+  `rollback_txn` (acknowledged) or `commit_txn` (refused: nothing was
+  committed). Another session is untouched. A command that never joins a
+  txn (`SCHEMA_TXN`, `ADVANCE_TIME`) asked inside one ends it too, where it
+  used to leave it open. The tool is unaffected: a failing line stops a
+  script, and each invocation is its own process.
+
 - **Channel binding is negotiated by the offer — DEC-52 (SPEC-02 §4;
   BACKLOG SQ-80).** A client under TLS offers `scram_sha_256_plus` unless the
   caller disabled binding. A host that will not run an exchange because of

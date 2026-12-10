@@ -180,6 +180,11 @@ notes = [
   "Identity translation across clients is v1.x (BL-04), and there is no cross-subject pooling by design (SPEC-02 §12.28): neither is a gap, but neither is tested, because neither exists.",
 ]
 
+[set."lattice-tx.txn_ended"]
+notes = [
+  "DEC-53 (SPEC-02 §12.53): a failed explicit txn stays ended until the session ends it by name — the write behind the failure refused with the journal and the state unmoved, `begin` refused, `commit` refused and ending, `rollback` acknowledged and ending; another session untouched; two sessions ended at once; a denial, a command that never joins a txn, and a frame the host could not read. **Not shown here:** the counters of the refused commands (metrics are `metrics`' set); the release of a failed txn when the LISTENER stops is in no set at all — at a stop every connection is finalized as well, and no test can tell which released (**T-526**).",
+]
+
 [set."lattice-tx.kernel_oracle"]
 notes = [
   "The oracle's coverage is asserted by the oracle (≈ 4 850 nodes, 820 actions, 1 240 deadline firings per 1000 logs): it proves the command surface is *touched*, not that every rule is *contested* — the per-rule tests are the SGT sets.",

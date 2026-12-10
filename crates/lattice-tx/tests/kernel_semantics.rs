@@ -2942,12 +2942,22 @@ fn replay_reproduces_journal_time_and_the_place_of_every_cell_on_it() {
 fn advance_time_never_joins_an_explicit_txn() {
     let (dir, mut kernel) = open_timed("jt-txn");
     kernel.begin_txn(0).expect("begin");
+    // The session's own clock inside its txn is refused — and, as any
+    // refusal inside the txn now does, ends it (DEC-53): nothing of it is
+    // held, and the rollback is what ends it by name.
     refused(
         advance(&mut kernel, 1_000),
         codes::INVALID_KEY,
         &["never joins an explicit txn"],
     );
-    // The txn is intact: its command still lands on the scratch…
+    assert!(!kernel.in_txn(0), "the refusal ended the txn");
+    assert_eq!(kernel.txn_ended(0), Some("a failed advance_time"));
+    kernel
+        .rollback_txn(0)
+        .expect("the rollback is acknowledged");
+    assert_eq!(kernel.txn_ended(0), None);
+    // A txn holds its command on the scratch…
+    kernel.begin_txn(0).expect("begin");
     create(&mut kernel, "hold", None, vec![]);
     // …and time moves on the live state from outside the session.
     match kernel

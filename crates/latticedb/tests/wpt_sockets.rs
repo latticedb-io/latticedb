@@ -425,6 +425,94 @@ fn wpt_5_2_the_middle_command_invalid_applies_none_of_the_three() {
     );
 }
 
+/// §12.30 with DEC-53 — the kernel holds the rule, the wire names the
+/// request. Nothing runs behind a failure: not even a frame the host cannot
+/// read — it is refused `NO_OPEN_TXN` by the name of the request that
+/// aborted the txn, not by its own fault. And nothing is held afterwards: a
+/// session that will not come back releases its failed txn with its open
+/// one.
+#[test]
+fn nothing_runs_behind_a_failure_not_even_an_unreadable_frame() {
+    let fx = database("wpt-5-2-unreadable");
+    let tune = Tune::default();
+    let handle = start(&fx, tune.clone(), uds_peer_engine(), false);
+    let mut s = Session::connect_uds(&fx, &tune, 1);
+    let project = node_of(&s.create("project", None));
+    s.request(FrameType::TxnBegin, TlvMap::new());
+
+    // The failure, by its request's id.
+    let failed_id = s.send(
+        FrameType::CreateNode,
+        tlv(&[
+            (w::GRAPH, b"pm".to_vec()),
+            (w::TYPE_KEY, b"no_such_type".to_vec()),
+            (w::PARENT, u32le(project)),
+        ]),
+    );
+    let (code, _, _) = error_of(&s.reply_of());
+    assert_eq!(code, codes::NOT_FOUND);
+
+    // A frame the host cannot read (no graph) arrives behind it: refused
+    // as nothing running, by the failing request's name.
+    let unreadable = tlv(&[(w::TYPE_KEY, b"project".to_vec())]);
+    let behind = s.request(FrameType::CreateNode, unreadable.clone());
+    let (code, hint, detail) = error_of(&behind);
+    assert_eq!(code, codes::NO_OPEN_TXN, "{hint} {detail}");
+    assert_eq!(hint, "txn aborted");
+    assert!(
+        detail.contains(&format!("request {failed_id} aborted the txn")),
+        "named by the request that aborted the txn: {detail}"
+    );
+    assert!(
+        !detail.contains("graph") && code != codes::INVALID_KEY,
+        "not by its own fault: {detail}"
+    );
+
+    // The same frame inside an OPEN txn fails by its own fault — and, as
+    // any failure does, ends the txn: the next command is refused until
+    // the rollback.
+    s.request(FrameType::TxnRollback, TlvMap::new());
+    s.request(FrameType::TxnBegin, TlvMap::new());
+    let (code, _, _) = error_of(&s.request(FrameType::CreateNode, unreadable));
+    assert_eq!(code, codes::INVALID_KEY, "its own fault this time");
+    let (code, _, _) = error_of(&s.create("project", None));
+    assert_eq!(code, codes::NO_OPEN_TXN, "the failure ended the txn");
+    assert_eq!(
+        s.request(FrameType::TxnRollback, TlvMap::new()).frame_type,
+        FrameType::Ack
+    );
+    node_of(&s.create("project", None));
+    s.bye();
+
+    // A failed txn does not outlive its session: this one will not come
+    // back — no BYE, no token — and nothing of it is held.
+    let mut dead = Session::connect_uds(&fx, &tune, 2);
+    dead.request(FrameType::TxnBegin, TlvMap::new());
+    let (code, _, _) = error_of(&dead.request(
+        FrameType::CreateNode,
+        tlv(&[
+            (w::GRAPH, b"pm".to_vec()),
+            (w::TYPE_KEY, b"no_such_type".to_vec()),
+        ]),
+    ));
+    assert_eq!(code, codes::NOT_FOUND);
+    drop(dead);
+    settle();
+
+    let kernel = handle.shutdown().expect("kernel back");
+    assert_eq!(
+        kernel.txn_ended(2),
+        None,
+        "a session that will not come back released its failed txn"
+    );
+    assert!(!kernel.in_txn(2));
+    assert_eq!(
+        journal_units(&fx.dir).len(),
+        5,
+        "the fixture's three, and two projects: no failed txn, no refused command reached the journal"
+    );
+}
+
 /// WPT-5.2, the other ending: ROLLBACK after the failure is acknowledged
 /// and the aborted txn is forgotten.
 #[test]

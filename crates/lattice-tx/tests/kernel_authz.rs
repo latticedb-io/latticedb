@@ -865,6 +865,17 @@ fn a_denial_inside_a_txn_aborts_it() {
         &["write_attribute"],
     );
     assert!(!kernel.in_txn(0), "aborted like any failing command");
+    // …and it stays ended until the session ends it by name (DEC-53): the
+    // write allowed on the scratch a moment ago is refused now, and the
+    // rollback ends it.
+    assert_eq!(kernel.txn_ended(0), Some("a failed attr_set"));
+    refused(
+        as_(&mut kernel, &w, &set_title(t, "x")),
+        codes::NO_OPEN_TXN,
+        &[lattice_tx::TXN_ABORTED, "a failed attr_set"],
+    );
+    kernel.rollback_txn(0).expect("acknowledged");
+    assert_eq!(kernel.txn_ended(0), None);
 }
 
 /// SPEC-02 §12.48 (DEC-48): a subject's name is a key (SPEC-01 §2). A

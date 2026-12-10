@@ -396,7 +396,9 @@ checkpoint makes a stream seek again.
   `timer`, subject `"timer"`, no payload); a deadline whose node left the from-state or
   lacks its requirements is dropped, as the engine always dropped it. `ADVANCE_TIME`
   never joins an explicit txn — time is a global fact — and a time unit that reaches the
-  live state makes an open txn's commit `ORDER_CONFLICT`.
+  live state makes an open txn's commit `ORDER_CONFLICT`. Asked on the session's OWN
+  connection inside its txn it is refused, and that refusal ends the txn as any does
+  (DEC-53, §8a).
 - **[D] The engine fires `on_deadline` by its own authority**, whatever actors that
   transition declares (SPEC-01 §9: "the engine fires the `on_deadline` transition"); the
   actor gate is for invocations.
@@ -671,10 +673,18 @@ checkpoint makes a stream seek again.
 - **[S] The Host serves several databases** — one kernel thread each, its
   journal, its sequencer, its sessions — and HELLO's key picks one (ARCH §4);
   the policy table and the session cap are the Host's.
-- **[S] A failed command ends the explicit txn** (SPEC-02 §12.30): it stays
-  ended until the client's TXN_ROLLBACK (acknowledged) or TXN_COMMIT (refused
-  `NO_OPEN_TXN`); the commands behind the failure in the pipeline are refused
-  by name, never run as auto-commit.
+- **[S] A failed command ends the explicit txn, and it stays ended until the
+  session ends it by name** (SPEC-02 §12.30, revised by DEC-53): the rule is
+  the KERNEL's — one rule at every reach distance. Any refusal while the
+  session's txn is open — a denied command, a failed plan, the record limit,
+  a command that never joins one — ends it; the session's next command, a
+  `begin_txn` and a `commit_txn` are refused `NO_OPEN_TXN` (the commit's
+  refusal ends it: "nothing was committed"); `rollback_txn` is acknowledged
+  and ends it; another session is untouched, and two sessions may each hold
+  a failed txn ended at once. On the wire the listener adds the request's
+  number to the hint, and a frame the kernel never reads ends the txn
+  through `Kernel::fail_txn`. Nothing of the refused commands reaches the
+  journal.
 - **[S] The hot-reloadable class** (§10, WPT-10.6) — keepalive interval and
   misses, the credit a new session's READY grants — applies at once through
   `ServeHandle::reload`; `max_frame` and the rest wait for a restart. The
@@ -947,4 +957,5 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-407 tests | serde_json's own wording for "not JSON" pinned as an exact string | it is the library's, and it moves with the input ("expected value" for `hello`, "trailing characters" for a timestamped text line) | the file, the line and the law are pinned; the library's wording by its ends |
 | T-521 F7 | "a code printed twice" read as one validator's reason (R7's `NOT_MONOTONE:`) | the mechanism is a lower layer's text carrying the code its `KernelError` names — and it doubled `CONTAINMENT` (R2) and a GUARD's unresolved reference (`ParamError`) the same way | a reason names no code, pinned per layer (`lattice-validate`, `lattice-engine`); SPEC-02 §12.47 (5) |
 | T-521 F2 | the example configuration's test found an empty log and was read as a race in the test | the file writer is non-blocking and its guard sat in a static, which is never dropped: a one-shot process ended before its lines were written — 16 of 20 audit logs came out empty | `logging::flush` before a process ends; SPEC-02 §12.47 (4) |
-| T-521 F1 | a vector's `k = 0` row taken as "a scalar with a hidden tail" — the count was the fix | a vector with no cell at `k = 0` (`skip=<n>`, explicit keys) had no row at all | `GraphView.vectors` lists every vector that holds cells, §5 above |
+| T-521 F1 | a vector's `k = 0` row taken as "a scalar with a hidden tail" — the count was the fix |
+| T-322/T-320 kernel | a failed command's txn ended in the kernel and stayed ended only by the listener's latch: through library calls the session's next command ran as auto-commit, and WPT-1.1's "identical command semantics" was read as met | the same sequence must mean the same at every reach distance (WPT-1.1); §12.30's rule was the listener's because a client pipelines, but the hazard — a write meant to be transactional running as auto-commit after an ignored error — is a library caller's too | found by T-514's three-distance comparison; DEC-53 (SPEC-02 §12.53): the kernel holds the rule (T-526) | a vector with no cell at `k = 0` (`skip=<n>`, explicit keys) had no row at all | `GraphView.vectors` lists every vector that holds cells, §5 above |
