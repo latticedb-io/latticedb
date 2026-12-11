@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-11 (T-515 is whole and in `review` — its last step, the Host's arms of the database lifecycle, DEC-54; T-514, T-525 and T-526 in `review`; SQ-82 and ED-90 open for the owner) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-11 (T-515 is whole and in `review`; WAITING FOR THE OWNER on ED-52's remainder, a refusal inside a txn and SQ-82 — the first entry has the whole analysis) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -44,6 +44,137 @@
   sessions; a session cannot drop its own database).** Also found: a
   denied READ inside an explicit txn moves `write_seq` and refuses the
   session's own commit — SQ-82's class, noted in its row.
+  **WAITING FOR THE OWNER: three confirmations, the discussion to reopen
+  after a restart (2026-12-11, after T-515's report).** The owner asked
+  for an analysis of two proposals of theirs, "with options and
+  recommendations per each problem", to then "confirm the best
+  decisions". It was delivered; a copy lay in
+  `/tmp/opencode/analysis-ed52-refusal.txt` (scratch). Everything needed
+  is below. The owner then found their display cutting every reply:
+  **list items (`-` and `1.`) reached them cut after a few characters,
+  paragraphs rendered whole** — so on the restart, re-present the two
+  problems and the recommendations in plain paragraphs with short lines
+  and NO list markers, and write what they must read to a file; the
+  stored messages were whole (checked read-only in opencode's store).
+  Then take their confirmation.
+
+  **Problem 1 — ED-52's remainder.** A database the embedded tool
+  registers under a running Host is not served until a restart. Facts:
+  the wire's `DATABASE_CREATE` attaches at once (DEC-54); the tool's
+  `database create` and `database import` write the registry and stop,
+  the Host is not told; a client then gets `NOT_FOUND` "unknown
+  database", which is false (registered, unserved); the Host leaves no
+  sure marker for the tool (a pid file beside the socket; a Host that
+  died leaves it). The owner: "Accept as a deferred admin-plane task";
+  do now, cheaply: (a) name the gap in the tool's result and "log the
+  same on the host"; (b) pin the asymmetry with a test; (c) write the
+  target into the task — registration makes a database served
+  immediately, one rule for both channels, "not re-read the registry,
+  but a single admin-plane operation to attach a database to a running
+  host", its own DEC when implemented; (d) a one-line record. My
+  analysis: (a) agreed, as a FIELD `served`, in text and JSON — the
+  tool says "when the Host next starts" (true with or without a running
+  Host), the wire's CREATE says "at once" in the same field; the Host
+  cannot log at registration (not told) but can answer BY NAME and log
+  when a client asks for a registered-but-unserved database (through the
+  `Lifecycle` hook: `status(key)` is Ok, so `NOT_FOUND` with "registered,
+  not served; restart the Host to serve it") — recommended, since today's
+  answer is false. (b) agreed with a caution (a test asserting a defect
+  can make it law — the ADVANCE_TIME scar in MODEL §11): assert what
+  must stay true — wire-created served at once, the tool-registered one
+  refused BY NAME, served after a restart — and carry the task id in the
+  "until restart" half's name. (c) the goal is right, the mechanism has
+  a gap: the embedded tool cannot call an admin-plane operation (mTLS
+  client certificate it does not have), so for the tool channel the
+  target needs (i) a credential for the tool, (ii) the tool refusing to
+  register under a running Host ("create over the wire, or stop the
+  Host"), or (iii) two steps. The other mechanism: the registry's own
+  atomic write as the trigger — the Host watches its registry file and
+  attaches what appeared; every producer covered (create, import,
+  init); no credential; implicit. **My recommendation is that one**,
+  though the owner wrote "not re-read the registry" (a reload re-reads
+  on a timer or on demand; this is one event). (d) proposed wording:
+  "ED-52: deferred to the admin-plane task. Correctness intact,
+  observability lacking. Mitigations: the tool's result names it, the
+  Host's refusal names it, a test pins it. Target: a database is served
+  at once through both channels. DEC at implementation." Size: half a
+  session for (a), (b), (d) and the honest refusal.
+
+  **Problem 2 — a refusal inside an explicit transaction (SQ-82's
+  family).** The owner's root cause: the kernel journals its own
+  refusals, so a refused read advances the LSN (22 → 25) and the
+  session's COMMIT fails with ORDER_CONFLICT. Proposed rule: "the LSN
+  moves only on state transitions. A refusal is not a state transition
+  and must not move the LSN". Decision point: why refusals reach the
+  journal at all — derivable from state: no journal entry (the clean
+  option); dependent on non-replayable input: keep them as attributed
+  non-records, excluded from the check; "pick one, not both". Do not
+  patch the check with per-session adjustments, nor ship the behavior
+  with documentation. Record a separate SQ entry referencing SQ-82; the
+  target rule in its own DEC (DEC-53's principle); tests: refusal inside
+  a txn then COMMIT succeeds; refusal, rollback, a clean new txn;
+  deterministic replay of refusal paths; every in-transaction refusal.
+  My analysis, two corrections. (1) The LSN is the journal's position
+  and stays gap-free: refusals are journaled ON PURPOSE — pillar P9
+  ("every allow/deny journaled"), SPEC-03 §9.12a / D6 (2026-12-01, the
+  owner's: a deny is a unit of one), and WPT-7.5, SGT-14.1 assert it.
+  What must not move is the CONFLICT CLOCK: `write_seq`, compared with
+  `base_seq` at COMMIT, bumped once per unit in `commit_unit` and at
+  replay (kernel.rs:1828, :3074) — it counts a deny unit although a
+  deny changes no state (replay already says "a decision, not a fact").
+  (2) The hole is wider. **Found by a kernel probe (a temporary test in
+  `kernel_authz`, removed again; the tree is clean).** P1: another
+  session's refused READ while I hold a txn — LSN 22 → 25, my COMMIT
+  fails ORDER_CONFLICT. **P2: another session's refused COMMAND while I
+  hold a txn — LSN 25 → 28, MY TXN IS SILENTLY DROPPED (`in_txn` false,
+  and not "ended" by DEC-53: no `txns_ended` entry), my next write
+  AUTO-COMMITS (LSN 28 → 31), my COMMIT then says NO_OPEN_TXN.** It
+  breaks DEC-53 and WPT-5.2, and it is abusable by a subject with no
+  grant. Cause: `execute_inner`'s deny arm does `self.txn = None`
+  unconditionally, whichever session owns the txn (the wrapper's
+  `end_failed_txn` already handles the refusing session's own). P3: my
+  own refused operator verb inside my txn — COMMIT fails ORDER_CONFLICT.
+  P4: refused read, ROLLBACK, a new txn — commits clean. The LSN rule
+  would not fix P2. On the decision point: the verdict is derivable
+  from state given the request, the ATTEMPT is not (a refused request
+  leaves no fact; replay never sees it again) — the deny record holds
+  exactly the part that cannot be recomputed, so by the owner's own
+  criterion it is the "keep" branch.
+  The options. **2A, recommended:** the deny stays in the journal; one
+  rule by record kind, no per-session logic in the check — the conflict
+  clock counts only units that change state, live and replay alike;
+  plus the P2 correction (a refusal ends only the refusing session's own
+  txn: one line removed, to do AT ONCE — a defect against a standing
+  DEC). Unchanged: P9, §9.12a, WPT-7.5, SGT-14.1; SGT-14.3 still holds
+  (a REVOKE changes state). Not fixed by it: a refused attempt still
+  costs a journal unit and a sync, so a grant-less subject can grow the
+  journal by flooding refusals — an M5 hardening question. Tests as the
+  owner listed, plus the P2 regression, replay identity on a journal
+  with denials inside txns, and the oracle gaining refused reads and
+  commands from a second subject (it has none today). Half a session
+  with the DEC and mutants. **2B:** the clean option — a refusal
+  journals nothing and denials go to the `security` log, which `audit
+  export` reads. It amends P9, SPEC-01 §14, §9.12a, WPT-7.5 and
+  SGT-14.1; the kernel emits no security event for an authorization
+  denial today (verified: no such `security.*` anywhere); the file log
+  is lossy at capacity (ED-82); and it does not fix P2. Its gain: no
+  unit and no sync per refusal. Recommended "not now": a question for
+  M5. **2C**, per-session adjustments in the check: agreed, not taken.
+  **SQ-82 stays a separate decision** (a clock tick changes state:
+  journal time); its recommendation (1) stands, the task after.
+
+  **On confirmation, record:** BACKLOG **ED-95** (P2 — another
+  session's refused command silently drops the open txn and the
+  victim's next writes auto-commit; fix: one line); BACKLOG **SQ-83**
+  referencing SQ-82 (a refusal inside a txn and the conflict clock; P1
+  to P4; target DEC-55, "a decision is not a writer"); TASKS **T-527**
+  (ED-52's remainder: step 1 now — the `served` field, the honest
+  refusal, the test, the record; the target written in; the trigger by
+  its DEC) and **T-528** (a refusal is not a writer: the P2 fix first,
+  then the clock rule, the tests, the DEC) — both before T-516. None of
+  these numbers is taken yet (checked). **To confirm:** ED-52 as
+  analyzed, and the trigger; 2A with the P2 fix at once; SQ-82 option
+  (1).
   The owner's standing instruction (2026-12-09): *go on with the
   rest, auto-approving minor decisions where the option is clear, until
   faced with a real decision; do not stop for any other reason.* The plan
