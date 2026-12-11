@@ -10,6 +10,16 @@ and, where a contract decision is involved, its DEC.
 
 ### Added
 
+- **Streaming piped scripts (`script -`, T-520; SPEC-02 §12.16; BACKLOG ED-77).**
+  `latticedb-cli … script -` now reads and executes standard input line-by-line
+  as lines arrive and flushes each command's output to stdout before reading
+  the next line, in both embedded and network client modes. Transactions span
+  lines, a failing or malformed line stops immediately without waiting for
+  stdin EOF while preserving commits made before it (and rolling back any open
+  explicit transaction), and `schema plan -` / `schema apply -` inside
+  `script -` is refused cleanly (exit 2). `script <file>` keeps whole-file
+  tokenization before execution so a malformed file never half-applies.
+
 - **`latticedb-cli` as a network client (T-516; SPEC-02 §12.16, §12.22,
   §12.43, §12.54–§12.56; DEC-43, DEC-44, DEC-45, DEC-54).** `--connect` (or
   `LATTICEDB_URL`) now opens a live wire session through `lattice-client`

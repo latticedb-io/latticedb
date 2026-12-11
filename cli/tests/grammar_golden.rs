@@ -385,3 +385,42 @@ fn a_repeatable_flag_collects_every_value() {
         "only a declared repeatable repeats"
     );
 }
+
+#[test]
+fn out_flush_to_writes_clears_and_flushes_the_sink() {
+    struct CountingSink {
+        bytes: Vec<u8>,
+        flushes: usize,
+    }
+    impl std::io::Write for CountingSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    let mut sink = CountingSink {
+        bytes: Vec::new(),
+        flushes: 0,
+    };
+    let mut out = Out::new(Format::Json);
+    out.flush_to(&mut sink).expect("empty flush");
+    assert_eq!(sink.flushes, 0, "empty Out does not touch sink");
+
+    out.record(&[("k", Value::from(1))]);
+    out.flush_to(&mut sink).expect("first flush");
+    assert_eq!(sink.flushes, 1);
+    assert_eq!(
+        String::from_utf8(sink.bytes.clone()).unwrap(),
+        "{\"k\":1}\n"
+    );
+
+    // Buffer was cleared: second flush writes nothing and does not duplicate.
+    out.flush_to(&mut sink).expect("second flush");
+    assert_eq!(sink.flushes, 1);
+    assert_eq!(out.finish(), "");
+}

@@ -314,15 +314,14 @@ impl Global {
 /// the log out before the process ends (ARCHITECTURE §12.1: the file writer
 /// is non-blocking, and a one-shot command would take its last lines with it).
 pub fn run(argv: Vec<String>) -> u8 {
-    let mut out = String::new();
-    let code = match dispatch(&argv, &mut out) {
+    let mut stdout = std::io::stdout();
+    let code = match dispatch(&argv, &mut stdout) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("latticedb-cli: {}", e);
             e.exit_code()
         }
     };
-    print!("{out}");
     if let Err(e) = latticedb::logging::flush() {
         eprintln!("latticedb-cli: {e}");
         return 3;
@@ -330,16 +329,23 @@ pub fn run(argv: Vec<String>) -> u8 {
     code
 }
 
-fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
+fn write_text(sink: &mut dyn std::io::Write, text: &str) -> Result<(), CliError> {
+    sink.write_all(text.as_bytes())
+        .and_then(|()| sink.flush())
+        .map_err(|e| CliError::Internal(format!("stdout: {e}")))
+}
+
+fn dispatch(argv: &[String], sink: &mut dyn std::io::Write) -> Result<(), CliError> {
     let leading = Args::parse(&global_words(argv)?, &GLOBAL_VALUES, &["help", "version"])
         .map_err(|e| CliError::Usage(e.to_string()))?;
     if leading.has("version") {
-        out.push_str(&format!("latticedb-cli {}\n", env!("CARGO_PKG_VERSION")));
-        return Ok(());
+        return write_text(
+            sink,
+            &format!("latticedb-cli {}\n", env!("CARGO_PKG_VERSION")),
+        );
     }
     if leading.has("help") {
-        out.push_str(&usage_text());
-        return Ok(());
+        return write_text(sink, &usage_text());
     }
     let format = match leading.flag("format") {
         None => Format::Text,
@@ -359,7 +365,7 @@ fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
     // The client mode's door (SPEC-02 §12.43 — DEC-43): the connection
     // string is read first; a password in it never reaches a command.
     if let Some(text) = crate::connect::given(leading.flag("connect")) {
-        return client_mode(&text, &leading, format, argv, out);
+        return client_mode(&text, &leading, format, argv, sink);
     }
     if leading.has("password-file") {
         return Err(CliError::Usage(
@@ -397,15 +403,14 @@ fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
         return Err(CliError::Usage(format!("no command; try --help\n{USAGE}")));
     };
     if verb == "help" {
-        out.push_str(&usage_text());
-        return Ok(());
+        return write_text(sink, &usage_text());
     }
     let mut stream = Out::new(format);
     let result = match verb.as_str() {
         "database" => database(&global, rest, &mut stream),
         "audit" => crate::audit::run(rest, &mut stream),
         "user" => crate::user::run(&global, rest, &mut stream),
-        "script" => crate::script::run(&global, rest, &mut stream),
+        "script" => crate::script::run(&global, rest, &mut stream, sink),
         "verify" => {
             Args::parse(rest, &[], &[]).map_err(|e| CliError::Usage(e.to_string()))?;
             crate::ops::verify(&global, &mut stream)
@@ -415,10 +420,13 @@ fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
             crate::command::dispatch(session, crate::command::Mode::OneShot, command, &mut stream)
         }),
     };
-    // What ran is printed whatever happens to the rest: a script that stops
-    // at line n shows the output of lines 1..n.
-    out.push_str(&stream.finish());
-    result
+    // What ran is printed whatever happens to the rest: e.g. `schema plan`
+    // prints its rejection table before returning exit 1.
+    let flushed = stream
+        .flush_to(sink)
+        .map_err(|e| CliError::Internal(format!("stdout: {e}")));
+    result?;
+    flushed
 }
 
 /// The client mode (SPEC-02 §12.43, R5; TASKS.md T-516): one connection, one
@@ -430,7 +438,7 @@ fn client_mode(
     leading: &Args,
     format: Format,
     argv: &[String],
-    out: &mut String,
+    sink: &mut dyn std::io::Write,
 ) -> Result<(), CliError> {
     let mut connection =
         crate::connect::read(text).map_err(|refusal| CliError::Usage(refusal.to_string()))?;
@@ -482,8 +490,7 @@ fn client_mode(
         return Err(CliError::Usage(format!("no command; try --help\n{USAGE}")));
     };
     if verb == "help" {
-        out.push_str(&usage_text());
-        return Ok(());
+        return write_text(sink, &usage_text());
     }
     if let Some(what) = local_only(verb) {
         return Err(CliError::Usage(format!(
@@ -496,7 +503,7 @@ fn client_mode(
     };
     let mut stream = Out::new(format);
     let result = match verb.as_str() {
-        "script" => crate::script::run_client(&target, rest, &mut stream),
+        "script" => crate::script::run_client(&target, rest, &mut stream, sink),
         "database" => {
             if rest.first().is_some_and(|sub| {
                 matches!(sub.as_str(), "export" | "import" | "rebuild-from-snapshot")
@@ -516,8 +523,11 @@ fn client_mode(
             crate::command::dispatch(session, crate::command::Mode::OneShot, command, &mut stream)
         }),
     };
-    out.push_str(&stream.finish());
-    result
+    let flushed = stream
+        .flush_to(sink)
+        .map_err(|e| CliError::Internal(format!("stdout: {e}")));
+    result?;
+    flushed
 }
 
 /// A verb that stays local in the client mode, and the way out.

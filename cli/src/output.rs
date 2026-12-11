@@ -228,6 +228,16 @@ impl Out {
         }
     }
 
+    /// Drain everything buffered so far into `writer` and flush it.
+    pub fn flush_to(&mut self, writer: &mut dyn std::io::Write) -> std::io::Result<()> {
+        if !self.text.is_empty() {
+            writer.write_all(self.text.as_bytes())?;
+            self.text.clear();
+            writer.flush()?;
+        }
+        Ok(())
+    }
+
     /// Everything written so far.
     pub fn finish(self) -> String {
         self.text

@@ -434,10 +434,16 @@ verifier.
 ### Scripts
 
 `script <file>` opens the database ONCE and runs one command per line — the
-library-mode analogue of a session. `#` starts a comment. No control flow: no
-variables, loops or conditionals. A line that fails stops the script, names
-the file and the line, and the exit status is the command's; what ran before
-it is committed and its output printed.
+single-session batch form, in both embedded and client modes. `#` starts a
+comment. No control flow: no variables, loops or conditionals. A file is
+tokenized whole before line 1 runs, so a syntax error anywhere refuses the file
+without partial writes. `script -` reads from standard input **as lines
+arrive**: each line executes and flushes its output before the next line is
+read, so a piped producer sees replies before closing stdin and a failing line
+stops immediately without waiting for EOF. A line that fails stops the script,
+names the file and the line, rolls back any open explicit transaction, and the
+exit status is the command's; what committed before it stands and its output
+has already been printed.
 
 Script-only commands: `txn begin | txn commit | txn rollback` (SPEC-02 §5 —
 one process is one session; a failing command inside the txn aborts it,

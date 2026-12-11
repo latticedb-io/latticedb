@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-11 (**T-516** — the tool as a network client — is DONE and in `review`, tag `t516-client-cli`; **913 green ×3, 20/20 mutants killed**; next is **T-520** — scripts run as they are read — then T-519, T-518, T-522, T-523) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-11 (**T-520** — scripts run as they are read — is DONE and in `review`, tag `t520-streaming-script`; **920 green ×3, 12/12 mutants killed**; next is **T-519** — interactive shell — then T-518, T-522, T-523) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,27 +10,39 @@
 
 ## Where we are
 
-- **START HERE: T-516 is DONE and in `review` (2026-12-11 — tag
-  `t516-client-cli`); next in the client/server plan is T-520 (scripts run as
-  they are read), then T-519 (interactive shell), T-518 (Docker image), T-522,
-  T-523.**
+- **START HERE: T-520 is DONE and in `review` (2026-12-11 — tag
+  `t520-streaming-script`); next in the client/server plan is T-519
+  (interactive shell), then T-518 (Docker image), T-522, T-523.**
   - **Owner's restart instruction (2026-12-11, standing):** after restart,
-    begin the remaining tasks right away (**T-520 → T-519 → T-518 → T-522 →
+    begin the remaining tasks right away (**T-520 ✓ → T-519 → T-518 → T-522 →
     T-523**), auto-approving minor and obvious decisions under AGENTS rule 14
     (recording reasoning in DEC / BACKLOG and reporting them), while stopping
     to decide any major architectural change together with the owner. Update
     the TODO list (`todowrite`) as you work.
-  - **Context note for T-520:** `cli/src/script.rs` currently reads the whole
-    file/stdin (`read_to_string`) before executing line 1; T-520 streams
-    line-by-line (printing each command's output and flushing stdout before
-    reading the next line, in BOTH embedded and client modes), keeping what
-    ran before a failing line, and supporting transactions spanning lines.
-    Note `cli/src/app.rs` currently buffers all stdout in `out: String` until
-    `dispatch` returns — T-520 needs streaming output straight to stdout (or a
-    writer) for `script`. Also check `T-519`'s shell (interactive session over
-    `--connect` or `--dir`, live `watch`, paged cursors, multi-line txns,
-    `.help`, line editing decision under rule 14).
-  What T-516 shipped:
+  - What T-520 shipped:
+    - `cli/src/output.rs`: `Out::flush_to(&mut self, writer: &mut dyn Write)`
+      writes buffered bytes, clears the buffer, and flushes `writer`.
+    - `cli/src/app.rs`: `run` / `dispatch` / `client_mode` stream through
+      `&mut dyn Write`, flushing `stream` even on error (e.g., `schema plan`
+      rejection tables).
+    - `cli/src/script.rs`: `script -` reads and executes line-by-line from
+      locked stdin (`BufRead::read_line`), flushing each command's output
+      immediately before reading the next line in both embedded and client
+      modes; stops immediately on refusal/syntax/non-UTF-8 errors without
+      waiting for stdin EOF while keeping prior commits and rolling back any
+      open txn; refuses `schema plan/apply -` inside `script -` (exit 2).
+      `script <file>` retains whole-file tokenization so a broken file never
+      half-applies while flushing per line during execution.
+    - Tests: `cli/tests/script_stream.rs` (6 tests covering embedded & client
+      streaming before EOF, multi-line txns, immediate stop on failure/syntax/
+      non-UTF-8, file-vs-stdin contrast, `schema plan/apply -` conflict,
+      `schema plan` rejection flush, CRLF + text streaming + uncommitted txn at
+      EOF) + `grammar_golden::out_flush_to_writes_clears_and_flushes_the_sink`
+      (1). **920 green ×3 (3/3 stress, zero `/tmp` scratch leak); fmt + clippy
+      clean; 12/12 mutants killed** (`tools/mutation/mutants_t520.py`; 1
+      retired equivalent).
+
+- **Prior milestone entry (2026-12-11, T-516 — tag `t516-client-cli`):**
   - `lattice-wire::arrow`: `decode_cell` (all 11 Arrow cell types back to
     `Value`) and `decode_catalog` (all 14 `SCHEMA_READ` Arrow tables + all 4
     deprecation sets back to `(Catalog, Deprecations)`).
