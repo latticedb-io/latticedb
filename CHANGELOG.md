@@ -10,6 +10,22 @@ and, where a contract decision is involved, its DEC.
 
 ### Added
 
+- **Server Docker image and client/server Compose stack (T-518; ARCHITECTURE
+  §2; DEC-49; `docs/INSTALLATION.md` §5.5).** Replaced the embedded-only
+  `latticedb-cli` image in `tools/test-evidence/kit/docker/` with a full
+  `latticedb` server + CLI image (`debian:trixie-slim`, non-root service user
+  `latticedb`, FHS layout `/etc/latticedb`, `/var/lib/latticedb`,
+  `/run/latticedb`, socket+pid `HEALTHCHECK`). The entrypoint initializes empty
+  volumes via `latticedb init --system` using `LATTICEDB_INIT_PASSWORD` or
+  `LATTICEDB_INIT_PASSWORD_FILE` (refusing exit 2 if unset — no default
+  password), validates the configuration, clears the bootstrap password from
+  the environment, and `exec`s `latticedb serve` as PID 1. `docker-compose.yml`
+  runs the `latticedb` server on persistent volumes beside a separate `client`
+  container connecting over TCP + STARTTLS (`tls=require`, with `hostname:
+  latticedb` in the generated certificate SAN for `tls=verify_full`). Added
+  end-to-end Docker verification (`tools/test-evidence/verify-docker.sh`) and
+  static manifest/shell validation in `crates/latticedb/tests/ci_workflow.rs`.
+
 - **Interactive shell (`latticedb-cli shell`, T-519; SPEC-02 §5, §6, §9;
   BACKLOG ED-77, ED-97).** `latticedb-cli [GLOBAL] shell` holds one session
   open over `--connect` / `LATTICEDB_URL` or an embedded `--dir` / `--db`

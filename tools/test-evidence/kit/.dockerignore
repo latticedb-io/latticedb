@@ -1,4 +1,4 @@
-# The build needs the tool and the docker/ folder only.
+# The build needs the server binary, the CLI binary, and the docker/ folder only.
 tests
 examples
 SHA256SUMS

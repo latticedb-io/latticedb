@@ -1,23 +1,57 @@
-# LatticeDB command-line tool, {{VERSION}}.
+# LatticeDB client/server stack, {{VERSION}} (ARCHITECTURE §2; DEC-49; T-518).
 #
-#   docker compose build                                        once
-#   docker compose run --rm latticedb database create demo
-#   docker compose run --rm latticedb --db demo schema apply /work/schema.txt
-#   docker compose run --rm latticedb --db demo script /work/tour.txt
+# Launch the server (initializes an empty volume automatically on first boot):
+#   export LATTICEDB_INIT_PASSWORD=change-me
+#   docker compose up -d --wait
 #
-# The database persists in the volume `latticedb-data`.
-# `docker compose down -v` deletes it.
+# Connect from a SEPARATE client container over TCP + STARTTLS:
+#   docker compose run --rm client status
+#   docker compose run --rm client schema apply /work/schema.txt
+#   docker compose run --rm client script /work/tour.txt
+#   docker compose run --rm client read-node 1
+#   docker compose run --rm client shell
+#
+# Data persists across `docker compose down` / `docker compose up` in the named
+# volumes `latticedb-data` and `latticedb-config`. `docker compose down -v`
+# deletes them.
 services:
   latticedb:
-    image: latticedb-cli:{{VERSION}}
+    image: latticedb:{{VERSION}}
     build:
       context: ..
       dockerfile: docker/Dockerfile
+    hostname: latticedb
+    environment:
+      LATTICEDB_INIT_PASSWORD: ${LATTICEDB_INIT_PASSWORD:?set LATTICEDB_INIT_PASSWORD before starting}
+      LATTICEDB_PROFILE: ${LATTICEDB_PROFILE:-dev}
+      LATTICEDB_DATABASE: ${LATTICEDB_DATABASE:-demo}
+      LATTICEDB_SUBJECT: ${LATTICEDB_SUBJECT:-admin}
+      LATTICEDB_TCP_PORT: ${LATTICEDB_TCP_PORT:-7432}
+    ports:
+      - "127.0.0.1:${LATTICEDB_TCP_PORT:-7432}:${LATTICEDB_TCP_PORT:-7432}"
     volumes:
-      - latticedb-data:/data
+      - latticedb-data:/var/lib/latticedb
+      - latticedb-config:/etc/latticedb
+      - latticedb-run:/run/latticedb
+
+  client:
+    image: latticedb:{{VERSION}}
+    profiles:
+      - client
+    entrypoint: ["/usr/bin/latticedb-cli"]
+    depends_on:
+      latticedb:
+        condition: service_healthy
+    environment:
+      LATTICEDB_URL: latticedb://${LATTICEDB_SUBJECT:-admin}@latticedb:${LATTICEDB_TCP_PORT:-7432}/${LATTICEDB_DATABASE:-demo}?tls=require
+      LATTICEDB_PASSWORD: ${LATTICEDB_PASSWORD:-${LATTICEDB_INIT_PASSWORD:-}}
+    volumes:
       - ../examples:/work:ro
+    working_dir: /work
     stdin_open: true
     tty: true
 
 volumes:
   latticedb-data:
+  latticedb-config:
+  latticedb-run:

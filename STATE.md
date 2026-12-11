@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-11 (**T-519** — interactive shell — is DONE and in `review`, tag `t519-interactive-shell`; **925 green ×3, 18/18 mutants killed**; next is **T-518** — Docker image — then T-522, T-523) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-11 (**T-518** — server Docker image & Compose stack — is DONE and in `review`, tag `t518-docker-image`; live Docker 8/8 acceptance green + 926 workspace tests green; next is **T-522** — release evidence — then T-523) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,16 +10,31 @@
 
 ## Where we are
 
-- **START HERE: T-519 is DONE and in `review` (2026-12-11 — tag
-  `t519-interactive-shell`); next in the client/server plan is T-518
-  (Docker image — launch, then connect), then T-522 (release evidence),
-  T-523 (second audit kit).**
+- **START HERE: T-518 is DONE and in `review` (2026-12-11 — tag
+  `t518-docker-image`); next in the client/server plan is T-522 (release
+  evidence: release binaries, all four profiles, `--config`, client/server
+  acceptance), then T-523 (the second audit kit — launch and connect).**
   - **Owner's restart instruction (2026-12-11, standing):** continue through
-    the remaining tasks (**T-520 ✓ → T-519 ✓ → T-518 → T-522 → T-523**),
-    auto-approving minor and obvious decisions under AGENTS rule 14
-    (recording reasoning in DEC / BACKLOG and reporting them), while stopping
-    to decide any major architectural change together with the owner.
-  - What T-519 shipped:
+    the remaining tasks (**T-520 ✓ → T-519 ✓ → T-518 ✓ → T-522 → T-523**),
+    auto-approving minor and obvious decisions under AGENTS rule 14.
+  - What T-518 shipped:
+    - `tools/test-evidence/kit/docker/{Dockerfile,entrypoint.sh,docker-compose.yml}`
+      and `.dockerignore`: `debian:trixie-slim` (glibc 2.41 matching release
+      `latticedb`'s weak `GLIBC_2.39` symbols), FHS layout (`/etc/latticedb`,
+      `/var/lib/latticedb` 0700, `/run/latticedb`), non-root `USER latticedb`,
+      both `/usr/bin/latticedb` and `/usr/bin/latticedb-cli`, socket+pid
+      `HEALTHCHECK`, fail-closed entrypoint requiring `LATTICEDB_INIT_PASSWORD`
+      or `LATTICEDB_INIT_PASSWORD_FILE` on empty volumes, `hostname: latticedb`
+      SAN for `tls=verify_full`, `listen_tcp = 0.0.0.0:<port>` across restarts,
+      password unset before `exec /usr/bin/latticedb serve`, separate `client`
+      compose service (`profiles: [client]`).
+    - `tools/test-evidence/verify-docker.sh`: full 8-stage live Docker Compose
+      acceptance (all 8 stages green against Docker 29.9.3 / Compose v5.7.1,
+      zero containers/volumes/images leaked).
+    - `crates/latticedb/tests/ci_workflow.rs`: added
+      `the_docker_kit_files_are_valid_and_follow_fhs_layout`.
+
+- **Prior milestone entry (2026-12-11, T-519 — tag `t519-interactive-shell`):**
     - `cli/src/shell.rs`: `latticedb-cli [GLOBAL] shell` in both client
       (`--connect`) and embedded (`--dir`) modes. Rule-14 line-editing
       decision: zero external line-editing dependency (MANIFEST P11); OS

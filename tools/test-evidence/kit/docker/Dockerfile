@@ -1,17 +1,34 @@
-# LatticeDB command-line tool, {{VERSION}} — the whole product in one file.
-# A database is a directory: keep it on a volume (/data) and it persists.
-# Build from the package root:  docker build -f docker/Dockerfile -t latticedb-cli:{{VERSION}} .
-FROM debian:bookworm-slim
+# LatticeDB server and client image, {{VERSION}} (ARCHITECTURE §2; DEC-49;
+# docs/INSTALLATION.md §5.5).
+#
+# Layout inside the container (FHS / DEC-49):
+#   /usr/bin/latticedb       the Host server binary
+#   /usr/bin/latticedb-cli   the client and embedded CLI tool
+#   /etc/latticedb           host configuration (config.toml, policies.toml, identity.toml)
+#   /var/lib/latticedb       persistent data (databases, registry, secrets.toml, tls/)
+#   /run/latticedb           runtime files (latticedb.sock, latticedb.pid)
+#
+# Build from the package root:
+#   docker build -f docker/Dockerfile -t latticedb:{{VERSION}} .
+FROM debian:trixie-slim
 
-COPY latticedb-cli /usr/local/bin/latticedb-cli
-COPY docker/entrypoint.sh /usr/local/bin/latticedb-entry
-RUN chmod +x /usr/local/bin/latticedb-entry && mkdir -p /data /work
+RUN useradd --system --home-dir /var/lib/latticedb --shell /usr/sbin/nologin latticedb \
+    && mkdir -p /etc/latticedb /var/lib/latticedb /run/latticedb /work \
+    && chown latticedb:latticedb /etc/latticedb /var/lib/latticedb /run/latticedb \
+    && chmod 0755 /etc/latticedb /run/latticedb \
+    && chmod 0700 /var/lib/latticedb
 
-# The database lives here.
-VOLUME /data
-# Mount this package's examples/ at /work (read-only) to run them.
+COPY latticedb /usr/bin/latticedb
+COPY latticedb-cli /usr/bin/latticedb-cli
+COPY docker/entrypoint.sh /usr/local/bin/latticedb-entrypoint
+RUN chmod 0755 /usr/bin/latticedb /usr/bin/latticedb-cli /usr/local/bin/latticedb-entrypoint
+
+VOLUME ["/var/lib/latticedb", "/etc/latticedb"]
 WORKDIR /work
+USER latticedb
 
-# /data and the dev profile are given for you; everything else is the command.
-ENTRYPOINT ["/usr/local/bin/latticedb-entry"]
-CMD ["--help"]
+HEALTHCHECK --interval=2s --timeout=2s --start-period=5s --retries=15 \
+    CMD test -S /run/latticedb/latticedb.sock && kill -0 "$(cat /run/latticedb/latticedb.pid)"
+
+ENTRYPOINT ["/usr/local/bin/latticedb-entrypoint"]
+CMD ["serve"]
