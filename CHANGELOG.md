@@ -10,6 +10,20 @@ and, where a contract decision is involved, its DEC.
 
 ### Added
 
+- **Release-binary test evidence and full client/server + four-profile
+  acceptance (T-522; BACKLOG ED-80).** `tools/test-evidence/run.py` now
+  supports `--release` (running every test set and CI gate against the release
+  binaries and recording the build profile in the report), classifies all 17
+  e2e test sets, and accurately checks client-mode, `warn`-profile, and
+  multi-command session pairs. Added `cli/tests/client_server_e2e.rs`
+  exercising all four shipped profiles (`dev`, `laptop`, `server`, `analytics`),
+  `--config`, real `latticedb init --tcp` + `latticedb serve` + `latticedb-cli
+  --connect` over UDS SCRAM and TCP+STARTTLS (`verify_full`), live `shell`
+  watch across two CLI processes, `audit export`/`verify` on the server
+  binary's own flushed JSON log file, and `user` + backup/restore under
+  `--config`. Produced release evidence report
+  `004-2026-12-11-release-full-3eaf1a2` (929/929 tests, 879 pairs, 0 unpaired).
+
 - **Server Docker image and client/server Compose stack (T-518; ARCHITECTURE
   §2; DEC-49; `docs/INSTALLATION.md` §5.5).** Replaced the embedded-only
   `latticedb-cli` image in `tools/test-evidence/kit/docker/` with a full

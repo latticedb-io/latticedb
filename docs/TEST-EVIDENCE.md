@@ -22,7 +22,8 @@ A report is a numbered, named directory under `~/dev/isolated/latticedb-reports/
 ## Producing one
 
 ```
-python3 tools/test-evidence/run.py                 # the whole workspace, the gates included
+python3 tools/test-evidence/run.py                 # the whole workspace (debug), gates included
+python3 tools/test-evidence/run.py --release       # the whole workspace against RELEASE binaries (T-522)
 python3 tools/test-evidence/run.py --only 'cli--audit_cli' --skip-gates
 ```
 

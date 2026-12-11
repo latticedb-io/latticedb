@@ -91,8 +91,27 @@ notes = [
 
 [set."latticedb-cli.audit_findings"]
 notes = [
-  "The first external audit's defects (BACKLOG ED-73…ED-79), each a test that failed before its fix. What it cannot show: the same through a served Host (T-516), and the kit built from these sources (T-523) — the guide's new section is run by the kit's quickstart, not here.",
-  "The file log is proved whole for the TOOL's one-shot commands (eight processes in `f2_the_shipped_example_…`). The Host's own file log after SIGTERM is `host_serve`'s text profile only; a binary-level test of `serve` logging to a file belongs with **T-522**'s release run.",
+  "The first external audit's defects (BACKLOG ED-73…ED-79), each a test that failed before its fix. The served-Host and `--config` + file-log halves are covered in `latticedb-cli.client_mode` and `latticedb-cli.client_server_e2e`; the kit itself is verified in **T-523**.",
+]
+
+[set."latticedb-cli.client_mode"]
+notes = [
+  "Full dual-mode parity (T-516): every command class, schema, read, cursor, kernel, watch, script, operator verb and wire database lifecycle run through the REAL `latticedb-cli` binary in BOTH embedded and client modes with byte-identical text and JSON output (except `database create`'s `served` field, T-527). Uses an in-process listener (no clock loop) so LSNs match 1-for-1; the real `latticedb serve` binary paired with `latticedb-cli` is `latticedb-cli.client_server_e2e`.",
+]
+
+[set."latticedb-cli.client_server_e2e"]
+notes = [
+  "T-522 / ED-80 / T-512 acceptance on the REAL `latticedb` server binary and REAL `latticedb-cli` client binary: all four shipped profiles (`dev`, `laptop`, `server`, `analytics`) via `config show`, `config validate`, `--config`, `init`, `serve` and `--connect`; TCP + STARTTLS (`verify_full`, `SCRAM-SHA-256-PLUS`) and UDS (`SCRAM-SHA-256`), streaming `script -`, live pushed `shell` watch across two CLI processes, wire `database create`, `AUTH_FAILED`, `SIGTERM`, and `audit export` + `audit verify` on the server binary's own flushed JSON log file; `user` and `export`/`import`/`verify` under `--config`. The interactive tty password prompt is still untested (no pty in harness).",
+]
+
+[set."latticedb-cli.script_stream"]
+notes = [
+  "T-520 (ED-77): piped `script -` streams output before stdin EOF in both embedded and client modes, spans multi-line transactions, stops immediately on failure/syntax/non-UTF-8 keeping prior commits, and contrasts with whole-tokenized `script <file>`. Client leg uses an in-process UDS listener; `client_server_e2e` drives `script -` against the real `latticedb serve` binary.",
+]
+
+[set."latticedb-cli.shell"]
+notes = [
+  "T-519 (ED-77): interactive `shell` over network and embedded sessions — live pushed watches while idle, multi-line txns, DEC-53 error recovery, page-by-page cursors, `.help`/`.format`/`.watches`/`.quit`, 120 ms keepalive answered while idle, and immediate exit 3 on server disconnect. Stdin is piped (no pty), so tty prompt rendering (`latticedb(<db>)> `) and canonical terminal editing are not driven by a pty.",
 ]
 
 [set."latticedb.init_serve"]
@@ -206,8 +225,7 @@ notes = [
 
 [set."latticedb-cli.connect"]
 notes = [
-  "The tool reads the string and refuses a password; it connects to nothing until **T-516**. The three places a password goes — a prompt, `LATTICEDB_PASSWORD`, a password file — are named by the message and not exercised: none exists yet (T-515, T-516).",
-  "`LATTICEDB_PASSWORD` itself is not read by any test: it does not exist until T-515.",
+  "The CLI connection-string door and mode-exclusivity refusals (`--connect`, `LATTICEDB_URL`, password refusal, embedded-only flags, local-only verbs). Live network connections through the tool are covered in `latticedb-cli.client_mode` and `latticedb-cli.client_server_e2e`.",
 ]
 
 [set."latticedb.tls"]

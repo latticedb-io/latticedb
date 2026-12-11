@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-11 (**T-518** — server Docker image & Compose stack — is DONE and in `review`, tag `t518-docker-image`; live Docker 8/8 acceptance green + 926 workspace tests green; next is **T-522** — release evidence — then T-523) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-11 (**T-522** — release test evidence & four-profile/client-server e2e — is DONE and in `review`, tag `t522-release-evidence`; report `004-2026-12-11-release-full-3eaf1a2`: **929/929 green in release, 879 pairs, 0 unpaired, 0 unmet, 0 secret hits**; next is **T-523** — the second audit kit) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,14 +10,35 @@
 
 ## Where we are
 
-- **START HERE: T-518 is DONE and in `review` (2026-12-11 — tag
-  `t518-docker-image`); next in the client/server plan is T-522 (release
-  evidence: release binaries, all four profiles, `--config`, client/server
-  acceptance), then T-523 (the second audit kit — launch and connect).**
-  - **Owner's restart instruction (2026-12-11, standing):** continue through
-    the remaining tasks (**T-520 ✓ → T-519 ✓ → T-518 ✓ → T-522 → T-523**),
-    auto-approving minor and obvious decisions under AGENTS rule 14.
-  - What T-518 shipped:
+- **START HERE: T-522 is DONE and in `review` (2026-12-11 — tag
+  `t522-release-evidence`); next — and LAST of the client/server plan — is
+  T-523 (the second audit kit — launch and connect).**
+  - **Owner's restart instruction (2026-12-11, standing):** finish the plan
+    (**T-520 ✓ → T-519 ✓ → T-518 ✓ → T-522 ✓ → T-523**), auto-approving minor
+    and obvious decisions under AGENTS rule 14.
+  - What T-522 shipped:
+    - `tools/test-evidence/run.py`: `--release` mode, updated `E2E_FILES` (17
+      sets), accurate `expected_events` for client mode / `init` / `warn`
+      profiles (`server`, `analytics`) / `--config`, immutable-id checking on
+      `script`/`shell`, and product-output secret scanning (no false positive
+      from negative CLI password-refusal `test.jsonl`).
+    - `cli/tests/client_server_e2e.rs` (3 tests, debug + release): all four
+      profiles (`dev`, `laptop`, `server`, `analytics`) with `config show`,
+      `config validate`, `--config`, `init`, `serve`, and `--connect`; full
+      zero-hand-written-files client/server e2e (`init --tcp` → `serve` with
+      JSON file log → `latticedb-cli --connect` over UDS SCRAM and TCP+STARTTLS
+      `verify_full`, `script -`, live pushed `shell` watch across two CLI
+      processes, wire `database create`, `AUTH_FAILED`, `SIGTERM`, `audit
+      export` + `audit verify` on the server binary's own log); `user` +
+      backup/restore under `--config`.
+    - `tools/test-evidence/gaps.toml` and `docs/TEST-EVIDENCE.md` updated;
+      BACKLOG ED-80 closed.
+    - Release evidence report: `~/dev/isolated/latticedb-reports/004-2026-12-11-release-full-3eaf1a2`
+      — **929/929 tests passed in 124 sets, 879 pairs (0 unpaired, 0 unmet
+      event expectations, 128 id checks / 0 mismatched, 0 secret hits), all 4
+      CI gates exit 0, `latticedb-evidence check` whole**.
+
+- **Prior milestone entry (2026-12-11, T-518 — tag `t518-docker-image`):**
     - `tools/test-evidence/kit/docker/{Dockerfile,entrypoint.sh,docker-compose.yml}`
       and `.dockerignore`: `debian:trixie-slim` (glibc 2.41 matching release
       `latticedb`'s weak `GLIBC_2.39` symbols), FHS layout (`/etc/latticedb`,

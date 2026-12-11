@@ -77,11 +77,19 @@ SMOKE_FILES = {
 E2E_FILES = {
     ("latticedb-cli", "acceptance"),
     ("latticedb-cli", "audit_cli"),
+    ("latticedb-cli", "audit_findings"),
+    ("latticedb-cli", "client_mode"),
+    ("latticedb-cli", "client_server_e2e"),
+    ("latticedb-cli", "connect"),
     ("latticedb-cli", "database_cli"),
     ("latticedb-cli", "export_import_cli"),
+    ("latticedb-cli", "layout"),
+    ("latticedb-cli", "script_stream"),
+    ("latticedb-cli", "shell"),
     ("latticedb-cli", "user_cli"),
     ("latticedb-cli", "wire_parity"),
     ("latticedb", "host_serve"),
+    ("latticedb", "init_serve"),
     ("lattice-pooler", "binary"),
 }
 # The "fuzz" level of the specs, as this repository carries it: seeded oracles.
@@ -130,10 +138,13 @@ def repo_root():
     )
 
 
-def build(root):
+def build(root, release=False):
     """Every test executable of the workspace: (package, target, kinds, path)."""
+    cmd = ["cargo", "test", "--workspace", "--no-run", "--message-format=json"]
+    if release:
+        cmd.insert(3, "--release")
     run = subprocess.run(
-        ["cargo", "test", "--workspace", "--no-run", "--message-format=json"],
+        cmd,
         cwd=root,
         capture_output=True,
         text=True,
@@ -275,9 +286,11 @@ def run_set(sets_root, number, item, jobs_per_set=1):
     return item
 
 
-def gates(root, logs):
+def gates(root, logs, release=False):
     """The CI gates, each saved whole."""
     logs.mkdir(parents=True, exist_ok=True)
+    test_cmd = ["cargo", "test", "--workspace"] + (["--release"] if release else [])
+    doc_cmd = ["cargo", "test", "--workspace", "--doc"] + (["--release"] if release else [])
     results = []
     for number, (name, argv) in enumerate(
         [
@@ -286,8 +299,8 @@ def gates(root, logs):
                 "cargo-clippy",
                 ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
             ),
-            ("cargo-test-workspace", ["cargo", "test", "--workspace"]),
-            ("cargo-test-doc", ["cargo", "test", "--workspace", "--doc"]),
+            ("cargo-test-workspace", test_cmd),
+            ("cargo-test-doc", doc_cmd),
         ],
         1,
     ):
@@ -397,9 +410,36 @@ def expected_events(argv):
         return []
     if program.endswith("lattice-pooler"):
         return ["pooler.started"] if "--config" in args else []
+    warn_profile = (
+        ("--profile" in args and after("--profile") in ("server", "analytics"))
+        or any(
+            tag in arg
+            for arg in args
+            for tag in ("serve-server", "serve-analytics")
+        )
+    )
     if program == "latticedb":
-        return {"serve": ["kernel.opened"]}.get(args[0] if args else "", [])
+        first = args[0] if args else ""
+        if first == "serve":
+            return [] if warn_profile else ["kernel.opened"]
+        if first == "init":
+            return (
+                ["security.subject_created"]
+                if warn_profile
+                else ["kernel.created", "security.subject_created"]
+            )
+        return []
+    # Client-mode CLI connects over the wire and opens no local kernel.
+    if "--connect" in args:
+        return []
+    # A custom `--config` file may set `log_level = "warn"` or redirect
+    # `log_dest` to a file rather than stderr.
+    if "--config" in args:
+        return []
+    embedded = any(flag in args for flag in ("--dir", "--host", "--profile"))
     if "database" in args:
+        if not embedded or warn_profile:
+            return []
         return {
             "create": ["kernel.created"],
             "export": ["kernel.opened", "kernel.checkpoint"],
@@ -415,12 +455,12 @@ def expected_events(argv):
     if "audit" in args:
         return []
     if "checkpoint" in args or "reindex" in args or "status" in args:
-        return ["kernel.opened"]
-    if "verify" in args or "script" in args:
-        # `verify` opens copies under the temp dir in-process; a script is
-        # one session whose commands are not logged one by one.
+        return ["kernel.opened"] if (embedded and not warn_profile) else []
+    if "verify" in args or "script" in args or "shell" in args:
+        # `verify` opens copies under the temp dir in-process; a script or
+        # shell is one session whose commands are not logged one by one.
         return []
-    if "--profile" in args or "--config" in args:
+    if "--profile" in args and not warn_profile:
         return ["kernel.opened"]
     return []
 
@@ -455,15 +495,19 @@ def pair_step(case_dir, record):
     events = [event for _, _, event, _, _ in lines if event]
     expected = expected_events(record["argv"]) if record["exit"] == 0 else []
     missing = [event for event in expected if event not in events]
-    # Ids: the product's answers against what it logged.
+    # Ids: the product's answers against what it logged. Multi-command
+    # sessions (`script` / `shell`) advance LSNs and generations after
+    # `kernel.opened`, so only immutable `database_id` is checked across them.
+    multi_cmd = "script" in record["argv"][1:] or "shell" in record["argv"][1:]
+    checked_ids = ("database_id",) if multi_cmd else IDS
     logged = {}
     for _, _, _, fields, _ in lines:
-        for key in IDS:
+        for key in checked_ids:
             if key in fields:
                 logged.setdefault(key, set()).add(fields[key])
     id_checks = []
     for answer in stdout_objects(stdout):
-        for key in IDS:
+        for key in checked_ids:
             if key in answer and key in logged:
                 wanted = answer[key]
                 id_checks.append(
@@ -522,10 +566,13 @@ SECRET_SHAPES = {
 
 
 def scan_secrets(sets_dir):
-    """[(file, shape)] for every secret-shaped string in a set's logs."""
+    """[(file, shape)] for every secret-shaped string in product logs/outputs."""
     hits = []
     for path in sorted(sets_dir.rglob("*")):
-        if not path.is_file() or path.suffix not in (".log", ".stdout", ".jsonl"):
+        # `test.jsonl` records the test harness's own input `argv` (e.g.
+        # negative tests that pass `password=...` to verify CLI refusal); scan
+        # every product log, stdout capture, and test log.
+        if not path.is_file() or path.name == "test.jsonl" or path.suffix not in (".log", ".stdout"):
             continue
         text = path.read_text(errors="replace")
         for shape, pattern in SECRET_SHAPES.items():
@@ -752,6 +799,7 @@ def main():
     parser.add_argument("--name", default="full-suite")
     parser.add_argument("--jobs", type=int, default=4, help="sets run concurrently (tests within a set run one by one)")
     parser.add_argument("--only", default=None, help="run only the sets whose package--target matches this regex")
+    parser.add_argument("--release", action="store_true", help="build and run tests in --release mode (release product binaries)")
     parser.add_argument("--skip-gates", action="store_true", help="skip fmt/clippy/cargo test (a re-run of single sets)")
     args = parser.parse_args()
 
@@ -767,9 +815,9 @@ def main():
     sets_root.mkdir(parents=True)
     print(f"report -> {report}", flush=True)
 
-    gate_results = [] if args.skip_gates else gates(root, logs)
+    gate_results = [] if args.skip_gates else gates(root, logs, release=args.release)
 
-    items = build(root)
+    items = build(root, release=args.release)
     if args.only:
         pattern = re.compile(args.only)
         items = [item for item in items if pattern.search(item["slug"])]
@@ -826,13 +874,13 @@ def main():
             f"{item['seconds']:.1f}\t{len(pairs)}\t{unpaired}\t{with_log}"
         )
     (report / "INDEX.tsv").write_text("\n".join(index_rows) + "\n")
-    (report / "README.md").write_text(top_readme(report, results, gate_results, gaps))
+    (report / "README.md").write_text(top_readme(report, results, gate_results, gaps, release=args.release))
     with status_file.open("a") as handle:
         handle.write("finished\n")
     print(f"done -> {report}", flush=True)
 
 
-def top_readme(report, results, gate_results, gaps):
+def top_readme(report, results, gate_results, gaps, release=False):
     tests = [t for item in results for t in item["tests"]]
     passed = sum(1 for t in tests if t["status"] == "ok")
     pairs = [p for item in results for p in item["pairs"]]
@@ -855,6 +903,7 @@ def top_readme(report, results, gate_results, gaps):
         "",
         "## Totals",
         "",
+        f"- Build profile: **{'release' if release else 'debug'}**.",
         f"- Tests: **{len(tests)}** — **{passed} passed**, {len(tests) - passed} not passed, in "
         f"{len(results)} sets.",
         f"- Launches of a product binary recorded as a pair: **{len(pairs)}**; unpaired: "
