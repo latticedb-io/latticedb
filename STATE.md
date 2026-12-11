@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-11 (T-515 is whole and in `review`; WAITING FOR THE OWNER on ED-52's remainder, a refusal inside a txn and SQ-82 — the first entry has the whole analysis) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-11 (T-527, T-528 and T-529 are ALL DONE and in `review`; tags `t527-ed52-mitigation`, `t528-dec55`, `t529-dec56`; **T-516** — the tool as a network client — is next and unblocked!) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,10 +10,59 @@
 
 ## Where we are
 
-- **START HERE: T-514, T-515, T-525 and T-526 are in `review` — T-515 is
-  WHOLE since 2026-12-11 (tag `t515f-host-arms`); the next task is T-516 —
-  the tool as a network client — and ONE question of the owner's touches it
-  (SQ-82), beside ED-90; neither has an answer yet.** The last step in one
+- **START HERE: T-527, T-528 and T-529 are DONE and in `review` (2026-12-11 —
+  tags `t527-ed52-mitigation`, `t528-dec55`, `t529-dec56`); the next task is
+  T-516 (the tool as a network client), now fully unblocked!**
+  All three owner-confirmed decisions of 2026-12-11 are recorded and implemented:
+  1. **T-527 (`t527-ed52-mitigation`, BACKLOG ED-52 option 1B):** embedded
+     `database create` and `database import` carry `served: "when the Host next
+     starts"` in text and JSON (wire `DATABASE_CREATE` in T-516 will carry
+     `served: "at once"`). On `HELLO` for a registered database the running Host
+     does not serve, `serve.rs` refuses `NOT_FOUND` by name (`registered, not
+     served; restart the Host to serve it` or `its directory is missing`) and
+     logs `host.database_unserved` (`present: true|false`). Deferred target 1B
+     (registry atomic write as trigger, DEC at implementation) recorded in
+     BACKLOG ED-52 and TASKS T-527. Tests: `database_cli`, `export_import_cli`,
+     `host_serve::t527_wire_create_serves_at_once_while_embedded_registration_waits_for_restart`.
+     10/10 mutants killed (`tools/mutation/mutants_t527.py`).
+  2. **T-528 (`t528-dec55`, DEC-55, SPEC-02 §12.57, SPEC-03 §9.12a, BACKLOG
+     SQ-83 + ED-95 + SQ-84):** one rule by record kind, live and replay alike —
+     an `AUTHZ`-only unit does not advance `write_seq` (P9, §9.12a, D6, WPT-7.5,
+     SGT-14.1, SGT-14.3 unchanged). Shipped with it: ED-95 (P2) fix — removed
+     unconditional `self.txn = None` in `Verdict::Deny` and guarded
+     `end_failed_txn` by `self.in_txn(session)`. Deferred 2B recorded as M5
+     question **SQ-84** ("should a refused attempt cost a journal unit?").
+     Tests: `kernel_authz` +4 (P1–P4, own refused reads/operator verbs, SGT-14.3
+     REVOKE, replay digest + `write_seq`), `kernel_oracle` extended with
+     grant-less `STRANGER` refused reads and commands across 1000 logs. 9/9
+     mutants killed (`tools/mutation/mutants_t528.py`).
+  3. **T-529 (`t529-dec56`, DEC-56, SPEC-02 §12.58, SPEC-03 §9.12, BACKLOG
+     SQ-82 + ED-96):** quiet `ADVANCE_TIME` units (`due_timers == 0`, no fact
+     record other than `ADVANCE_TIME` / optional `AUTHZ`) do not advance
+     `write_seq`, live and replay alike; any tick firing a deadline or popping
+     any timer (deadline, transition lag, guard lag) still conflicts. Untouched
+     open scratch (`open.records.is_empty()`) follows `logical_us`; once staged,
+     scratch keeps its planning instant so two commands in one atomic txn can
+     never falsely pass `lag_ok`/`EpochGte` and poison on commit. Removed the
+     SQ-82 200-retry loop from `workload.rs` and closed its `gaps.toml` note.
+     **Bonus find by `kernel_oracle` and fixed (ED-96):** `plan_create_node`
+     indexed `arrays.graph_of(p)` before `type_key_of(p)?` — an out-of-range
+     parent id panicked the kernel thread instead of returning `NOT_FOUND`.
+     Tests: `kernel_semantics` (+2 + updated `advance_time_never_joins_an_explicit_txn`),
+     `kernel_write_path` (+1 ED-96), `kernel_oracle` (RACER mixes `advance_time`
+     + real writes across 1000 logs), `host_serve::dec_56_explicit_txn_commits_without_retry_under_server_1ms_clock`
+     (10 multi-RT txns under 1 ms `server` clock, 0 retries).
+     **908 green ×3 (3/3 stress pass); fmt + clippy clean; 9/9 mutants killed**
+     (`tools/mutation/mutants_t529.py`).
+  **Next up:** **T-516** (the tool as a network client — `latticedb-cli --connect`;
+  note `ED-90` touches T-516/T-503, and T-516 prints `served: "at once"` on wire
+  `database create`).
+  **Note on replies to the owner:** keep replies in plain paragraphs with no
+  list markers (`-`, `1.`), as the owner's terminal renderer truncated list
+  items previously.
+
+- **Prior milestone entry (2026-12-11, T-515):** T-514, T-515, T-525 and T-526
+  are in `review` — T-515 is WHOLE since 2026-12-11 (tag `t515f-host-arms`). The last step in one
   paragraph: **DEC-54** (SPEC-02 §12.56) decided, before any code, what
   DEC-44 had left open — the number `0x01AD`, `path` = the registry's, a
   code for "in use" (`IN_USE 0x031C`), a database created over the wire

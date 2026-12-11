@@ -448,6 +448,17 @@ and, where a contract decision is involved, its DEC.
 
 ### Changed
 
+- **Time is not a write — DEC-56 (SPEC-02 §12.58, SPEC-03 §9.12; BACKLOG
+  SQ-82; T-529).** A quiet `ADVANCE_TIME` unit — carrying only
+  `ADVANCE_TIME` (and optional `AUTHZ` allow) and popping zero timers from
+  the wheel — no longer advances the conflict clock (`write_seq`), live and
+  replay alike. Multi-round-trip explicit transactions over the wire now
+  commit cleanly across the Host's clock ticks (including the `server`
+  profile's 1 ms clock loop) without retrying `ORDER_CONFLICT`. Any tick
+  that fires a deadline or elapses a timer (deadline, transition lag, or
+  guard lag) still advances the conflict clock and conflicts open explicit
+  transactions.
+
 - **A decision is not a writer — DEC-55 (SPEC-02 §12.57, SPEC-03 §9.12a;
   BACKLOG SQ-83; T-528).** Authorization denials remain journaled as units
   of one `AUTHZ` record (P9, D6, WPT-7.5 and SGT-14.1 unchanged), keeping
@@ -557,6 +568,12 @@ and, where a contract decision is involved, its DEC.
   profile, its log at `/var/log/latticedb/latticedb.log`.
 
 ### Fixed
+
+- **`CREATE_NODE` with a nonexistent or out-of-range parent returns
+  `NOT_FOUND` instead of panicking (ED-96; T-529).** `plan_create_node`
+  indexed `arrays.graph_of(p)` before checking whether `p` existed, so an
+  out-of-bounds parent id panicked the kernel thread. Existence is now
+  checked first (`type_key_of(p)?`).
 
 - **Another session's refused command no longer drops an open explicit
   transaction (ED-95; T-528, DEC-55).** `Kernel::execute_inner`'s deny arm

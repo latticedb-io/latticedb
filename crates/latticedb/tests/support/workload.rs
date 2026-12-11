@@ -269,24 +269,17 @@ pub fn by_wire(session: &mut Client) -> Facts {
         "the first action"
     );
 
-    // A transaction that commits: one unit, a range of LSNs. On a served
-    // database the Host's own clock can move the live state under it, and
-    // the commit is then refused `ORDER_CONFLICT` — the hint says to
-    // retry, and a consuming client does (SQ-82, open).
-    let committed = 'attempt: {
-        for _ in 0..200 {
-            txn(session, Txn::Begin);
-            set(session, root, "title", string("root"));
-            append_cells(session, task, "log", &[(2, Value::I64(102))]);
-            match Request::Txn(Txn::Commit).send_with(session) {
-                Ok(reply) => break 'attempt ack_of(&reply).expect("an ACK"),
-                // The session is clean after a refused commit: BEGIN again.
-                Err(e) if e.is_refused(codes::ORDER_CONFLICT) => continue,
-                Err(e) => panic!("the txn's commit: {e}"),
-            }
-        }
-        panic!("the Host's clock moved under the txn 200 times running");
-    };
+    // A transaction that commits: one unit, a range of LSNs. Under DEC-56
+    // (SQ-82, T-529), the Host's quiet clock ticks do not advance the
+    // conflict clock, so a single attempt commits with zero retries even
+    // against a running Host's clock loop.
+    txn(session, Txn::Begin);
+    set(session, root, "title", string("root"));
+    append_cells(session, task, "log", &[(2, Value::I64(102))]);
+    let reply = Request::Txn(Txn::Commit)
+        .send_with(session)
+        .unwrap_or_else(|e| panic!("the txn's commit: {e}"));
+    let committed = ack_of(&reply).expect("an ACK");
     assert!(
         committed.lsns.is_some_and(|(first, last)| first < last),
         "one unit of several records: {committed:?}"

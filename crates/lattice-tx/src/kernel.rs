@@ -469,25 +469,41 @@ fn storage(reason: impl std::fmt::Display) -> TxError {
 
 /// Apply a unit's records in order, quiesce, and close the enabled-action
 /// diff. `lsns[i]` is the LSN stamped on `records[i]` (a placeholder for
-/// scratch applies — the scratch is never published).
-fn apply_unit(state: &mut EngineState, records: &[Record], lsns: &[u64]) -> Result<(), TxError> {
+/// scratch applies — the scratch is never published). Returns how many
+/// timer-wheel entries elapsed during any `ADVANCE_TIME` record in the unit.
+fn apply_unit(state: &mut EngineState, records: &[Record], lsns: &[u64]) -> Result<usize, TxError> {
+    let mut due_timers = 0usize;
     for (rec, lsn) in records.iter().zip(lsns) {
-        state.apply(rec, *lsn)?;
+        due_timers += state.apply(rec, *lsn)?;
     }
     state.quiesce()?;
-    state.end_unit()
+    state.end_unit()?;
+    Ok(due_timers)
 }
 
 /// Does a committed unit change database state for the conflict clock
 /// (`write_seq`, compared at `TXN_COMMIT`)?
 ///
-/// DEC-55 (SPEC-02 §12.57, SPEC-03 §9.12a): a unit made of `AUTHZ` decision
-/// records alone changes no state and does not advance the conflict clock —
-/// live execution and replay apply the exact same rule.
-fn unit_changes_state<'a>(records: impl IntoIterator<Item = &'a Record>) -> bool {
-    records
-        .into_iter()
-        .any(|rec| !matches!(rec.data, RecordData::Authz { .. }))
+/// - DEC-55 (SPEC-02 §12.57, SPEC-03 §9.12a): a unit made of `AUTHZ` decision
+///   records alone changes no state.
+/// - DEC-56 (SPEC-02 §12.58, SPEC-03 §9.12): a quiet `ADVANCE_TIME` unit —
+///   carrying only `ADVANCE_TIME` (and optional `AUTHZ`) and popping zero
+///   timers from the wheel (`due_timers == 0`) — advances only journal time
+///   and is not a writer. Any other fact record or any elapsed timer advances
+///   the conflict clock, live execution and replay alike.
+fn unit_changes_state<'a>(
+    records: impl IntoIterator<Item = &'a Record>,
+    due_timers: usize,
+) -> bool {
+    if due_timers > 0 {
+        return true;
+    }
+    records.into_iter().any(|rec| {
+        !matches!(
+            rec.data,
+            RecordData::Authz { .. } | RecordData::AdvanceTime { .. }
+        )
+    })
 }
 
 /// What [`load`] rebuilt from a database directory.
@@ -1607,7 +1623,7 @@ impl Kernel {
                 ));
             };
             let zeros = vec![0u64; planned.records.len()];
-            let applied = apply_unit(&mut open.scratch, &planned.records, &zeros);
+            let applied = apply_unit(&mut open.scratch, &planned.records, &zeros).map(|_| ());
             open.records.extend(planned.records);
             // The allow record closes the unit: the facts keep the LSNs they
             // would have had under a trusted subject.
@@ -1825,12 +1841,15 @@ impl Kernel {
                 .saturating_sub(self.propagation_steps_counted) as usize,
         );
         self.propagation_steps_counted = workload.steps;
-        if let Err(e) = applied {
-            return Err(self.poison(e));
-        }
+        let due_timers = match applied {
+            Ok(due_timers) => due_timers,
+            Err(e) => return Err(self.poison(e)),
+        };
+        let mut advanced_to = None;
         for (rec, lsn) in records.iter().zip(&lsns.records) {
             if let RecordData::AdvanceTime { to_us } = &rec.data {
                 self.advance_times.push((*lsn, *to_us));
+                advanced_to = Some(*to_us);
             }
         }
         if self.state.indices().rebuilds() > rebuilds {
@@ -1839,8 +1858,13 @@ impl Kernel {
         if let Err(e) = self.publish(lsns.last) {
             return Err(self.poison(e));
         }
-        if unit_changes_state(&records) {
+        if unit_changes_state(&records, due_timers) {
             self.state.write_seq += 1;
+        } else if let Some(to_us) = advanced_to
+            && let Some(open) = self.txn.as_mut()
+            && open.records.is_empty()
+        {
+            open.scratch.restore_logical_us(to_us);
         }
         self.checkpoint_if_due();
         Ok(lsns)
@@ -3079,16 +3103,16 @@ impl Recovery {
         if txn.last_lsn <= self.created_lsn || upto_lsn.is_some_and(|upto| txn.last_lsn > upto) {
             return Ok(());
         }
-        let changes_state = unit_changes_state(decoded.iter().map(|(rec, _)| rec));
-        for (rec, lsn) in decoded {
-            state.apply(&rec, lsn)?;
+        let mut due_timers = 0usize;
+        for (rec, lsn) in &decoded {
+            due_timers += state.apply(rec, *lsn)?;
         }
         self.epoch = txn.last_lsn;
         state.quiesce()?;
         state.end_unit()?;
         // Recovery recomputes what live execution already published.
         let _ = state.take_events();
-        if changes_state {
+        if unit_changes_state(decoded.iter().map(|(rec, _)| rec), due_timers) {
             state.write_seq += 1;
         }
         self.txns_replayed += 1;

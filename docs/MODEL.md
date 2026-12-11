@@ -718,10 +718,14 @@ checkpoint makes a stream seek again.
   binary distance): every tick commits an `ADVANCE_TIME` unit, three LSNs
   a one, so a running Host's LSNs are not a library caller's for the same
   commands — WPT-1.1's LSN identity is the command units', each moved by
-  what the Host's own took (`init_serve`, `workload::same_commands`). A
-  tick that lands inside an open explicit txn refuses its commit
-  `ORDER_CONFLICT`: whether time is "another writer" is BACKLOG SQ-82,
-  open. The Host directory must be a Host before the auth files go into it
+  what the Host's own took (`init_serve`, `workload::same_commands`). By
+  DEC-56 (SPEC-02 §12.58; SQ-82), a quiet `ADVANCE_TIME` tick that pops zero
+  timers from the wheel does not advance the conflict clock (`write_seq`),
+  live and replay alike (moving an untouched open scratch's `logical_us`
+  with the live one, while a scratch with staged records keeps its planning
+  instant so `apply_journaled` can never poison at commit); a tick that
+  fires a deadline or elapses any timer still conflicts (`ORDER_CONFLICT`).
+  The Host directory must be a Host before the auth files go into it
   (the registry's law, §4); their relative paths resolve against it.
 - **[S] The admin plane's listener** (§11, §12.41 — DEC-41; T-401):
   `network.listen_admin` — empty in every profile, so none; an address starts
@@ -1078,3 +1082,4 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-322 host | `database drop` of a registered database with no directory — never read | `LOCK` was opened with `create` in a directory that is not there: an I/O error, and the entry went away by hand only | unregisters and answers dropped; ED-94; §12.56 (7) |
 | T-515 listener | a connection opening on a database being dropped: the reply's ABSENCE was answered by name (`NOT_FOUND`), and read as the only way the thread is gone | one fact has two failure paths: the `send` fails once the kernel thread has dropped its receiver, the `recv` before — the send's failure closed the stream without a word, and three whole suites passed while 32 of 60 isolated runs failed | both paths through `unheard`; `serve::a_database_joins_a_running_listener_and_leaves_it`, looped alone |
 | T-322/T-526 kernel | `execute_inner`'s `Verdict::Deny` arm cleared `self.txn = None` unconditionally — written assuming only the txn's owner could deny | another session's refused command silently dropped the victim's open explicit txn without entering `txns_ended` (breaking DEC-53 and WPT-5.2), causing the victim's next write to auto-commit; and `commit_unit` + replay bumped `write_seq` on `AUTHZ`-only deny units, turning any refused read or operator verb into `ORDER_CONFLICT` | removed `self.txn = None` in `Verdict::Deny`, guarded `end_failed_txn` by `self.in_txn(session)`, and skipped `write_seq` on `AUTHZ`-only units live and at replay (ED-95, SQ-83, DEC-55, T-528) |
+| T-313/T-529 kernel | `plan_create_node` read `self.arrays().graph_of(p)` before `self.type_key_of(p)?` (assuming `p` was alive), and SQ-82's draft assumed every open scratch should advance `logical_us` on a quiet tick | an out-of-range parent id panicked the kernel thread (`index out of bounds`) instead of returning `NOT_FOUND` (ED-96, found by `kernel_oracle`); and advancing a staged scratch's `logical_us` while earlier commands kept `written_us`/`armed_us` at the old time would pass planning on a lag/`EpochGte` action and poison the kernel at `commit_unit` | moved `type_key_of(p)?` before `graph_of(p)` (ED-96); advance `open.scratch.logical_us` only when `open.records.is_empty()` (DEC-56, T-529) |

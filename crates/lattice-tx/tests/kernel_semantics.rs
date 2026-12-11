@@ -2957,9 +2957,11 @@ fn advance_time_never_joins_an_explicit_txn() {
         .expect("the rollback is acknowledged");
     assert_eq!(kernel.txn_ended(0), None);
     // A txn holds its command on the scratch…
+    let seq_before = kernel.state().write_seq;
     kernel.begin_txn(0).expect("begin");
     create(&mut kernel, "hold", None, vec![]);
-    // …and time moves on the live state from outside the session.
+    // …and time moves quietly on the live state from outside the session:
+    // DEC-56 (SQ-82) — a quiet tick that popped zero timers is not a writer.
     match kernel
         .advance_time(7, &subject(), 1_000)
         .expect("another session moves time")
@@ -2971,11 +2973,15 @@ fn advance_time_never_joins_an_explicit_txn() {
         other => panic!("expected an Advanced reply, got {other:?}"),
     }
     assert_eq!(kernel.logical_us(), 1_000);
-    // …and the txn, planned against the world as it was, is refused.
     assert_eq!(
-        kernel.commit_txn(0).expect_err("ORDER_CONFLICT").code,
-        codes::ORDER_CONFLICT
+        kernel.state().write_seq,
+        seq_before,
+        "a quiet tick does not advance the conflict clock"
     );
+    kernel
+        .commit_txn(0)
+        .expect("DEC-56: commit succeeds across a quiet tick");
+    assert_eq!(kernel.state().write_seq, seq_before + 1);
     assert_eq!(
         journal_units(&dir)
             .iter()
@@ -2984,5 +2990,479 @@ fn advance_time_never_joins_an_explicit_txn() {
         1,
         "exactly one ADVANCE_TIME unit"
     );
+    let live_digest = digest(kernel.state());
+    let live_seq = kernel.state().write_seq;
     kernel.close().expect("close");
+    let (reopened, _) = Kernel::open(&dir, options()).expect("reopen");
+    assert_eq!(digest(reopened.state()), live_digest, "replay digest");
+    assert_eq!(
+        reopened.state().write_seq,
+        live_seq,
+        "replay conflict clock matches live"
+    );
+    reopened.close().expect("close");
+}
+
+/// DEC-56 (SPEC-02 §12.58, SPEC-03 §9.12; SQ-82, T-529):
+/// - quiet Host tick (`AdvanceTime` alone, 0 timers due) inside an open txn -> COMMIT succeeds;
+/// - quiet grant-checked operator tick (`[AdvanceTime, Authz(allow)]`, 0 timers due) -> COMMIT succeeds;
+/// - deadline firing (`AdvanceTime` + `Action`, due > 0) -> ORDER_CONFLICT;
+/// - due-and-dropped deadline (`AdvanceTime` alone, unmet requirements, due > 0) -> ORDER_CONFLICT;
+/// - elapsed transition lag (`AdvanceTime` alone, due > 0) -> ORDER_CONFLICT;
+/// - elapsed guard lag (`AdvanceTime` alone, due > 0) -> ORDER_CONFLICT;
+/// - live and replay agree on both state digest and `write_seq`.
+#[test]
+fn dec_56_quiet_tick_commits_while_firing_or_elapsing_timer_conflicts() {
+    let (dir, mut kernel) = open_timed("dec56-quiet-vs-timers");
+    // Extra schema: an admin role for a grant-checked operator tick, a model
+    // with a lagged transition, and a model whose `on_deadline` requires a
+    // title (so the deadline can become due and be dropped without firing).
+    schema(
+        &mut kernel,
+        vec![
+            SchemaOp::CreateRole(Role {
+                key: key("admin"),
+                scopes: vec![Scope::Administer],
+            }),
+            SchemaOp::GrantOp(Grant {
+                role: key("admin"),
+                subject: String::from("op"),
+                target: GrantTarget::Database,
+            }),
+            SchemaOp::CreateStateModel(
+                StateModel::new(
+                    key("lag_flow"),
+                    ModelClass::Finalizing,
+                    vec![
+                        state("waiting", "Waiting", false, false),
+                        state("done", "Done", true, false),
+                        state("cancelled", "Cancelled", false, true),
+                    ],
+                    key("waiting"),
+                )
+                .expect("lag model"),
+            ),
+            SchemaOp::CreateNodeType(NodeType {
+                key: key("lag_node"),
+                display_name: "LagNode".into(),
+                parent_type: None,
+                state_model: key("lag_flow"),
+                attribute_sets: vec![key("task_meta")],
+                key_type: key("ordinal"),
+                state_locks: vec![],
+            }),
+            timed_op(
+                "proceed",
+                "lag_flow",
+                "waiting",
+                "done",
+                vec![],
+                vec![ActorClass::Human],
+                TransitionTiming {
+                    lag_ms: Some(50),
+                    deadline_ms: None,
+                    on_deadline: None,
+                },
+                vec![],
+            ),
+            timed_op(
+                "abort_lag",
+                "lag_flow",
+                "waiting",
+                "cancelled",
+                vec![],
+                vec![ActorClass::Human],
+                TransitionTiming::default(),
+                vec![],
+            ),
+            SchemaOp::CreateStateModel(
+                StateModel::new(
+                    key("guarded_dl_flow"),
+                    ModelClass::Finalizing,
+                    vec![
+                        state("armed", "Armed", false, false),
+                        state("done", "Done", true, false),
+                        state("missed", "Missed", false, true),
+                    ],
+                    key("armed"),
+                )
+                .expect("guarded deadline model"),
+            ),
+            SchemaOp::CreateNodeType(NodeType {
+                key: key("guarded_dl"),
+                display_name: "GuardedDl".into(),
+                parent_type: None,
+                state_model: key("guarded_dl_flow"),
+                attribute_sets: vec![key("task_meta")],
+                key_type: key("ordinal"),
+                state_locks: vec![],
+            }),
+            timed_op(
+                "finish_dl",
+                "guarded_dl_flow",
+                "armed",
+                "done",
+                vec![],
+                vec![ActorClass::Human],
+                within(50, "dl_needs_title"),
+                vec![],
+            ),
+            timed_op(
+                "dl_needs_title",
+                "guarded_dl_flow",
+                "armed",
+                "missed",
+                vec!["has_title"],
+                vec![],
+                TransitionTiming::default(),
+                vec![],
+            ),
+            timed_op(
+                "auto_drop_hold",
+                "hold_flow",
+                "held",
+                "dropped",
+                vec![],
+                vec![],
+                TransitionTiming::default(),
+                vec![],
+            ),
+        ],
+    )
+    .expect("extra timed schema");
+
+    let op = lattice_tx::Subject::scoped("op", vec![lattice_validate::RequiredScope::Administer]);
+
+    // (a) Quiet Host tick AND quiet grant-checked operator tick -> COMMIT succeeds.
+    let seq_before = kernel.state().write_seq;
+    kernel.begin_txn(1).expect("begin a");
+    let h1 = create_in(&mut kernel, 1, "hold");
+    kernel
+        .advance_time(7, &subject(), 10_000)
+        .expect("quiet host tick");
+    kernel
+        .advance_time(8, &op, 20_000)
+        .expect("quiet operator tick (with AUTHZ allow)");
+    assert_eq!(kernel.state().write_seq, seq_before);
+    kernel
+        .commit_txn(1)
+        .expect("quiet host + operator ticks do not conflict");
+    assert_eq!(kernel.state().write_seq, seq_before + 1);
+    assert!(kernel.state().arrays().is_alive(h1));
+
+    // (b) Deadline firing inside an open txn -> ORDER_CONFLICT.
+    let order = create(&mut kernel, "order", None, vec![]);
+    let seq_b = kernel.state().write_seq;
+    kernel.begin_txn(1).expect("begin b");
+    let _staged_b = create_in(&mut kernel, 1, "hold");
+    match kernel
+        .advance_time(7, &subject(), 150_000)
+        .expect("deadline fires")
+    {
+        Reply::Advanced { fired, .. } => assert_eq!(fired, vec![(order, key("expire"))]),
+        other => panic!("expected Advanced, got {other:?}"),
+    }
+    assert_eq!(kernel.state().write_seq, seq_b + 1);
+    assert_eq!(
+        kernel
+            .commit_txn(1)
+            .expect_err("deadline firing conflicts")
+            .code,
+        codes::ORDER_CONFLICT
+    );
+
+    // (c) Due-and-dropped deadline (fired is empty, only AdvanceTime record,
+    //     yet due_timers == 1) -> ORDER_CONFLICT.
+    let gdl = create(&mut kernel, "guarded_dl", None, vec![]);
+    let seq_c = kernel.state().write_seq;
+    kernel.begin_txn(1).expect("begin c");
+    let _staged_c = create_in(&mut kernel, 1, "hold");
+    match kernel
+        .advance_time(7, &subject(), 250_000)
+        .expect("deadline due and dropped")
+    {
+        Reply::Advanced { fired, .. } => assert!(fired.is_empty(), "unmet req dropped it"),
+        other => panic!("expected Advanced, got {other:?}"),
+    }
+    assert_eq!(state_key(&kernel, gdl), "armed");
+    assert_eq!(
+        kernel.state().write_seq,
+        seq_c + 1,
+        "dropped deadline popped from wheel advances conflict clock"
+    );
+    assert_eq!(
+        kernel
+            .commit_txn(1)
+            .expect_err("due-and-dropped deadline conflicts")
+            .code,
+        codes::ORDER_CONFLICT
+    );
+
+    // (d) Elapsed transition lag (fired is empty, only AdvanceTime record,
+    //     due_timers == 1) -> ORDER_CONFLICT.
+    let _ln = create(&mut kernel, "lag_node", None, vec![]);
+    let seq_d = kernel.state().write_seq;
+    kernel.begin_txn(1).expect("begin d");
+    let _staged_d = create_in(&mut kernel, 1, "hold");
+    match kernel
+        .advance_time(7, &subject(), 350_000)
+        .expect("lag elapses")
+    {
+        Reply::Advanced { fired, .. } => assert!(fired.is_empty()),
+        other => panic!("expected Advanced, got {other:?}"),
+    }
+    assert_eq!(
+        kernel.state().write_seq,
+        seq_d + 1,
+        "elapsed lag advances conflict clock"
+    );
+    assert_eq!(
+        kernel
+            .commit_txn(1)
+            .expect_err("elapsed lag conflicts")
+            .code,
+        codes::ORDER_CONFLICT
+    );
+
+    // (e) Elapsed GUARD edge lag (fired is empty, only AdvanceTime record,
+    //     due_timers == 1) -> ORDER_CONFLICT.
+    let src = create(&mut kernel, "hold", None, vec![]);
+    let dst = create(&mut kernel, "hold", None, vec![]);
+    kernel
+        .execute(
+            0,
+            &subject(),
+            &Command::Link {
+                src,
+                dst,
+                kind: lattice_engine::dispatch::kinds::GUARD,
+                aux: 0,
+                guard: Some(lattice_engine::algebra::GuardParams {
+                    sigma: key("held"),
+                    tau: key("auto_drop_hold"),
+                    lag_ms: Some(50),
+                    predicate: None,
+                }),
+            },
+        )
+        .expect("armed guard with lag");
+    let seq_e = kernel.state().write_seq;
+    kernel.begin_txn(1).expect("begin e");
+    let _staged_e = create_in(&mut kernel, 1, "hold");
+    kernel
+        .advance_time(7, &subject(), 450_000)
+        .expect("guard lag elapses");
+    assert_eq!(state_key(&kernel, dst), "dropped", "guard fired after lag");
+    assert_eq!(kernel.state().write_seq, seq_e + 1);
+    assert_eq!(
+        kernel
+            .commit_txn(1)
+            .expect_err("elapsed guard lag conflicts")
+            .code,
+        codes::ORDER_CONFLICT
+    );
+
+    // Live vs replay identity: digest AND write_seq match on reopen.
+    let live_digest = digest(kernel.state());
+    let live_seq = kernel.state().write_seq;
+    kernel.close().expect("close");
+    let (reopened, _) = Kernel::open(&dir, options()).expect("reopen");
+    assert_eq!(digest(reopened.state()), live_digest, "D2 digest identity");
+    assert_eq!(
+        reopened.state().write_seq,
+        live_seq,
+        "live and replay compute the exact same conflict clock across quiet and timer-popping ticks"
+    );
+    reopened.close().expect("close");
+}
+
+fn create_in(kernel: &mut Kernel, session: u64, ty: &str) -> NodeId {
+    match kernel
+        .execute(
+            session,
+            &subject(),
+            &Command::CreateNode {
+                graph: key("pm"),
+                node_type: key(ty),
+                parent: None,
+                attrs: vec![],
+            },
+        )
+        .expect("create in txn")
+    {
+        Reply::Created(id) => id,
+        other => panic!("expected Created, got {other:?}"),
+    }
+}
+
+/// DEC-56 scratch-clock law (T-529):
+/// 1. An untouched explicit txn (`open.records.is_empty()`) follows a quiet
+///    tick's `logical_us`, so a pre-existing node whose `EpochGte` became true
+///    can act inside the txn and commit.
+/// 2. Once a command has staged records in the txn, a quiet tick does NOT
+///    advance the scratch's `logical_us` — preventing a second command in the
+///    same atomic txn from falsely seeing elapsed time since the first
+///    command, passing planning, and poisoning the kernel at commit!
+#[test]
+fn dec_56_empty_txn_follows_quiet_tick_and_staged_txn_never_poisons_on_commit() {
+    let (dir, mut kernel) = open_timed("dec56-scratch-clock");
+    schema(
+        &mut kernel,
+        vec![
+            SchemaOp::CreateStateModel(
+                StateModel::new(
+                    key("lag_guard_flow"),
+                    ModelClass::Finalizing,
+                    vec![
+                        state("waiting", "Waiting", false, false),
+                        state("done", "Done", true, false),
+                        state("cancelled", "Cancelled", false, true),
+                    ],
+                    key("waiting"),
+                )
+                .expect("model"),
+            ),
+            SchemaOp::CreateNodeType(NodeType {
+                key: key("lag_guard"),
+                display_name: "LagGuard".into(),
+                parent_type: None,
+                state_model: key("lag_guard_flow"),
+                attribute_sets: vec![key("task_meta")],
+                key_type: key("ordinal"),
+                state_locks: vec![],
+            }),
+            timed_op(
+                "go",
+                "lag_guard_flow",
+                "waiting",
+                "done",
+                vec![],
+                vec![ActorClass::Human],
+                TransitionTiming {
+                    lag_ms: Some(50),
+                    deadline_ms: None,
+                    on_deadline: None,
+                },
+                vec![],
+            ),
+            timed_op(
+                "cancel",
+                "lag_guard_flow",
+                "waiting",
+                "cancelled",
+                vec![],
+                vec![ActorClass::Human],
+                TransitionTiming::default(),
+                vec![],
+            ),
+        ],
+    )
+    .expect("lag_guard schema");
+
+    // 1. Pre-existing `hold` written at t = 0 (`stale` needs age >= 100_000 µs).
+    let existing = create(&mut kernel, "hold", None, vec![("title", string("old"))]);
+    kernel.begin_txn(1).expect("begin empty txn at t=0");
+    // Quiet tick past 100_000 µs while `open.records` is empty -> scratch clock follows!
+    kernel
+        .advance_time(7, &subject(), 120_000)
+        .expect("quiet tick");
+    kernel
+        .execute(
+            1,
+            &subject(),
+            &Command::Action {
+                node: existing,
+                transition: key("sweep"),
+                actor: ActorClass::Human,
+                payload: None,
+            },
+        )
+        .expect("empty txn saw ticked time and passed EpochGte");
+    kernel
+        .commit_txn(1)
+        .expect("commits cleanly at logical_us = 120_000");
+    assert_eq!(state_key(&kernel, existing), "swept");
+
+    // 2a. Poison-guard regression (lag_ms): `BEGIN` -> stage `lag_guard`
+    //     node (lag = 50 ms) -> quiet tick +100 ms -> `ACTION go` MUST be
+    //     refused at plan time, NOT pass planning and poison on commit!
+    kernel.begin_txn(1).expect("begin lag poison test");
+    let fresh_lag = create_in(&mut kernel, 1, "lag_guard");
+    kernel
+        .advance_time(7, &subject(), 220_000)
+        .expect("quiet tick (fresh_lag is not live yet)");
+    let refused_lag = kernel
+        .execute(
+            1,
+            &subject(),
+            &Command::Action {
+                node: fresh_lag,
+                transition: key("go"),
+                actor: ActorClass::Human,
+                payload: None,
+            },
+        )
+        .expect_err("lag_ms cannot elapse inside the same atomic txn");
+    assert_eq!(refused_lag.code, codes::ORDER_CONFLICT, "{refused_lag}");
+    assert!(
+        refused_lag.detail.contains("lag 50 ms not elapsed"),
+        "{refused_lag}"
+    );
+    kernel.rollback_txn(1).expect("clear ended txn");
+
+    // 2b. Poison-guard regression (EpochGte): `BEGIN` -> stage `hold` with
+    //     title -> quiet tick +200 ms -> `ACTION sweep` MUST be refused at
+    //     plan time, NOT pass planning and poison on commit!
+    kernel.begin_txn(1).expect("begin age poison test");
+    let fresh_hold = match kernel
+        .execute(
+            1,
+            &subject(),
+            &Command::CreateNode {
+                graph: key("pm"),
+                node_type: key("hold"),
+                parent: None,
+                attrs: vec![(key("title"), string("born-in-txn"))],
+            },
+        )
+        .expect("stage hold")
+    {
+        Reply::Created(id) => id,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    kernel
+        .advance_time(7, &subject(), 420_000)
+        .expect("quiet tick");
+    let refused_age = kernel
+        .execute(
+            1,
+            &subject(),
+            &Command::Action {
+                node: fresh_hold,
+                transition: key("sweep"),
+                actor: ActorClass::Human,
+                payload: None,
+            },
+        )
+        .expect_err("EpochGte cannot elapse inside the same atomic txn");
+    assert_eq!(refused_age.code, codes::REQUIREMENTS_UNMET, "{refused_age}");
+    kernel.rollback_txn(1).expect("clear ended txn");
+
+    // Database is completely healthy, accepts new txns across quiet ticks, and
+    // reopens with matching digest and conflict clock.
+    kernel.begin_txn(1).expect("healthy txn");
+    let survivor = create_in(&mut kernel, 1, "hold");
+    kernel
+        .advance_time(7, &subject(), 500_000)
+        .expect("quiet tick");
+    kernel.commit_txn(1).expect("healthy commit");
+    assert!(kernel.state().arrays().is_alive(survivor));
+
+    let live_digest = digest(kernel.state());
+    let live_seq = kernel.state().write_seq;
+    kernel.close().expect("close");
+    let (reopened, _) = Kernel::open(&dir, options()).expect("reopen healthy db");
+    assert_eq!(digest(reopened.state()), live_digest);
+    assert_eq!(reopened.state().write_seq, live_seq);
+    reopened.close().expect("close");
 }

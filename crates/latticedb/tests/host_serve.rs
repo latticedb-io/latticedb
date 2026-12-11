@@ -1820,3 +1820,66 @@ fn t527_wire_create_serves_at_once_while_embedded_registration_waits_for_restart
     on_tool.bye().expect("BYE");
     restarted.stop().expect("Host stops cleanly");
 }
+
+/// DEC-56 (SQ-82, T-529): under the `server` profile's 1 ms clock loop,
+/// multi-round-trip explicit transactions spanning many quiet Host clock ticks
+/// commit cleanly on the first attempt with zero retries, while journal time
+/// visibly advances underneath them.
+#[test]
+fn dec_56_explicit_txn_commits_without_retry_under_server_1ms_clock() {
+    let _alone = alone();
+    let dir = test_host("dec56-server-1ms");
+    let mut config = load_profile("server").expect("server profile");
+    assert_eq!(config.engine.timer_wheel_tick_ms, 1, "1 ms clock loop");
+    // `server` defaults to a file log; send it to stderr in the test scratch.
+    config.observability.log_dest = "stderr".into();
+    let options = kernel_options(&config, monotonic_clock());
+    two_databases(&dir, &options);
+    write_scram_auth(&dir);
+    let host = start(&command_for(&config, &dir, &["beta"])).expect("server Host starts");
+
+    let mut client = session(host.socket(), "beta", &alice());
+    let project = Request::create_node(&mut client, "pm", "project", None).expect("project");
+
+    let time_before = client.status().expect("status before").logical_us;
+    for i in 0..10u64 {
+        let begin = Request::Txn(lattice_client::request::Txn::Begin)
+            .send_with(&mut client)
+            .expect("TXN_BEGIN");
+        assert_eq!(begin.frame_type, FrameType::Ack);
+        let set1 = Request::AttrSet {
+            node: project,
+            attr: "title".into(),
+            value: Value::str(format!("step-{i}-a")).expect("str"),
+        }
+        .send_with(&mut client)
+        .expect("write 1 inside txn");
+        assert_eq!(set1.frame_type, FrameType::Ack);
+        // Let several 1 ms Host clock ticks land while the explicit txn is open.
+        std::thread::sleep(Duration::from_millis(8));
+        let set2 = Request::AttrSet {
+            node: project,
+            attr: "title".into(),
+            value: Value::str(format!("step-{i}-b")).expect("str"),
+        }
+        .send_with(&mut client)
+        .expect("write 2 inside txn");
+        assert_eq!(set2.frame_type, FrameType::Ack);
+        // Zero retries: must commit on the first attempt!
+        let commit = Request::Txn(lattice_client::request::Txn::Commit)
+            .send_with(&mut client)
+            .unwrap_or_else(|e| panic!("txn {i} failed under 1 ms clock loop: {e}"));
+        assert_eq!(commit.frame_type, FrameType::Ack);
+    }
+    let time_after = client.status().expect("status after").logical_us;
+    assert!(
+        time_after > time_before,
+        "the 1 ms Host clock loop actually ticked while the txns ran ({time_before} -> {time_after})"
+    );
+    client.bye().expect("BYE");
+    host.stop().expect("Host stops cleanly");
+
+    let (beta, _) = Kernel::open(&dir.join("beta"), options).expect("reopen beta");
+    assert_eq!(beta.state().arrays().len(), 1);
+    beta.close().expect("close");
+}

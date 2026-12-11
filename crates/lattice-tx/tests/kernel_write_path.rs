@@ -1317,3 +1317,59 @@ fn a_graph_with_live_nodes_cannot_be_dropped() {
     // The refused drop bumped nothing: install (1), then the accepted drop (2).
     assert_eq!(kernel.state().schema.catalog.schema_epoch, 2);
 }
+
+/// ED-96 (found by `kernel_oracle` on T-529): `CREATE_NODE` with a parent id
+/// beyond the live node array — or a deleted parent — returns `NOT_FOUND`
+/// instead of panicking on `arrays.graph_of(p)`.
+#[test]
+fn ed_96_create_node_with_nonexistent_or_deleted_parent_is_not_found_never_a_panic() {
+    let dir = test_dir("ed-96-parent");
+    let mut kernel = Kernel::create(&dir, 1, options()).expect("create database");
+    kernel
+        .execute(0, &subject(), &Command::SchemaTxn { ops: schema_ops() })
+        .expect("install schema");
+
+    // Empty database: parent 0 and parent 999 are both out of bounds.
+    for bad in [0u32, 999] {
+        let err = kernel
+            .execute(
+                0,
+                &subject(),
+                &Command::CreateNode {
+                    graph: key("pm"),
+                    node_type: key("task"),
+                    parent: Some(NodeId(bad)),
+                    attrs: vec![],
+                },
+            )
+            .expect_err("out-of-range parent must be NOT_FOUND");
+        assert_eq!(err.code, codes::NOT_FOUND, "parent {bad}: {err}");
+    }
+
+    // Deleted parent: also NOT_FOUND.
+    let project = create(&mut kernel, "project", None, vec![]);
+    kernel
+        .execute(
+            0,
+            &subject(),
+            &Command::DeleteNode {
+                node: project,
+                cascade: false,
+            },
+        )
+        .expect("delete project");
+    let err = kernel
+        .execute(
+            0,
+            &subject(),
+            &Command::CreateNode {
+                graph: key("pm"),
+                node_type: key("task"),
+                parent: Some(project),
+                attrs: vec![],
+            },
+        )
+        .expect_err("deleted parent must be NOT_FOUND");
+    assert_eq!(err.code, codes::NOT_FOUND, "{err}");
+    kernel.close().expect("close");
+}

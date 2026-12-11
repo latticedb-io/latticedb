@@ -983,6 +983,10 @@ impl EngineState {
             ));
         }
         if let Some(p) = parent {
+            // Existence before indexing (ED-96): `graph_of(p)` indexes `arrays`
+            // directly, so an out-of-range or deleted parent must fail
+            // `NOT_FOUND` first.
+            let parent_type = self.type_key_of(p)?;
             // Composition stays inside a graph (SPEC-01 §15): a child belongs
             // to its parent's graph, whatever graph the command names.
             let parent_graph = self.arrays().graph_of(p).0;
@@ -1002,7 +1006,6 @@ impl EngineState {
                     ),
                 ));
             }
-            let parent_type = self.type_key_of(p)?;
             Self::containment(node_type, nt.parent_type.as_ref(), &parent_type)?;
         } else if let Some(required) = nt.parent_type.as_ref() {
             return Err(KernelError::new(
@@ -2179,8 +2182,9 @@ impl EngineState {
     }
 
     /// The single mutation primitive. Live execution and journal replay both
-    /// go through it; `lsn` is the record's journal LSN.
-    pub fn apply(&mut self, rec: &Record, lsn: u64) -> Result<(), TxError> {
+    /// go through it; `lsn` is the record's journal LSN. Returns how many
+    /// timer-wheel entries elapsed (non-zero only for `AdvanceTime`).
+    pub fn apply(&mut self, rec: &Record, lsn: u64) -> Result<usize, TxError> {
         match &rec.data {
             RecordData::AddVertex {
                 node,
@@ -2218,7 +2222,7 @@ impl EngineState {
                         parent,
                         None,
                     ));
-                    return Ok(());
+                    return Ok(0);
                 }
                 let Some(code) = self.machine().node_type_code(node_type) else {
                     return Err(invariant(format!(
@@ -2487,6 +2491,7 @@ impl EngineState {
                 // records that follow in this txn do it (SPEC-03 §9.12), so
                 // replay applies exactly the records the planner wrote.
                 let due = self.prop.machine.advance_journal_time(*to_us);
+                let due_count = due.len();
                 // A lag that elapsed is an evaluation point — live and replay
                 // alike: τ's own lag re-evaluates the guards pointing at the
                 // node (DEC-12); a GUARD edge's lag re-evaluates the guards
@@ -2500,6 +2505,7 @@ impl EngineState {
                         lattice_engine::timer::TimerKind::Deadline { .. } => {}
                     }
                 }
+                return Ok(due_count);
             }
             RecordData::SchemaTxn { ops } => {
                 self.apply_schema_ops(ops.clone())?;
@@ -2519,7 +2525,7 @@ impl EngineState {
                 }])?;
             }
         }
-        Ok(())
+        Ok(0)
     }
 
     /// A node's state was marked moved: the propagation's dirty mark, the

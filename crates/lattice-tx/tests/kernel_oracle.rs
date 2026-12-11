@@ -390,11 +390,33 @@ fn run_log(dir: &Path, seed: u64, commands: usize) -> LogOutcome {
                 );
             }
         }
-        // The racing session moves time while the txn is open: its commit is
-        // then ORDER_CONFLICT — or not, when nothing raced.
-        let racing = in_txn && rng.chance(40);
+        // The racing session either moves time (DEC-56: quiet ticks do not
+        // conflict; timer-popping ticks do) or writes a real fact (always
+        // ORDER_CONFLICT on commit).
+        let racing = in_txn && rng.chance(50);
         let result = if racing {
-            kernel.advance_time(RACER, &subject, step(&world, &mut rng))
+            if rng.chance(50) {
+                kernel.advance_time(RACER, &subject, step(&world, &mut rng))
+            } else {
+                let cmd = match world.node(&mut rng) {
+                    Some(node) if kernel.state().arrays().is_alive(node) => Command::AttrSet {
+                        node,
+                        attr: key_of("title"),
+                        value: a_title(&mut rng),
+                    },
+                    _ => Command::CreateNode {
+                        graph: key_of("pm"),
+                        node_type: key_of("project"),
+                        parent: None,
+                        attrs: Vec::new(),
+                    },
+                };
+                let r = kernel.execute(RACER, &subject, &cmd);
+                if let Ok(Reply::Created(id)) = &r {
+                    world.nodes.push(*id);
+                }
+                r
+            }
         } else {
             // A client that knows the rule (DEC-53) asks for time from
             // outside its txn: an ADVANCE_TIME inside it is refused, and the
