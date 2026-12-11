@@ -10,6 +10,21 @@ and, where a contract decision is involved, its DEC.
 
 ### Added
 
+- **Interactive shell (`latticedb-cli shell`, T-519; SPEC-02 §5, §6, §9;
+  BACKLOG ED-77, ED-97).** `latticedb-cli [GLOBAL] shell` holds one session
+  open over `--connect` / `LATTICEDB_URL` or an embedded `--dir` / `--db`
+  directory. Supports dot-commands (`.help`, `.format [text|json]`, `.watches`,
+  `.quit` / `.exit`), live watches (`watch sub`, `watch unsub`, `watch list`)
+  that print server-pushed `EVENT`s asynchronously while idle (and emit
+  post-command events in embedded mode), multi-line explicit transactions with
+  DEC-53 error recovery without closing the shell, page-by-page cursor fetching
+  (`cursor open|fetch|close`), live `WATCH_PAUSED` credit auto-renewal, and
+  idle keepalive `PING`/`PONG` handling across UDS, TCP, and TCP+TLS. No
+  external line-editing dependency was added (canonical tty editing with prompts
+  on stderr only when interactive). Also fixes **ED-97** in `lattice-client`:
+  `Session::poll` now uses `read_frame_if_ready` so a short poll slice can
+  never drop a partially received frame and desynchronize the stream.
+
 - **Streaming piped scripts (`script -`, T-520; SPEC-02 §12.16; BACKLOG ED-77).**
   `latticedb-cli … script -` now reads and executes standard input line-by-line
   as lines arrive and flushes each command's output to stdout before reading

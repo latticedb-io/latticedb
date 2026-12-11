@@ -16,6 +16,7 @@ use serde_json::Value as Json;
 pub enum Mode {
     OneShot,
     Script,
+    Shell,
 }
 
 pub fn dispatch(
@@ -29,7 +30,7 @@ pub fn dispatch(
     };
     if verb.starts_with("--") {
         return Err(CliError::Usage(format!(
-            "global flags come before the command (`script`), not inside it: `{verb}`"
+            "global flags come before the command (`script` / `shell`), not inside it: `{verb}`"
         )));
     }
     match verb.as_str() {
@@ -43,24 +44,26 @@ pub fn dispatch(
                 && rest.first().is_some_and(|w| w == "open")
             {
                 return Err(CliError::Usage(
-                    "`cursor open` pages inside a script; a one-shot `cursor` opens, drains and closes"
+                    "`cursor open` pages inside a script or shell; a one-shot `cursor` opens, drains and closes"
                         .into(),
                 ));
             }
-            read::dispatch(session, verb, rest, out)
+            read::dispatch(session, mode, verb, rest, out)
         }
         "schema" => schema::dispatch(session, rest, out),
         "checkpoint" | "reindex" | "status" => ops::dispatch(session, verb, rest, out),
+        "database" if mode == Mode::Shell => session.database_client(rest, out),
         "txn" => {
             if mode == Mode::OneShot {
                 return Err(CliError::Usage(
-                    "`txn` exists inside a script only — one process is one session".into(),
+                    "`txn` exists inside a script or shell only — one process is one session"
+                        .into(),
                 ));
             }
             txn(session, rest, out)
         }
         "verify" => Err(CliError::Usage(
-            "`verify` opens no writer and takes no script line; run it on its own".into(),
+            "`verify` opens no writer and takes no session line; run it on its own".into(),
         )),
         other => Err(CliError::Usage(format!(
             "unknown command `{other}`; try --help"

@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-11 (**T-520** — scripts run as they are read — is DONE and in `review`, tag `t520-streaming-script`; **920 green ×3, 12/12 mutants killed**; next is **T-519** — interactive shell — then T-518, T-522, T-523) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-11 (**T-519** — interactive shell — is DONE and in `review`, tag `t519-interactive-shell`; **925 green ×3, 18/18 mutants killed**; next is **T-518** — Docker image — then T-522, T-523) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,16 +10,43 @@
 
 ## Where we are
 
-- **START HERE: T-520 is DONE and in `review` (2026-12-11 — tag
-  `t520-streaming-script`); next in the client/server plan is T-519
-  (interactive shell), then T-518 (Docker image), T-522, T-523.**
-  - **Owner's restart instruction (2026-12-11, standing):** after restart,
-    begin the remaining tasks right away (**T-520 ✓ → T-519 → T-518 → T-522 →
-    T-523**), auto-approving minor and obvious decisions under AGENTS rule 14
+- **START HERE: T-519 is DONE and in `review` (2026-12-11 — tag
+  `t519-interactive-shell`); next in the client/server plan is T-518
+  (Docker image — launch, then connect), then T-522 (release evidence),
+  T-523 (second audit kit).**
+  - **Owner's restart instruction (2026-12-11, standing):** continue through
+    the remaining tasks (**T-520 ✓ → T-519 ✓ → T-518 → T-522 → T-523**),
+    auto-approving minor and obvious decisions under AGENTS rule 14
     (recording reasoning in DEC / BACKLOG and reporting them), while stopping
-    to decide any major architectural change together with the owner. Update
-    the TODO list (`todowrite`) as you work.
-  - What T-520 shipped:
+    to decide any major architectural change together with the owner.
+  - What T-519 shipped:
+    - `cli/src/shell.rs`: `latticedb-cli [GLOBAL] shell` in both client
+      (`--connect`) and embedded (`--dir`) modes. Rule-14 line-editing
+      decision: zero external line-editing dependency (MANIFEST P11); OS
+      canonical editing with stderr prompts (`latticedb(<db>)> `, `*`/`!` for
+      open/aborted txn) only when stdin & stderr are ttys, and a stdin-reader
+      thread paired with a 25 ms client `poll_live` loop so server-pushed
+      `EVENT`s, `NOTICE`s (`WATCH_PAUSED` auto-renewing credit), and keepalive
+      `PING`s run while idle over UDS, TCP, and TCP+TLS.
+    - Dot-commands: `.help`, `.format [text|json]`, `.watches`, `.quit`/`.exit`.
+    - Live watches: `watch sub [--since lsn] [--kinds …] [--subtree id]`,
+      `watch unsub <id>`, `watch list` (refused outside `shell`); one-shot
+      `watch` preserves events belonging to active live watches; embedded mode
+      supports live watches across own writes.
+    - Transactions span lines (DEC-53 errors print on stderr and keep the shell
+      alive); `cursor open|fetch|close` pages row-by-row (`(end of cursor)` in
+      text mode); `database list|status|create|drop` work in client shell.
+    - **Found and fixed (ED-97):** `lattice_client::frame::read_frame_if_ready`
+      waits for byte 0 under the short poll slice (`Ok(None)` iff 0 bytes) and
+      completes begun frames under the full session budget, closing the client
+      half of ED-50.
+    - Tests: `cli/tests/shell.rs` (4) +
+      `lattice_client::frame::tests::poll_read_never_drops_a_partial_frame` (1).
+      **925 green ×3 (3/3 stress, zero `/tmp` leak); fmt + clippy clean;
+      18/18 mutants killed** (`tools/mutation/mutants_t519.py`).
+    - Closed BACKLOG ED-77 (audit F5) and recorded/fixed ED-97.
+
+- **Prior milestone entry (2026-12-11, T-520 — tag `t520-streaming-script`):**
     - `cli/src/output.rs`: `Out::flush_to(&mut self, writer: &mut dyn Write)`
       writes buffered bytes, clears the buffer, and flushes `writer`.
     - `cli/src/app.rs`: `run` / `dispatch` / `client_mode` stream through

@@ -48,6 +48,7 @@ directory — the portable layout before its registry — is no foreign content.
 ```
 latticedb-cli [GLOBAL] <command> [flags] [args]        one command, one process
 latticedb-cli [GLOBAL] script <file> | script -        many commands, one session
+latticedb-cli [GLOBAL] shell                           interactive session
 ```
 
 Global flags come **before** the command.
@@ -448,6 +449,35 @@ has already been printed.
 Script-only commands: `txn begin | txn commit | txn rollback` (SPEC-02 §5 —
 one process is one session; a failing command inside the txn aborts it,
 nothing applied) and `cursor open | fetch | close`.
+
+### Interactive shell (T-519)
+
+`latticedb-cli [GLOBAL] shell` opens ONE session — over `--connect` /
+`LATTICEDB_URL` (client mode) or `--dir` / `--db` (embedded mode) — and holds
+it open until `.quit`, `.exit`, or EOF (Ctrl-D). On a tty, canonical OS line
+editing runs with a prompt on stderr (`latticedb(<db>)> `, `*` while an
+explicit transaction is open, `!` while a failed transaction waits for
+`txn rollback` or `txn commit`); no external line-editing dependency is taken.
+When stdin is piped, no prompts are emitted so stdout carries pure text or JSON
+Lines.
+
+- **Dot-commands:** `.help` lists every shell command and session verb;
+  `.format [text|json]` shows or switches output format live; `.watches` lists
+  active live watch subscriptions; `.quit` / `.exit` closes the session cleanly.
+- **Live watches (`watch sub | unsub | list`):** `watch sub [--since <lsn>]
+  [--kinds state,attr,struct,action,enabled,timer] [--subtree <id>]` subscribes
+  and stays open. In client mode, the shell polls the socket while idle,
+  printing server-pushed `EVENT` frames as they arrive (`[watch <id>] lsn=...`
+  in text, `{"event":"watch",...}` in JSON), auto-renewing flow-control credit
+  on `WATCH_PAUSED` notices, and answering server keepalive `PING`s. In
+  embedded mode, live subscriptions emit events produced by the shell's own
+  writes immediately after each command. `watch unsub <id>` stops delivery.
+- **Transactions and cursors:** `txn begin | commit | rollback` span arbitrary
+  lines, and `cursor open | fetch | close` pages results page by page (printing
+  `(end of cursor)` in text mode when a cursor is exhausted).
+- **Error resilience:** syntax errors, usage errors, and server/kernel refusals
+  print on stderr and return to the prompt without ending the session. A lost
+  server connection prints the error on stderr and exits 3.
 
 ## Values
 

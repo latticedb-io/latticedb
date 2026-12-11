@@ -7,6 +7,7 @@
 //! pages by id. `watch` drains retained events from an LSN.
 
 use crate::app::CliError;
+use crate::command::Mode;
 use crate::session::{Session, parse_key, parse_node, parse_u64};
 use lattice_client::read::{
     AlignedRow, ColumnRow, CursorPage, DecodedSnapshot, SnapshotCell, SnapshotVector,
@@ -48,6 +49,7 @@ fn ty_of(session: &Session, attr: &str) -> Option<AttrType> {
 
 pub fn dispatch(
     session: &mut Session,
+    mode: Mode,
     verb: &str,
     words: &[String],
     out: &mut Out,
@@ -59,7 +61,7 @@ pub fn dispatch(
             let node = parse_node(args.one_positional("node id").map_err(arg)?)?;
             node_read(session, node, out)
         }
-        "cursor" => cursor(session, words, out),
+        "cursor" => cursor(session, mode, words, out),
         "blockers" => {
             let args = Args::parse(words, &[], &[]).map_err(arg)?;
             let node = parse_node(args.one_positional("node id").map_err(arg)?)?;
@@ -106,7 +108,7 @@ pub fn dispatch(
             out.table(&["lsn", "kind", "detail", "author"], &rows);
             Ok(())
         }
-        "watch" => watch(session, words, out),
+        "watch" => watch(session, mode, words, out),
         other => Err(usage(format!("unknown command `{other}`; try --help"))),
     }
 }
@@ -417,7 +419,12 @@ fn open_cursor(session: &mut Session, spec: OpenSpec) -> Result<u64, CliError> {
     }
 }
 
-fn cursor(session: &mut Session, words: &[String], out: &mut Out) -> Result<(), CliError> {
+fn cursor(
+    session: &mut Session,
+    mode: Mode,
+    words: &[String],
+    out: &mut Out,
+) -> Result<(), CliError> {
     let (first, rest) = words.split_first().ok_or_else(|| {
         usage("cursor takes: <flags> (one-shot) | open <flags> | fetch <id> | close <id>")
     })?;
@@ -430,7 +437,10 @@ fn cursor(session: &mut Session, words: &[String], out: &mut Out) -> Result<(), 
                 "a cursor id",
             )?;
             let (rows, bytes) = fetch_budget(&args)?;
-            fetch(session, id, rows, bytes, None, out)?;
+            let (page_rows, remaining) = fetch(session, id, rows, bytes, None, out)?;
+            if mode == Mode::Shell && page_rows == 0 && !remaining {
+                out.note("(end of cursor)");
+            }
             Ok(())
         }
         "close" => {
@@ -780,7 +790,64 @@ fn aligned_rows(
 
 // -- watch --------------------------------------------------------------
 
-fn watch(session: &mut Session, words: &[String], out: &mut Out) -> Result<(), CliError> {
+fn watch(
+    session: &mut Session,
+    mode: Mode,
+    words: &[String],
+    out: &mut Out,
+) -> Result<(), CliError> {
+    if let Some((first, rest)) = words.split_first()
+        && matches!(first.as_str(), "sub" | "unsub" | "list")
+    {
+        if mode != Mode::Shell {
+            return Err(usage(format!(
+                "`watch {first}` lives inside an interactive `shell` session — start one with `latticedb-cli … shell`"
+            )));
+        }
+        return match first.as_str() {
+            "sub" => {
+                let args = Args::parse(rest, &["since", "kinds", "subtree"], &[]).map_err(arg)?;
+                args.no_positionals().map_err(arg)?;
+                let since = args
+                    .flag("since")
+                    .map(|v| parse_u64(v, "an LSN"))
+                    .transpose()?;
+                let (kinds, include_timer) = match args.flag("kinds") {
+                    Some(list) => parse_live_kinds(list)?,
+                    None => (Vec::new(), false),
+                };
+                let subtree = args.flag("subtree").map(parse_node).transpose()?;
+                let (watch_id, current_epoch) =
+                    session.watch_sub(since, &kinds, include_timer, subtree)?;
+                out.record(&[
+                    ("watch_id", Json::from(watch_id)),
+                    ("current_epoch", Json::from(current_epoch)),
+                    ("subscribed", Json::Bool(true)),
+                ]);
+                Ok(())
+            }
+            "unsub" => {
+                let args = Args::parse(rest, &[], &[]).map_err(arg)?;
+                let id = parse_u64(args.one_positional("watch id").map_err(arg)?, "a watch id")?;
+                session.watch_unsub(id)?;
+                out.record(&[
+                    ("watch_id", Json::from(id)),
+                    ("unsubscribed", Json::Bool(true)),
+                ]);
+                Ok(())
+            }
+            "list" => {
+                Args::parse(rest, &[], &[])
+                    .map_err(arg)?
+                    .no_positionals()
+                    .map_err(arg)?;
+                list_watches(session, out);
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+    }
+
     let args = Args::parse(words, &["since", "kinds", "subtree", "max"], &[]).map_err(arg)?;
     args.no_positionals().map_err(arg)?;
     let since = args
@@ -819,6 +886,41 @@ fn watch(session: &mut Session, words: &[String], out: &mut Out) -> Result<(), C
         .collect();
     out.table(&["lsn", "kind", "node", "transition", "enabled"], &rows);
     Ok(())
+}
+
+/// Print active live watch subscriptions (used by `watch list` and `.watches`).
+pub fn list_watches(session: &Session, out: &mut Out) {
+    let watches = session.active_watches();
+    if watches.is_empty() {
+        out.note("(no active watches)");
+        return;
+    }
+    let rows: Vec<Vec<Dual>> = watches
+        .iter()
+        .map(|w| {
+            vec![
+                w.watch_id.into(),
+                w.kinds_label().into(),
+                match w.subtree {
+                    Some(n) => n.into(),
+                    None => Dual(Json::Null, "all".into()),
+                },
+            ]
+        })
+        .collect();
+    out.table(&["watch_id", "kinds", "subtree"], &rows);
+}
+
+fn parse_live_kinds(list: &str) -> Result<(Vec<EventKind>, bool), CliError> {
+    let mut kinds = Vec::new();
+    let mut timer = false;
+    for name in list.split(',') {
+        match name {
+            "timer" => timer = true,
+            other => kinds.push(event_kind(other)?),
+        }
+    }
+    Ok((kinds, timer))
 }
 
 fn event_kind(name: &str) -> Result<EventKind, CliError> {

@@ -196,6 +196,10 @@ pub(crate) mod scripted {
             self.incoming.extend(frame.encode());
         }
 
+        pub fn push_raw(&mut self, bytes: &[u8]) {
+            self.incoming.extend(bytes);
+        }
+
         /// The peer ends the stream once the script has run.
         pub fn close(&mut self) {
             self.closed = true;

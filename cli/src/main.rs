@@ -12,6 +12,7 @@ mod read;
 mod schema;
 mod script;
 mod session;
+mod shell;
 mod user;
 mod write;
 

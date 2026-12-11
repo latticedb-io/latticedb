@@ -134,6 +134,16 @@ impl Out {
         self.format == Some(Format::Json)
     }
 
+    /// Current output format.
+    pub fn format(&self) -> Format {
+        self.format.unwrap_or(Format::Text)
+    }
+
+    /// Switch the output format live (used by `.format` in the interactive shell).
+    pub fn set_format(&mut self, format: Format) {
+        self.format = Some(format);
+    }
+
     /// One record: an object line, or `field  value` lines.
     pub fn record(&mut self, fields: &[(&str, Value)]) {
         match self.format {

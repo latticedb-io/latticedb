@@ -91,6 +91,55 @@ pub struct WatchDrain {
     pub rows: Vec<WatchRow>,
 }
 
+/// An active live watch subscription in an interactive shell (T-519).
+#[derive(Debug, Clone)]
+pub struct LiveWatch {
+    pub watch_id: u64,
+    pub kinds: Vec<EventKind>,
+    pub include_timer: bool,
+    pub subtree: Option<u32>,
+    cursor_lsn: u64,
+}
+
+impl LiveWatch {
+    pub fn kinds_label(&self) -> String {
+        if self.kinds.is_empty() && !self.include_timer {
+            return "all".to_string();
+        }
+        let mut names: Vec<&'static str> = self.kinds.iter().map(|k| event_kind_name(*k)).collect();
+        if self.include_timer {
+            names.push("timer");
+        }
+        names.join(",")
+    }
+}
+
+/// One live watch event ready to print in the shell (T-519).
+#[derive(Debug, Clone)]
+pub struct LiveEvent {
+    pub watch_id: u64,
+    pub lsn: u64,
+    pub kind: &'static str,
+    pub node: u32,
+    pub transition: Option<String>,
+    pub enabled: Option<bool>,
+}
+
+/// One flow-control watch notice from the server (SPEC-02 §6; T-519).
+#[derive(Debug, Clone)]
+pub struct LiveNotice {
+    pub watch_id: u64,
+    pub kind: &'static str,
+}
+
+/// Prompt indicator for explicit transaction state in the shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxnPrompt {
+    None,
+    Open,
+    Aborted,
+}
+
 enum Backend {
     Embedded {
         kernel: Box<Kernel>,
@@ -104,11 +153,16 @@ enum Backend {
         schema: Box<SchemaState>,
         opened_epoch: u64,
         server_version: String,
+        txn_prompt: TxnPrompt,
     },
 }
 
 pub struct Session {
     backend: Backend,
+    watches: Vec<LiveWatch>,
+    next_local_watch_id: u64,
+    pending_events: Vec<LiveEvent>,
+    pending_notices: Vec<LiveNotice>,
 }
 
 impl Session {
@@ -138,6 +192,10 @@ impl Session {
                 database: key.to_string(),
                 window,
             },
+            watches: Vec::new(),
+            next_local_watch_id: 0,
+            pending_events: Vec::new(),
+            pending_notices: Vec::new(),
         })
     }
 
@@ -163,8 +221,59 @@ impl Session {
                 schema: Box::new(schema),
                 opened_epoch: initial.epoch,
                 server_version,
+                txn_prompt: TxnPrompt::None,
             },
+            watches: Vec::new(),
+            next_local_watch_id: 0,
+            pending_events: Vec::new(),
+            pending_notices: Vec::new(),
         })
+    }
+
+    pub fn database_key(&self) -> &str {
+        match &self.backend {
+            Backend::Embedded { database, .. } | Backend::Client { database, .. } => database,
+        }
+    }
+
+    pub fn is_client(&self) -> bool {
+        matches!(self.backend, Backend::Client { .. })
+    }
+
+    pub fn txn_prompt(&self) -> TxnPrompt {
+        match &self.backend {
+            Backend::Embedded { kernel, .. } => {
+                if kernel.txn_ended(0).is_some() {
+                    TxnPrompt::Aborted
+                } else if kernel.in_txn(0) {
+                    TxnPrompt::Open
+                } else {
+                    TxnPrompt::None
+                }
+            }
+            Backend::Client { txn_prompt, .. } => *txn_prompt,
+        }
+    }
+
+    /// Run `database list|status|create|drop` on the open client session (T-519).
+    pub fn database_client(
+        &mut self,
+        words: &[String],
+        out: &mut latticedb_cli::output::Out,
+    ) -> Result<(), CliError> {
+        match &mut self.backend {
+            Backend::Client { client, .. } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                crate::app::database_client(c, words, out)
+            }
+            Backend::Embedded { .. } => Err(CliError::Usage(
+                "`database` manages the Host registry outside a single-database shell; \
+                 run `latticedb-cli --dir <dir> database …`"
+                    .into(),
+            )),
+        }
     }
 
     /// Open, run, close — one-shot in embedded mode.
@@ -241,6 +350,17 @@ impl Session {
 
     /// Execute one write/meta/time command.
     pub fn execute(&mut self, command: Command) -> Result<Reply, CliError> {
+        let outcome = self.execute_inner(command);
+        if let Err(CliError::Refused(_)) = &outcome
+            && let Backend::Client { txn_prompt, .. } = &mut self.backend
+            && *txn_prompt == TxnPrompt::Open
+        {
+            *txn_prompt = TxnPrompt::Aborted;
+        }
+        outcome
+    }
+
+    fn execute_inner(&mut self, command: Command) -> Result<Reply, CliError> {
         match &mut self.backend {
             Backend::Embedded {
                 kernel, subject, ..
@@ -505,13 +625,16 @@ impl Session {
     pub fn begin_txn(&mut self) -> Result<(), CliError> {
         match &mut self.backend {
             Backend::Embedded { kernel, .. } => Ok(kernel.begin_txn(0)?),
-            Backend::Client { client, .. } => {
+            Backend::Client {
+                client, txn_prompt, ..
+            } => {
                 let c = client
                     .as_mut()
                     .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
                 let _ = Request::Txn(Txn::Begin)
                     .send_with(c)
                     .map_err(client_error)?;
+                *txn_prompt = TxnPrompt::Open;
                 Ok(())
             }
         }
@@ -523,16 +646,16 @@ impl Session {
                 let lsns = kernel.commit_txn(0)?;
                 Ok((lsns.first, lsns.last))
             }
-            Backend::Client { client, .. } => {
+            Backend::Client {
+                client, txn_prompt, ..
+            } => {
                 let c = client
                     .as_mut()
                     .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
-                let ack = ack_of(
-                    &Request::Txn(Txn::Commit)
-                        .send_with(c)
-                        .map_err(client_error)?,
-                )
-                .map_err(client_error)?;
+                let res = Request::Txn(Txn::Commit).send_with(c).map_err(client_error);
+                // DEC-53: commit ends an open or aborted txn whether it succeeds or refuses.
+                *txn_prompt = TxnPrompt::None;
+                let ack = ack_of(&res?).map_err(client_error)?;
                 let lsns = ack.lsns.ok_or_else(|| {
                     CliError::Internal("TXN_COMMIT ACK carried no LSN range".into())
                 })?;
@@ -545,13 +668,17 @@ impl Session {
     pub fn rollback_txn(&mut self) -> Result<(), CliError> {
         match &mut self.backend {
             Backend::Embedded { kernel, .. } => Ok(kernel.rollback_txn(0)?),
-            Backend::Client { client, .. } => {
+            Backend::Client {
+                client, txn_prompt, ..
+            } => {
                 let c = client
                     .as_mut()
                     .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
-                let _ = Request::Txn(Txn::Rollback)
+                let res = Request::Txn(Txn::Rollback)
                     .send_with(c)
-                    .map_err(client_error)?;
+                    .map_err(client_error);
+                *txn_prompt = TxnPrompt::None;
+                let _ = res?;
                 Ok(())
             }
         }
@@ -1162,9 +1289,9 @@ impl Session {
                 // When `--since` is omitted, drain events committed since this
                 // session opened (matching embedded mode's process buffer).
                 let min_epoch = Some(since.unwrap_or(*opened_epoch).max(1));
-                // Discard any stale events queued ahead of this watch.
-                let _ = c.events();
-                let _ = c.notices();
+                // Preserve any events/notices belonging to active live watches.
+                let pre_events = c.events();
+                let pre_notices = c.notices();
                 let sub = c
                     .watch_sub(mask, min_epoch, subtree.map(|n| n.0))
                     .map_err(client_error)?;
@@ -1173,6 +1300,7 @@ impl Session {
                 // credit until WATCH_RESUMED clears it.
                 let _ = c.ping().map_err(client_error)?;
                 let mut collected = c.events();
+                let mut extra_notices = pre_notices;
                 loop {
                     let notices = c.notices();
                     let paused = notices.iter().any(|n| {
@@ -1185,6 +1313,11 @@ impl Session {
                             == Some(&notice_tags::WATCH_RESUMED.to_le_bytes()[..])
                             && n.get_u64(notice_tags::WATCH_ID) == Some(sub.watch_id)
                     });
+                    for n in notices {
+                        if n.get_u64(notice_tags::WATCH_ID) != Some(sub.watch_id) {
+                            extra_notices.push(n);
+                        }
+                    }
                     if !paused || resumed {
                         break;
                     }
@@ -1196,20 +1329,37 @@ impl Session {
                 collected.extend(c.events());
 
                 let mut rows = Vec::new();
-                for raw in &collected {
-                    let ev = decode_watch_event(raw).map_err(client_error)?;
-                    if ev.watch_id != sub.watch_id || ev.lsn > sub.current_epoch {
+                for raw in pre_events.into_iter().chain(collected) {
+                    let ev = decode_watch_event(&raw).map_err(client_error)?;
+                    if ev.watch_id != sub.watch_id {
+                        if self.watches.iter().any(|w| w.watch_id == ev.watch_id) {
+                            self.pending_events.push(LiveEvent {
+                                watch_id: ev.watch_id,
+                                lsn: ev.lsn,
+                                kind: wire_event_kind_name(ev.kind),
+                                node: ev.node,
+                                transition: ev.transition,
+                                enabled: ev.enabled,
+                            });
+                        }
                         continue;
                     }
-                    rows.push(WatchRow {
-                        lsn: ev.lsn,
-                        kind: wire_event_kind_name(ev.kind),
-                        node: ev.node,
-                        transition: ev.transition,
-                        enabled: ev.enabled,
-                    });
-                    if max.is_some_and(|m| rows.len() >= m) {
-                        break;
+                    if ev.lsn > sub.current_epoch {
+                        continue;
+                    }
+                    if max.is_none_or(|m| rows.len() < m) {
+                        rows.push(WatchRow {
+                            lsn: ev.lsn,
+                            kind: wire_event_kind_name(ev.kind),
+                            node: ev.node,
+                            transition: ev.transition,
+                            enabled: ev.enabled,
+                        });
+                    }
+                }
+                for n in extra_notices {
+                    if let Some(notice) = decode_notice(&n) {
+                        self.pending_notices.push(notice);
                     }
                 }
                 Ok(WatchDrain {
@@ -1219,6 +1369,209 @@ impl Session {
                 })
             }
         }
+    }
+
+    /// Subscribe to a live watch inside an interactive shell (SPEC-02 §9; T-519).
+    pub fn watch_sub(
+        &mut self,
+        since: Option<u64>,
+        kinds: &[EventKind],
+        include_timer: bool,
+        subtree: Option<NodeId>,
+    ) -> Result<(u64, u64), CliError> {
+        match &mut self.backend {
+            Backend::Embedded { kernel, .. } => {
+                self.next_local_watch_id += 1;
+                let watch_id = self.next_local_watch_id;
+                let current_epoch = kernel.last_lsn();
+                let mut cursor_lsn = since.unwrap_or(current_epoch);
+                if let Some(start) = since {
+                    let backlog = kernel.watch_events_since(start, usize::MAX);
+                    for e in &backlog {
+                        if e.lsn <= start {
+                            continue;
+                        }
+                        if !kinds.is_empty() && !kinds.contains(&e.event.kind) {
+                            continue;
+                        }
+                        if subtree.is_some_and(|root| !kernel.in_subtree(e.event.node, root)) {
+                            continue;
+                        }
+                        self.pending_events.push(LiveEvent {
+                            watch_id,
+                            lsn: e.lsn,
+                            kind: event_kind_name(e.event.kind),
+                            node: e.event.node.0,
+                            transition: e.event.transition.as_ref().map(|t| t.as_str().to_string()),
+                            enabled: e.event.enabled,
+                        });
+                    }
+                    cursor_lsn = current_epoch.max(start);
+                }
+                self.watches.push(LiveWatch {
+                    watch_id,
+                    kinds: kinds.to_vec(),
+                    include_timer,
+                    subtree: subtree.map(|n| n.0),
+                    cursor_lsn,
+                });
+                Ok((watch_id, current_epoch))
+            }
+            Backend::Client { client, .. } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                let mut mask = 0u64;
+                for k in kinds {
+                    mask |= 1u64 << (*k as u64);
+                }
+                if include_timer {
+                    mask |= 1u64 << (WireEventKind::Timer as u64);
+                }
+                let sub = c
+                    .watch_sub(mask, since, subtree.map(|n| n.0))
+                    .map_err(client_error)?;
+                self.watches.push(LiveWatch {
+                    watch_id: sub.watch_id,
+                    kinds: kinds.to_vec(),
+                    include_timer,
+                    subtree: subtree.map(|n| n.0),
+                    cursor_lsn: sub.current_epoch,
+                });
+                self.collect_client_live()?;
+                Ok((sub.watch_id, sub.current_epoch))
+            }
+        }
+    }
+
+    /// Unsubscribe from a live watch (SPEC-02 §9; T-519).
+    pub fn watch_unsub(&mut self, watch_id: u64) -> Result<(), CliError> {
+        match &mut self.backend {
+            Backend::Embedded { .. } => {
+                let before = self.watches.len();
+                self.watches.retain(|w| w.watch_id != watch_id);
+                if self.watches.len() == before {
+                    return Err(CliError::Refused(lattice_tx::KernelError::new(
+                        lattice_tx::codes::NOT_FOUND,
+                        format!("unknown watch {watch_id}"),
+                        "list active subscriptions with `watch list` or `.watches`",
+                    )));
+                }
+                Ok(())
+            }
+            Backend::Client { client, .. } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                c.watch_unsub(watch_id).map_err(client_error)?;
+                self.collect_client_live()?;
+                self.watches.retain(|w| w.watch_id != watch_id);
+                Ok(())
+            }
+        }
+    }
+
+    /// Active live watch subscriptions in this session.
+    pub fn active_watches(&self) -> &[LiveWatch] {
+        &self.watches
+    }
+
+    /// Poll for server-pushed events, notices, and keepalive PINGs (client
+    /// mode) or newly emitted kernel events (embedded mode).
+    pub fn poll_live(
+        &mut self,
+        within: std::time::Duration,
+    ) -> Result<(Vec<LiveEvent>, Vec<LiveNotice>), CliError> {
+        if let Backend::Client { client, .. } = &mut self.backend {
+            let c = client
+                .as_mut()
+                .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+            let _ = c.poll(within).map_err(client_error)?;
+        }
+        self.drain_live()
+    }
+
+    /// Collect any live events/notices already buffered (after a command or a poll).
+    pub fn drain_live(&mut self) -> Result<(Vec<LiveEvent>, Vec<LiveNotice>), CliError> {
+        match &mut self.backend {
+            Backend::Embedded { kernel, .. } => {
+                let last_lsn = kernel.last_lsn();
+                for sub in &mut self.watches {
+                    let events = kernel.watch_events_since(sub.cursor_lsn, usize::MAX);
+                    for e in &events {
+                        if e.lsn <= sub.cursor_lsn {
+                            continue;
+                        }
+                        if !sub.kinds.is_empty() && !sub.kinds.contains(&e.event.kind) {
+                            continue;
+                        }
+                        if sub
+                            .subtree
+                            .is_some_and(|root| !kernel.in_subtree(e.event.node, NodeId(root)))
+                        {
+                            continue;
+                        }
+                        self.pending_events.push(LiveEvent {
+                            watch_id: sub.watch_id,
+                            lsn: e.lsn,
+                            kind: event_kind_name(e.event.kind),
+                            node: e.event.node.0,
+                            transition: e.event.transition.as_ref().map(|t| t.as_str().to_string()),
+                            enabled: e.event.enabled,
+                        });
+                    }
+                    if last_lsn > sub.cursor_lsn {
+                        sub.cursor_lsn = last_lsn;
+                    }
+                }
+                Ok((
+                    std::mem::take(&mut self.pending_events),
+                    std::mem::take(&mut self.pending_notices),
+                ))
+            }
+            Backend::Client { .. } => {
+                self.collect_client_live()?;
+                Ok((
+                    std::mem::take(&mut self.pending_events),
+                    std::mem::take(&mut self.pending_notices),
+                ))
+            }
+        }
+    }
+
+    fn collect_client_live(&mut self) -> Result<(), CliError> {
+        let Backend::Client { client, .. } = &mut self.backend else {
+            return Ok(());
+        };
+        let c = client
+            .as_mut()
+            .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+        let raw_events = c.events();
+        let raw_notices = c.notices();
+        let mut paused = false;
+        for raw in raw_events {
+            let ev = decode_watch_event(&raw).map_err(client_error)?;
+            self.pending_events.push(LiveEvent {
+                watch_id: ev.watch_id,
+                lsn: ev.lsn,
+                kind: wire_event_kind_name(ev.kind),
+                node: ev.node,
+                transition: ev.transition,
+                enabled: ev.enabled,
+            });
+        }
+        for n in raw_notices {
+            if let Some(notice) = decode_notice(&n) {
+                if notice.kind == "watch_paused" {
+                    paused = true;
+                }
+                self.pending_notices.push(notice);
+            }
+        }
+        if paused {
+            c.renew().map_err(client_error)?;
+        }
+        Ok(())
     }
 
     /// The next `k` of a node's vector: one past its greatest, `0` when it
@@ -1278,6 +1631,16 @@ fn wire_event_kind_name(kind: WireEventKind) -> &'static str {
         WireEventKind::Enabled => "enabled",
         WireEventKind::Timer => "timer",
     }
+}
+
+fn decode_notice(n: &lattice_wire::tlv::TlvMap) -> Option<LiveNotice> {
+    let watch_id = n.get_u64(notice_tags::WATCH_ID)?;
+    let kind = match n.get(notice_tags::NOTICE) {
+        Some(b) if b == notice_tags::WATCH_PAUSED.to_le_bytes() => "watch_paused",
+        Some(b) if b == notice_tags::WATCH_RESUMED.to_le_bytes() => "watch_resumed",
+        _ => return None,
+    };
+    Some(LiveNotice { watch_id, kind })
 }
 
 /// A key outside the grammar is a malformed argument.

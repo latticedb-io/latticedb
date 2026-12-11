@@ -22,6 +22,7 @@ latticedb-cli — drives a LatticeDB database in library mode (SPEC-02 §12.16)
 USAGE:
     latticedb-cli [GLOBAL] <command> [flags] [args]        one command, one process
     latticedb-cli [GLOBAL] script <file> | script -        many commands, one session
+    latticedb-cli [GLOBAL] shell                           interactive session
 
 DATABASES (ARCHITECTURE §4)          SUBJECTS (SPEC-02 §12.15)
     database create <key>                 user create <name> [--password-stdin]
@@ -59,9 +60,11 @@ SCHEMA (SPEC-01 §16–§17)           OPS
                                             verify
     schema dump
 
-SCRIPT ONLY (one process = one session)
+SCRIPT / SHELL (one process = one session)
     txn begin | txn commit | txn rollback
     cursor open <flags> · cursor fetch <id> [--rows n] [--bytes n] · cursor close <id>
+    watch sub [--since lsn] [--kinds …] [--subtree id] · watch unsub <id> · watch list   (shell)
+    .help · .format [text|json] · .watches · .quit | .exit                                (shell)
 
 GLOBAL:
     --dir <dir>         the Host's data directory, instead of the one the configuration
@@ -411,6 +414,7 @@ fn dispatch(argv: &[String], sink: &mut dyn std::io::Write) -> Result<(), CliErr
         "audit" => crate::audit::run(rest, &mut stream),
         "user" => crate::user::run(&global, rest, &mut stream),
         "script" => crate::script::run(&global, rest, &mut stream, sink),
+        "shell" => crate::shell::run(&global, rest, &mut stream, sink),
         "verify" => {
             Args::parse(rest, &[], &[]).map_err(|e| CliError::Usage(e.to_string()))?;
             crate::ops::verify(&global, &mut stream)
@@ -504,6 +508,7 @@ fn client_mode(
     let mut stream = Out::new(format);
     let result = match verb.as_str() {
         "script" => crate::script::run_client(&target, rest, &mut stream, sink),
+        "shell" => crate::shell::run_client(&target, rest, &mut stream, sink),
         "database" => {
             if rest.first().is_some_and(|sub| {
                 matches!(sub.as_str(), "export" | "import" | "rebuild-from-snapshot")
@@ -545,7 +550,7 @@ fn local_only(verb: &str) -> Option<&'static str> {
 /// `database …` over the wire: the operator block's lifecycle frames
 /// (SPEC-02 §12.54, §12.56 — DEC-44, DEC-54); the file-only subcommands
 /// refuse by name.
-fn database_client(
+pub(crate) fn database_client(
     client: &mut lattice_client::Session<lattice_client::Stream>,
     words: &[String],
     o: &mut Out,

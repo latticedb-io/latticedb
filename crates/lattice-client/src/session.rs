@@ -3,7 +3,7 @@
 //! CANCEL.
 
 use crate::error::ClientError;
-use crate::frame::{read_frame, send_frame};
+use crate::frame::{read_frame, read_frame_if_ready, send_frame};
 use crate::handshake::refused;
 use crate::transport::Transport;
 use lattice_wire::control::tags as c;
@@ -380,6 +380,10 @@ impl<T: Transport> Session<T> {
     /// Read what arrives within `within` while nothing is asked: events and
     /// notices are kept, a PING is answered, a reply is held for the next
     /// `reply`. How many frames came is the answer — `0`: nothing arrived.
+    ///
+    /// A short `within` applies only while waiting for a frame to begin;
+    /// once a frame's first byte arrives, it gets the full session budget
+    /// (`read_frame_if_ready`, ED-97).
     pub fn poll(&mut self, within: Duration) -> Result<usize, ClientError> {
         let deadline = std::time::Instant::now() + within;
         let mut handled = 0;
@@ -388,27 +392,28 @@ impl<T: Transport> Session<T> {
             if left.is_zero() {
                 return Ok(handled);
             }
-            let saved = self.budget;
-            self.budget = left;
-            let taken = self.take();
-            self.budget = saved;
-            match taken {
-                Ok(None) => handled += 1,
-                Ok(Some(reply)) => {
+            let Some(frame) =
+                read_frame_if_ready(&mut self.transport, self.max_frame, left, self.budget)?
+            else {
+                return Ok(handled);
+            };
+            match self.handle_frame(frame)? {
+                None => handled += 1,
+                Some(reply) => {
                     self.pending.push_back(reply);
                     return Ok(handled);
                 }
-                // The short wait that ended is "nothing arrived".
-                Err(ClientError::Idle { .. }) => return Ok(handled),
-                Err(e) => return Err(e),
             }
         }
     }
 
-    /// One frame, handled if it is not a reply; `Ok(None)` when the short
-    /// budget ended.
+    /// One frame, handled if it is not a reply.
     fn take(&mut self) -> Result<Option<Frame>, ClientError> {
         let frame = read_frame(&mut self.transport, self.max_frame, self.budget)?;
+        self.handle_frame(frame)
+    }
+
+    fn handle_frame(&mut self, frame: Frame) -> Result<Option<Frame>, ClientError> {
         self.spent()?;
         match frame.frame_type {
             FrameType::Event => self.events.push(TlvMap::decode(&frame.payload)?),
