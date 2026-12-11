@@ -4,8 +4,9 @@
 //! AND by a grant — and a session without it is refused by name, the
 //! refusal journaled as a denied read's is. PARAMS says the product's
 //! version. The ACKs of ROW_APPEND and ACTION carry what the embedded tool
-//! prints. The database lifecycle's frames are the Host's, and are refused
-//! honestly until its arms exist.
+//! prints. The database lifecycle's frames are the Host's (§12.56, DEC-54):
+//! a listener started without a registry authorizes them first — the
+//! kernel's gate is every listener's — and then refuses them by name.
 
 #![allow(dead_code)] // the shared harness serves several test binaries
 
@@ -859,39 +860,107 @@ fn an_actions_ack_carries_where_it_came_from_what_it_spawned_and_what_it_cancell
     assert_eq!(state_of(&kernel, first), "done");
 }
 
-/// The database lifecycle's frames are the Host's (DEC-44). Until its arms
-/// exist they are refused by name — an ERROR that echoes the request's id —
-/// and nothing is journaled.
+/// The database lifecycle is the Host's (DEC-44, DEC-54). A listener
+/// started without a registry — `serve` in a process that carries none —
+/// authorizes the verb first, at the session's database, and then refuses
+/// it `INTERNAL`, naming the frame and what it lacks; an allow writes
+/// nothing. A session without `administer` is refused before that, by the
+/// kernel's gate; a request without its `key` is refused before either.
 #[test]
-fn the_database_lifecycle_frames_are_refused_honestly() {
+fn a_listener_without_a_registry_refuses_the_database_lifecycle_by_name() {
     let fx = database("operator-lifecycle");
     let handle = start(&fx, Tune::default(), uds_peer_engine(), false);
     let mut session = peer(&fx);
     let before = session.status().expect("STATUS").last_lsn;
-    for frame_type in [
-        FrameType::DatabaseList,
-        FrameType::DatabaseStatus,
-        FrameType::DatabaseCreate,
-        FrameType::DatabaseDrop,
+    for (verb, asked) in [
+        ("DATABASE_LIST", session.database_list().err()),
+        ("DATABASE_STATUS", session.database_status("db").err()),
+        ("DATABASE_CREATE", session.database_create("another").err()),
+        ("DATABASE_DROP", session.database_drop("db").err()),
     ] {
-        let id = session.send(frame_type, &mut TlvMap::new()).expect("sent");
-        let reply = session.reply_frame().expect("the reply");
-        assert_eq!(reply.frame_type, FrameType::Error, "{frame_type:?}");
-        let (code, hint, detail) = error_of(&reply);
-        assert_eq!(
-            decode(&reply).get_u64(REQUEST_ID),
-            Some(id),
-            "the id echoes"
+        let ClientError::Refused { code, hint, detail } = asked.expect(verb) else {
+            panic!("{verb} was not refused")
+        };
+        assert_eq!(code, codes::INTERNAL, "{verb}");
+        assert_eq!(hint, verb, "the refusal names its frame");
+        assert!(
+            detail.starts_with("this listener was started without a Host's registry"),
+            "{verb}: {detail}"
         );
-        assert_eq!(code, codes::INTERNAL);
-        assert_eq!(hint, "the database lifecycle");
-        assert_eq!(detail, "not served over the wire by this listener yet");
     }
     assert_eq!(
         session.status().expect("STATUS").last_lsn,
         before,
-        "nothing was journaled"
+        "an allow writes nothing, and nothing was created or dropped"
     );
+
+    // A request without the key its frame carries: refused before anything
+    // is authorized.
+    let id = session
+        .send(FrameType::DatabaseCreate, &mut TlvMap::new())
+        .expect("sent");
+    let reply = session.reply_frame().expect("the reply");
+    let (code, hint, detail) = error_of(&reply);
+    assert_eq!(
+        decode(&reply).get_u64(REQUEST_ID),
+        Some(id),
+        "the id echoes"
+    );
+    assert_eq!(code, codes::INVALID_KEY);
+    assert_eq!(hint, "DATABASE_CREATE");
+    assert_eq!(
+        detail,
+        "the request carries no `key`: it names the database"
+    );
+
+    // The kernel's gate is every listener's: a ceiling without `administer`
+    // is refused there first — journaled, as a denied read's.
     drop(session);
-    handle.shutdown().expect("the database back");
+    drop(handle.shutdown().expect("the database back"));
+    granted(&fx, &[("all_scopes", "bob")]);
+    let handle = start(
+        &fx,
+        Tune::default(),
+        engine_of(vec![a_rule("bob", &NO_ADMINISTER)], &[("bob", "pw")]),
+        false,
+    );
+    let mut bob = as_user(&fx, "bob", "pw");
+    for asked in [
+        bob.database_list().err(),
+        bob.database_status("db").err(),
+        bob.database_create("another").err(),
+        bob.database_drop("db").err(),
+    ] {
+        let ClientError::Refused { code, hint, detail } = asked.expect("refused") else {
+            panic!("not refused")
+        };
+        assert_eq!(code, codes::FORBIDDEN, "{hint} — {detail}");
+        assert!(
+            detail.contains("the session's ceiling does not hold it"),
+            "{detail}"
+        );
+    }
+    // The frame's own fault comes before any gate: a keyless request is
+    // `INVALID_KEY` for bob too — not a denial, and none is journaled.
+    let id = bob
+        .send(FrameType::DatabaseCreate, &mut TlvMap::new())
+        .expect("sent");
+    let reply = bob.reply_frame().expect("the reply");
+    let (code, hint, _) = error_of(&reply);
+    assert_eq!(decode(&reply).get_u64(REQUEST_ID), Some(id));
+    assert_eq!(
+        (code, hint.as_str()),
+        (codes::INVALID_KEY, "DATABASE_CREATE")
+    );
+    drop(bob);
+    let kernel = handle.shutdown().expect("the database back");
+    let denies = journal_units(&fx.dir)
+        .into_iter()
+        .filter(|unit| matches!(unit.first(), Some(RecordData::Authz { allow: false, .. })))
+        .count();
+    assert_eq!(
+        denies, 4,
+        "one denial per verb, journaled before any registry"
+    );
+    kernel.close().expect("close");
 }

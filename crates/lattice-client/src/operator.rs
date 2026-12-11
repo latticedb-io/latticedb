@@ -1,7 +1,8 @@
-//! The operator block (SPEC-02 §12.54, DEC-44): what a client asks of its
-//! database's standing and maintenance, typed — STATUS, CHECKPOINT, REINDEX
-//! and ADVANCE_TIME. The database lifecycle's four frames are the Host's
-//! and are not asked from here yet (TASKS.md T-515).
+//! The operator block (SPEC-02 §12.54, DEC-44; §12.56, DEC-54): what a
+//! client asks of its database's standing and maintenance, typed — STATUS,
+//! CHECKPOINT, REINDEX and ADVANCE_TIME — and of the Host's registry, the
+//! database lifecycle: DATABASE_LIST, DATABASE_STATUS, DATABASE_CREATE and
+//! DATABASE_DROP, each `administer` at the session's database.
 //!
 //! The block came by a minor version: a client sends an operator frame only
 //! to a host whose PARAMS say that minor or later — refused here, before a
@@ -10,9 +11,12 @@
 use crate::error::ClientError;
 use crate::session::Session;
 use crate::transport::Transport;
-use lattice_wire::frame::FrameType;
+use lattice_wire::control::operator_tags as op;
+use lattice_wire::frame::{Frame, FrameType};
 use lattice_wire::operator;
-use lattice_wire::operator::{Advanced, Checkpoint, Reindexed, Standing};
+use lattice_wire::operator::{
+    Advanced, Checkpoint, Created, DatabaseStatus, Dropped, Listed, Reindexed, Standing,
+};
 use lattice_wire::tlv::TlvMap;
 
 /// An operator's verb that is no command.
@@ -149,15 +153,99 @@ pub fn advance_time<T: Transport>(
         })
 }
 
+/// The request of the frames that name a database: its key (DEC-44).
+fn keyed(key: &str) -> TlvMap {
+    let mut map = TlvMap::new();
+    map.put_str(op::KEY, key);
+    map
+}
+
+/// An operator's reply is an ACK; anything else is not read as one.
+fn acknowledged(reply: &Frame, wanted: &'static str) -> Result<(), ClientError> {
+    if reply.frame_type != FrameType::Ack {
+        return Err(ClientError::Unexpected {
+            wanted,
+            got: format!("{:?}", reply.frame_type),
+        });
+    }
+    Ok(())
+}
+
+/// A reply that names another database than the one asked is not the
+/// answer to the request.
+fn of_the_database(named: &str, asked: &str, verb: &'static str) -> Result<(), ClientError> {
+    if named == asked {
+        return Ok(());
+    }
+    Err(ClientError::Unexpected {
+        wanted: verb,
+        got: format!("an ACK that names database `{named}`"),
+    })
+}
+
+/// The registry as the Host holds it (DATABASE_LIST): every database in key
+/// order — its key, id, path relative to the Host directory, and whether it
+/// is present. `administer` at the session's database; a refusal is the
+/// error, its code kept.
+pub fn database_list<T: Transport>(session: &mut Session<T>) -> Result<Vec<Listed>, ClientError> {
+    need_minor(session, "DATABASE_LIST")?;
+    let reply = session.request(FrameType::DatabaseList, TlvMap::new())?;
+    acknowledged(&reply, "DATABASE_LIST's ACK")?;
+    Ok(operator::decode_databases(&reply.payload)?)
+}
+
+/// One database as the registry holds it (DATABASE_STATUS): present, and
+/// what its last checkpoint's MANIFEST says of it — or registered and
+/// absent. `administer`; an unknown key is `NOT_FOUND`.
+pub fn database_status<T: Transport>(
+    session: &mut Session<T>,
+    key: &str,
+) -> Result<DatabaseStatus, ClientError> {
+    need_minor(session, "DATABASE_STATUS")?;
+    let reply = session.request(FrameType::DatabaseStatus, keyed(key))?;
+    acknowledged(&reply, "DATABASE_STATUS's ACK")?;
+    let status = operator::decode_database_status(&reply.payload)?;
+    of_the_database(&status.key, key, "DATABASE_STATUS's ACK")?;
+    Ok(status)
+}
+
+/// Make a database (DATABASE_CREATE), born owned by the session's subject:
+/// a role holding every scope, granted to it on the whole database — so the
+/// creator uses what they created. The Host serves it at once. `administer`.
+pub fn database_create<T: Transport>(
+    session: &mut Session<T>,
+    key: &str,
+) -> Result<Created, ClientError> {
+    need_minor(session, "DATABASE_CREATE")?;
+    let reply = session.request(FrameType::DatabaseCreate, keyed(key))?;
+    acknowledged(&reply, "DATABASE_CREATE's ACK")?;
+    let created = operator::decode_created(&reply.payload)?;
+    of_the_database(&created.key, key, "DATABASE_CREATE's ACK")?;
+    Ok(created)
+}
+
+/// Remove a database (DATABASE_DROP). Not under a session: a database with
+/// one open on it — the asking session's own, always — is `IN_USE`.
+/// `administer`.
+pub fn database_drop<T: Transport>(
+    session: &mut Session<T>,
+    key: &str,
+) -> Result<Dropped, ClientError> {
+    need_minor(session, "DATABASE_DROP")?;
+    let reply = session.request(FrameType::DatabaseDrop, keyed(key))?;
+    acknowledged(&reply, "DATABASE_DROP's ACK")?;
+    let dropped = operator::decode_dropped(&reply.payload)?;
+    of_the_database(&dropped.key, key, "DATABASE_DROP's ACK")?;
+    Ok(dropped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::handshake::Params;
     use crate::transport::scripted::Scripted;
     use lattice_wire::commands::codes;
-    use lattice_wire::control::operator_tags as op;
     use lattice_wire::control::tags as c;
-    use lattice_wire::frame::Frame;
     use std::time::Duration;
 
     const BUDGET: Duration = Duration::from_secs(5);
@@ -222,6 +310,10 @@ mod tests {
                     .send_with(&mut session)
                     .err(),
             ),
+            ("DATABASE_LIST", database_list(&mut session).err()),
+            ("DATABASE_STATUS", database_status(&mut session, "pm").err()),
+            ("DATABASE_CREATE", database_create(&mut session, "pm").err()),
+            ("DATABASE_DROP", database_drop(&mut session, "pm").err()),
         ] {
             match refused {
                 Some(ClientError::Minor {
@@ -237,7 +329,16 @@ mod tests {
         }
         assert_eq!(
             said,
-            vec!["STATUS", "CHECKPOINT", "REINDEX", "ADVANCE_TIME"]
+            vec![
+                "STATUS",
+                "CHECKPOINT",
+                "REINDEX",
+                "ADVANCE_TIME",
+                "DATABASE_LIST",
+                "DATABASE_STATUS",
+                "DATABASE_CREATE",
+                "DATABASE_DROP",
+            ]
         );
         assert!(
             session.transport().sent.is_empty(),
@@ -286,7 +387,7 @@ mod tests {
         let mut session = answering(
             &crate::handshake::own_params(),
             ack(|t| {
-                t.put_u64(op::DATABASE_ID, 1);
+                t.put(op::DATABASE_ID, 1u32.to_le_bytes().to_vec());
             }),
         );
         match status(&mut session) {
@@ -359,5 +460,144 @@ mod tests {
         assert_eq!(sent[0].frame_type, FrameType::AdvanceTime);
         let payload = TlvMap::decode(&sent[0].payload).expect("TLV");
         assert_eq!(payload.get_u64(op::TO_US), Some(9_000));
+    }
+
+    /// What the session sent: the frame's type, and the key it carried.
+    fn asked(session: &mut Session<Scripted>) -> (FrameType, Option<String>) {
+        let sent = session.transport().sent.clone();
+        assert_eq!(sent.len(), 1, "one request for one call");
+        let map = TlvMap::decode(&sent[0].payload).expect("TLV");
+        (sent[0].frame_type, map.get_str(op::KEY).map(str::to_string))
+    }
+
+    /// The database lifecycle is asked as the registry says and read as the
+    /// Host answers: each request is its frame, with the key where one is
+    /// carried; each reply is typed, as it was written; one that names
+    /// another database is not the answer; the Host's refusal keeps its code.
+    #[test]
+    fn the_database_lifecycle_is_asked_and_read_as_the_host_answers() {
+        let params = crate::handshake::own_params();
+        let listed = vec![
+            Listed {
+                key: "ops".into(),
+                database_id: 2,
+                path: "ops".into(),
+                present: true,
+            },
+            Listed {
+                key: "pm".into(),
+                database_id: 1,
+                path: "pm".into(),
+                present: false,
+            },
+        ];
+        let mut session = answering(&params, ack(|t| operator::put_databases(t, &listed)));
+        assert_eq!(database_list(&mut session).expect("DATABASE_LIST"), listed);
+        assert_eq!(asked(&mut session), (FrameType::DatabaseList, None));
+
+        let status = DatabaseStatus {
+            key: "pm".into(),
+            database_id: 1,
+            path: "pm".into(),
+            manifest: Some(operator::ManifestStanding {
+                generation: 4,
+                snapshot_id: 3,
+                schema_epoch: 2,
+                journal_offset: 8_192,
+                parts: 6,
+            }),
+        };
+        let mut session = answering(&params, ack(|t| operator::put_database_status(t, &status)));
+        assert_eq!(
+            database_status(&mut session, "pm").expect("DATABASE_STATUS"),
+            status
+        );
+        assert_eq!(
+            asked(&mut session),
+            (FrameType::DatabaseStatus, Some("pm".into()))
+        );
+
+        let created = Created {
+            key: "ops".into(),
+            database_id: 2,
+            path: "ops".into(),
+        };
+        let mut session = answering(&params, ack(|t| operator::put_created(t, &created)));
+        assert_eq!(
+            database_create(&mut session, "ops").expect("DATABASE_CREATE"),
+            created
+        );
+        assert_eq!(
+            asked(&mut session),
+            (FrameType::DatabaseCreate, Some("ops".into()))
+        );
+
+        let dropped = Dropped {
+            key: "ops".into(),
+            database_id: 2,
+        };
+        let mut session = answering(&params, ack(|t| operator::put_dropped(t, &dropped)));
+        assert_eq!(
+            database_drop(&mut session, "ops").expect("DATABASE_DROP"),
+            dropped
+        );
+        assert_eq!(
+            asked(&mut session),
+            (FrameType::DatabaseDrop, Some("ops".into()))
+        );
+
+        // A reply that names another database is not the answer.
+        let mut session = answering(&params, ack(|t| operator::put_created(t, &created)));
+        match database_create(&mut session, "pm") {
+            Err(ClientError::Unexpected { wanted, got }) => {
+                assert_eq!(wanted, "DATABASE_CREATE's ACK");
+                assert_eq!(got, "an ACK that names database `ops`");
+            }
+            other => panic!("{other:?}"),
+        }
+        // The server's refusal is the error — never an empty registry read
+        // off an ERROR frame.
+        let mut error = TlvMap::new();
+        error.put_u64(c::REQUEST_ID, 1);
+        error.put(c::ERROR_CODE, codes::INTERNAL.to_le_bytes().to_vec());
+        let mut session = answering(&params, Frame::new(FrameType::Error, error.encode()));
+        assert!(matches!(
+            database_list(&mut session),
+            Err(ClientError::Refused { .. })
+        ));
+        // Anything else is not the ACK: named, not decoded.
+        let mut pong = TlvMap::new();
+        pong.put_u64(c::REQUEST_ID, 1);
+        let mut session = answering(&params, Frame::new(FrameType::Pong, pong.encode()));
+        match database_list(&mut session) {
+            Err(ClientError::Unexpected { wanted, got }) => {
+                assert_eq!((wanted, got.as_str()), ("DATABASE_LIST's ACK", "Pong"));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // The Host's refusal is the error, its code kept: a database is not
+        // dropped from under the session that asked.
+        let mut error = TlvMap::new();
+        error.put_u64(c::REQUEST_ID, 1);
+        error.put(c::ERROR_CODE, codes::IN_USE.to_le_bytes().to_vec());
+        let detail = "database `pm` has 1 session open on it — this session among them: a session \
+                      cannot drop the database it is connected to; close the other sessions and \
+                      drop it from a session on another database";
+        error.put_str(c::ERROR_DETAIL, detail);
+        let mut session = answering(&params, Frame::new(FrameType::Error, error.encode()));
+        match database_drop(&mut session, "pm") {
+            Err(ClientError::Refused {
+                code,
+                hint,
+                detail: said,
+            }) => {
+                assert_eq!(
+                    (code, hint.as_str(), said.as_str()),
+                    (codes::IN_USE, "", detail)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

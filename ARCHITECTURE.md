@@ -187,6 +187,19 @@ directory first and registers it second, so a crash can leave an unregistered di
 (garbage, visible to the operator) but never a registered database that does not exist;
 `DROP DATABASE` unregisters first and removes the directory second.
 
+**Over the wire, and live (SPEC-02 §12.54, §12.56 — DEC-44, DEC-54).** A session holding
+`administer` at its database reads the registry (`DATABASE_LIST`, `DATABASE_STATUS`) and
+changes it (`DATABASE_CREATE`, `DATABASE_DROP`); the embedded tool's `database` verbs are
+the law for every refusal. A database created while the Host runs is served at once — a
+kernel thread and a clock loop join the running listener — and is **born owned**: the
+Host, as the trusted host, grants the role `owner` (every scope) to the creating
+session's subject before the database is registered, as `init` does for its first
+database. A database the Host serves is not dropped under a session: `DROP` closes the
+Host's own kernel first (the Host is the writer, and steps aside) and refuses `IN_USE`
+while a connected session holds the database. A database the *embedded tool* registers
+under a serving Host is not served until a restart — the registry reload trigger is
+BACKLOG ED-52's remainder.
+
 **The Host's three roots (SPEC-02 §12.49, DEC-49; `docs/INSTALLATION.md`).** A Host is
 not one directory: its **configuration** (`config.toml` — a profile as a file, naming its
 data directory, `policies.toml`, `identity.toml`), its **data** (the registry above,
@@ -335,6 +348,17 @@ journal facts; re-derivable at replay; wall-clock never enters predicates.
   DB process itself terminates the connection) and by the layering law (P12: gateways
   are protocol clients; there is no second path into the core). Pool sizes and budgets
   are SPEC-02 §10 config parameters, sized by profiles/autodetect.
+- **A database joins a running listener, and leaves it (SPEC-02 §12.56):** the served
+  databases are one shared map behind the listener's live part (`Live`). A create hands
+  it an open kernel — a thread and a bounded queue of its own start; a drop asks the
+  kernel thread to *retire* its database: refused while a connected session holds it,
+  otherwise the thread closes the kernel itself (the writer lock goes with it) and
+  reports; at a stop every thread reports exactly once, so the accounting is the threads'.
+  The check for sessions and the end are one step on the kernel thread. A connection that
+  picked a database just before it left is refused by name (`NOT_FOUND`).
+- **The Host clock waits:** a tick on a database that is away — being dropped, or its
+  thread gone — is `Away`, not a fault: the loop lives on until the Host stops it, so a
+  refused drop finds it running.
 - **Correctness:** validation node-local (sequencing-time) + confluent derivations ⇒
   any interleave converges to the journal's own replay. Property-tested: (a) replay
   identity, (b) permutation-convergence of derivations.
@@ -431,6 +455,8 @@ development. Consumers filter on `event`, never on message text.
 | `security` | **audit channel** | `security.auth_failed`, `security.auth_succeeded`, `security.cooldown_active`, `security.cancel_foreign_secret`, `security.subject_created`, `security.subject_password_changed`, `security.subject_dropped` (SPEC-02 §12.15) |
 | `slow` | above `observability.slow_cursor_trace_ms` | `slow.cursor_fetch` |
 | `admin` | control-plane actions (T-401) | `admin.reload_config`, `admin.compact` |
+| `host` | the Host process and its listener (T-319, T-515) | `host.config` (which configuration, which data), `host.operator_refused` (an operator verb the kernel's gate refused), `host.database_refused` (the Host's own refusal of a lifecycle verb, past that gate), `host.database_created`, `host.database_dropped` (over the wire, under the subject that asked), `host.database_unserved` (a registered database the Host does not serve — restart it), `host.accept_failed`, `host.acceptor_not_woken`, `host.admin_without_rule` |
+| `clock` | the Host clock (SPEC-03 §9.12) | `clock.deadlines_fired`, `clock.re_anchored` (an operator's `ADVANCE_TIME` was ahead — ED-91), `clock.waiting` (the database is away), `clock.stopped` |
 
 **Laws.**
 - The `security` channel has a level floor of `info`: a lower global level never silences

@@ -6,6 +6,11 @@
 //! [`RunningHost::stop`] — ends it all cleanly: the clocks stop, the
 //! listener shuts down, every kernel is closed.
 //!
+//! The database lifecycle over the wire is this process's (SPEC-02 §12.54,
+//! §12.56 — DEC-44, DEC-54): the listener is started with the registry as
+//! its [`Lifecycle`], and a database created while the Host runs is served
+//! at once — its kernel thread, and a clock loop with it.
+//!
 //! The configuration is found by the search order (SPEC-02 §12.49 — DEC-49;
 //! `crate::locate`): a flag, `LATTICEDB_CONFIG`, `/etc/latticedb/config.toml`,
 //! the user's `config.toml`. It names the data directory (`host.data_dir`);
@@ -16,21 +21,25 @@
 
 use crate::clock::JournalClock;
 use crate::config::{ConfigError, HostConfig, IdentityMap};
-use crate::host::Host;
+use crate::host::{Host, HostError};
 use crate::kernel_options::{kernel_options, monotonic_clock};
 use crate::layout;
 use crate::locate::{self, Located};
 use crate::serve::{
-    AdminListen, ServeError, ServeHandle, ServeOptions, Served, os_session_secret, serve_many,
+    AdminListen, Lifecycle, Live, Refusal, Retired, ServeError, ServeHandle, ServeOptions, Served,
+    os_session_secret, serve_many,
 };
 use crate::tls::TlsMaterial;
-use lattice_tx::Reply;
+use lattice_storage::manifest;
+use lattice_tx::{KernelOptions, Reply};
 use lattice_wire::auth::{AuthEngine, PolicyTable};
+use lattice_wire::operator;
 use lattice_wire::secrets::SecretsFile;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -165,17 +174,17 @@ pub fn parse_args(args: &[String]) -> Result<ServeCommand, HostServeError> {
 /// A Host that is serving.
 pub struct RunningHost {
     handle: Arc<ServeHandle>,
-    databases: Vec<String>,
-    clocks: Vec<JoinHandle<()>>,
-    stop: Arc<AtomicBool>,
+    /// One clock loop per served database (SPEC-03 §9.12), by key.
+    clocks: Arc<Clocks>,
     /// The pid file beside the socket, removed at a clean stop.
     pid_file: PathBuf,
 }
 
 impl RunningHost {
-    /// The databases served, by key.
-    pub fn databases(&self) -> &[String] {
-        &self.databases
+    /// The databases served, by key — as they stand: a database created
+    /// while the Host runs is among them (SPEC-02 §12.56).
+    pub fn databases(&self) -> Vec<String> {
+        self.handle.keys()
     }
 
     /// The data plane's UDS socket.
@@ -188,6 +197,13 @@ impl RunningHost {
         self.handle.admin_address()
     }
 
+    /// How many clock loops run — one per database the Host serves: one
+    /// starts with a database created while the Host runs, and ends with one
+    /// it drops (SPEC-02 §12.56).
+    pub fn clock_loops(&self) -> usize {
+        self.clocks.running()
+    }
+
     /// The listener, for the clock and the tests.
     pub fn handle(&self) -> &ServeHandle {
         &self.handle
@@ -196,12 +212,7 @@ impl RunningHost {
     /// Stop the Host: the clock loops end, the listener shuts down (every
     /// kernel thread rolls back its open txns), and every kernel is closed.
     pub fn stop(self) -> Result<(), HostServeError> {
-        self.stop.store(true, Ordering::SeqCst);
-        for clock in self.clocks {
-            clock
-                .join()
-                .map_err(|_| HostServeError::Host("a clock loop panicked".into()))?;
-        }
+        self.clocks.stop_all()?;
         let handle = Arc::try_unwrap(self.handle)
             .map_err(|_| HostServeError::Host("the listener's handle is still held".into()))?;
         for (key, kernel) in handle.shutdown_all()? {
@@ -307,6 +318,7 @@ pub fn start(command: &ServeCommand) -> Result<RunningHost, HostServeError> {
     }
 
     let options = kernel_options(config, monotonic_clock());
+    let tick_ms = config.engine.timer_wheel_tick_ms;
     let mut served = Vec::new();
     let mut origins = Vec::new();
     for key in &keys {
@@ -359,10 +371,20 @@ pub fn start(command: &ServeCommand) -> Result<RunningHost, HostServeError> {
             tls,
         })
     };
+    // The database lifecycle is the Host's (SPEC-02 §12.54, §12.56): the
+    // listener is started with the registry, and serves what it creates.
+    let clocks = Arc::new(Clocks::default());
+    let registry = Arc::new(Registry {
+        dir: host_dir.to_path_buf(),
+        options: options.clone(),
+        tick_ms,
+        clocks: Arc::clone(&clocks),
+    });
     let handle = Arc::new(serve_many(
         served,
         engine,
         ServeOptions {
+            lifecycle: Some(registry),
             uds_path,
             tcp,
             database: String::new(),
@@ -392,28 +414,22 @@ pub fn start(command: &ServeCommand) -> Result<RunningHost, HostServeError> {
 
     // One clock loop per database: journal time follows the monotonic clock
     // on the timer wheel's tick (SPEC-03 §9.12).
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut clocks = Vec::new();
     for (key, logical_us) in origins {
-        let handle = Arc::clone(&handle);
-        let stop = Arc::clone(&stop);
-        let clock = JournalClock::new(logical_us, config.engine.timer_wheel_tick_ms)
-            .map_err(|e| HostServeError::Config(format!("engine.timer_wheel_tick_ms: {e}")))?;
-        clocks.push(
-            std::thread::Builder::new()
-                .name(format!("latticedb-clock-{key}"))
-                .spawn(move || clock_loop(handle, key, clock, stop))
-                .map_err(|e| HostServeError::Host(format!("the clock loop: {e}")))?,
-        );
+        if let Err(e) = clocks.start(handle.live(), &key, logical_us, tick_ms) {
+            // A Host that cannot tick stops what it started.
+            if let Ok(handle) = Arc::try_unwrap(handle) {
+                let _ = clocks.stop_all();
+                let _ = handle.shutdown_all();
+            }
+            return Err(e);
+        }
     }
     // The pid file beside the socket: what a service manager reads.
     std::fs::write(&pid_file, format!("{}\n", std::process::id()))
         .map_err(|e| HostServeError::Config(format!("{}: {e}", pid_file.display())))?;
     Ok(RunningHost {
         handle,
-        databases: keys,
         clocks,
-        stop,
         pid_file,
     })
 }
@@ -477,20 +493,290 @@ pub fn load_tls_material(
     Ok(material)
 }
 
+/// The Host's clock loops, one per served database (SPEC-03 §9.12), by
+/// key: one starts with a database the Host comes to serve and ends with one
+/// it stops serving — a database created or dropped while the Host runs
+/// (SPEC-02 §12.56).
+/// One clock loop: its flag and its thread.
+type ClockLoop = (Arc<AtomicBool>, JoinHandle<()>);
+
+#[derive(Default)]
+struct Clocks {
+    loops: Mutex<BTreeMap<String, ClockLoop>>,
+}
+
+impl Clocks {
+    /// Start the clock loop of `key`, from the journal time the database
+    /// stands at.
+    fn start(
+        &self,
+        live: &Arc<Live>,
+        key: &str,
+        logical_us: u64,
+        tick_ms: u64,
+    ) -> Result<(), HostServeError> {
+        self.stop(key);
+        let clock = JournalClock::new(logical_us, tick_ms)
+            .map_err(|e| HostServeError::Config(format!("engine.timer_wheel_tick_ms: {e}")))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::Builder::new()
+            .name(format!("latticedb-clock-{key}"))
+            .spawn({
+                let live = Arc::clone(live);
+                let stop = Arc::clone(&stop);
+                let key = key.to_string();
+                move || clock_loop(live, key, clock, stop)
+            })
+            .map_err(|e| HostServeError::Host(format!("the clock loop: {e}")))?;
+        locked(&self.loops).insert(key.to_string(), (stop, thread));
+        Ok(())
+    }
+
+    /// How many loops run.
+    fn running(&self) -> usize {
+        locked(&self.loops).len()
+    }
+
+    /// End the clock loop of `key`, and wait for its last look.
+    fn stop(&self, key: &str) {
+        let Some((stop, thread)) = locked(&self.loops).remove(key) else {
+            return;
+        };
+        stop.store(true, Ordering::SeqCst);
+        let _ = thread.join();
+    }
+
+    /// End them all — the Host stops — after every loop has seen its flag.
+    fn stop_all(&self) -> Result<(), HostServeError> {
+        let loops: Vec<ClockLoop> = std::mem::take(&mut *locked(&self.loops))
+            .into_values()
+            .collect();
+        for (stop, _) in &loops {
+            stop.store(true, Ordering::SeqCst);
+        }
+        for (_, thread) in loops {
+            thread
+                .join()
+                .map_err(|_| HostServeError::Host("a clock loop panicked".into()))?;
+        }
+        Ok(())
+    }
+}
+
+/// The Host's arms of the database lifecycle (SPEC-02 §12.54, §12.56 —
+/// DEC-44, DEC-54): the registry under the Host's data directory, the
+/// options a database is created with, and the clock loops. A database
+/// created while the Host runs is served at once; one dropped leaves the
+/// listener before its directory goes.
+struct Registry {
+    /// The Host's data directory, where `databases.toml` is.
+    dir: PathBuf,
+    options: KernelOptions,
+    tick_ms: u64,
+    clocks: Arc<Clocks>,
+}
+
+/// A poisoned lock: the data is recovered, the panic that poisoned it is a
+/// sibling thread's, already logged.
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Registry {
+    /// Serve `key` from now on: its kernel joins the listener, and a clock
+    /// loop advances its journal time from where the database stands.
+    fn serve(&self, live: &Arc<Live>, key: &str) -> Result<(), HostError> {
+        let host = Host::open(&self.dir)?;
+        let (kernel, _) = host.open_database(key, self.options.clone())?;
+        let origin = kernel.logical_us();
+        live.attach(key.into(), kernel)
+            .map_err(|e| HostError::Kernel {
+                key: key.into(),
+                reason: format!("the listener did not take it: {e}"),
+            })?;
+        self.clocks
+            .start(live, key, origin, self.tick_ms)
+            .map_err(|e| HostError::Kernel {
+                key: key.into(),
+                reason: format!("its clock loop did not start: {e}"),
+            })
+    }
+
+    /// A database that left the listener and is still registered: the Host
+    /// says so, loudly — nothing serves it until the Host restarts.
+    fn unserved(&self, key: &str, reason: impl std::fmt::Display) {
+        tracing::error!(
+            target: "latticedb::host",
+            event = "host.database_unserved",
+            database = %key,
+            reason = %reason,
+            "a registered database is not served: restart the Host to serve it again"
+        );
+    }
+}
+
+impl Lifecycle for Registry {
+    fn list(&self) -> Result<Vec<operator::Listed>, Refusal> {
+        let host = Host::open(&self.dir)?;
+        Ok(host
+            .list()
+            .into_iter()
+            .map(|database| operator::Listed {
+                key: database.key,
+                database_id: database.database_id,
+                path: database.path.display().to_string(),
+                present: database.present,
+            })
+            .collect())
+    }
+
+    fn status(&self, key: &str) -> Result<operator::DatabaseStatus, Refusal> {
+        let host = Host::open(&self.dir)?;
+        let (database_id, path) = host.resolve(key)?;
+        let manifest = if path.join("MANIFEST").exists() {
+            Some(
+                manifest::read_manifest(&path).map_err(|e| HostError::Kernel {
+                    key: key.into(),
+                    reason: format!("its MANIFEST does not read: {e}"),
+                })?,
+            )
+        } else {
+            None
+        };
+        Ok(operator::DatabaseStatus {
+            key: key.into(),
+            database_id,
+            path: host.relative_path(key)?.display().to_string(),
+            manifest: manifest.map(|manifest| operator::ManifestStanding {
+                generation: manifest.generation,
+                snapshot_id: manifest.snapshot_id,
+                schema_epoch: manifest.schema_epoch,
+                journal_offset: manifest.journal_offset,
+                parts: manifest.parts.len() as u64,
+            }),
+        })
+    }
+
+    fn create(
+        &self,
+        live: &Arc<Live>,
+        key: &str,
+        owner: &str,
+    ) -> Result<operator::Created, Refusal> {
+        let mut host = Host::open(&self.dir)?;
+        // Born owned (§12.56): the first grant is the trusted host's, made
+        // before the database is registered.
+        let created = host.create_database_owned(key, &self.options, owner)?;
+        // Served at once, whatever `--database` narrowed at start.
+        if let Err(e) = self.serve(live, key) {
+            self.unserved(key, &e);
+            return Err(HostError::Kernel {
+                key: key.into(),
+                reason: format!(
+                    "the database is created and registered, but the Host does not serve it: {e}"
+                ),
+            }
+            .into());
+        }
+        tracing::info!(
+            target: "latticedb::host",
+            event = "host.database_created",
+            database = %key,
+            database_id = created.database_id,
+            subject = owner,
+            "a database created over the wire is registered, owned and served"
+        );
+        Ok(operator::Created {
+            key: created.key,
+            database_id: created.database_id,
+            path: host.relative_path(key)?.display().to_string(),
+        })
+    }
+
+    fn drop_database(
+        &self,
+        live: &Arc<Live>,
+        key: &str,
+        from: &str,
+    ) -> Result<operator::Dropped, Refusal> {
+        // Served here: the Host is its writer, and steps aside — the kernel
+        // is closed first, the writer lock with it, and its clock loop ends
+        // with it. Not under a session.
+        let served_here = match live.retire(key) {
+            Ok(Retired::Closed) => {
+                self.clocks.stop(key);
+                true
+            }
+            Ok(Retired::NotServed) => false,
+            Err(ServeError::SessionsOpen { sessions, .. }) => {
+                return Err(HostError::SessionsOpen {
+                    key: key.into(),
+                    sessions,
+                    own: key == from,
+                }
+                .into());
+            }
+            Err(e) => {
+                self.clocks.stop(key);
+                return Err(HostError::Kernel {
+                    key: key.into(),
+                    reason: format!("its kernel did not close for the drop: {e}"),
+                }
+                .into());
+            }
+        };
+        let mut host = Host::open(&self.dir)?;
+        let dropped = host.drop_database(key);
+        match dropped {
+            Ok(dropped) => {
+                tracing::info!(
+                    target: "latticedb::host",
+                    event = "host.database_dropped",
+                    database = %key,
+                    database_id = dropped.database_id,
+                    "a database dropped over the wire is unregistered and removed"
+                );
+                Ok(operator::Dropped {
+                    key: dropped.key,
+                    database_id: dropped.database_id,
+                })
+            }
+            Err(e) => {
+                // Past the kernel's closing, the registry says which failure
+                // this was. Still registered: the drop was refused before it
+                // wrote — another writer holds the directory, taken in the
+                // instant it was unlocked — and a database this Host served
+                // is served again, as it was. Unregistered: the directory
+                // would not go, and it stays as the embedded leaves it — the
+                // entry gone, the directory there, visible — with the refusal
+                // saying why.
+                let registered = served_here && host.resolve(key).is_ok();
+                if registered && let Err(again) = self.serve(live, key) {
+                    self.unserved(key, &again);
+                    let (code, hint) = e.refusal();
+                    return Err(Refusal {
+                        code,
+                        hint,
+                        detail: format!(
+                            "{e}; it is registered, but the Host does not serve it: {again}"
+                        ),
+                    });
+                }
+                Err(e.into())
+            }
+        }
+    }
+}
+
 /// The Host clock loop of one database: one `ADVANCE_TIME` per tick of the
-/// timer wheel, until the Host stops or the listener is gone. It sleeps a
+/// timer wheel, until the Host stops or the database is dropped. It sleeps a
 /// fraction of the tick between looks — the fraction is the tick's own,
 /// not a parameter.
-fn clock_loop(
-    handle: Arc<ServeHandle>,
-    key: String,
-    mut clock: JournalClock,
-    stop: Arc<AtomicBool>,
-) {
+fn clock_loop(live: Arc<Live>, key: String, mut clock: JournalClock, stop: Arc<AtomicBool>) {
     let look = (clock.interval() / 8).max(Duration::from_millis(1));
     while !stop.load(Ordering::SeqCst) {
         if let Some(to_us) = clock.next_tick() {
-            match handle.advance_time(&key, to_us) {
+            match live.advance_time(&key, to_us) {
                 Ok(Reply::Advanced { fired, .. }) if !fired.is_empty() => {
                     tracing::debug!(
                         target: "latticedb::clock",
@@ -516,9 +802,21 @@ fn clock_loop(
                     );
                     clock.re_anchor(now_us);
                 }
+                Err(ServeError::Away { .. }) => {
+                    // The database is being dropped, or its kernel thread
+                    // is gone (SPEC-02 §12.56): nothing to advance until it
+                    // is served again or the Host stops it — the loop
+                    // outlives the instant, so a refused drop finds it.
+                    tracing::debug!(
+                        target: "latticedb::clock",
+                        event = "clock.waiting",
+                        database = %key,
+                        "the database is not served right now"
+                    );
+                }
                 Err(e) => {
-                    // The listener is shutting down, or the kernel thread
-                    // is gone: nothing to advance any more.
+                    // The tick was refused for a reason of the database's
+                    // own: nothing to advance any more.
                     tracing::debug!(target: "latticedb::clock", event = "clock.stopped", database = %key, reason = %e);
                     break;
                 }

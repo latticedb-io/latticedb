@@ -25,7 +25,9 @@
 //!   but never a registered database that does not exist. `DROP DATABASE`
 //!   unregisters first and removes the directory second.
 //! - One writer per database (the kernel's `LOCK`): a database that is open
-//!   is refused by name, not dropped from under its writer.
+//!   is refused by name, not dropped from under its writer — and not from
+//!   under a session either (SPEC-02 §12.56). A registry entry whose
+//!   directory is gone unregisters: nothing is there to lock or to remove.
 //! - A database key follows the SPEC-01 §2 key grammar — clients type it.
 //! - Nothing is adopted silently: a directory with content and no registry
 //!   is not a Host; an existing unregistered directory is reported, never
@@ -35,10 +37,18 @@
 //!   registers it only then — a registered database always opens. It takes
 //!   the export's own database id: the database is the one that id was
 //!   issued to.
+//! - A database is born owned where its owner is named: the first grant is
+//!   the trusted host's to make ([`first_grant`], [`Host::create_database_owned`])
+//!   — `init`'s first database and one created over the wire (SPEC-02
+//!   §12.46, §12.56).
 
+use lattice_schema::entities::{Grant, GrantTarget, Role, Scope};
 use lattice_schema::key::Key;
+use lattice_schema::txn::SchemaOp;
 use lattice_storage::backup;
-use lattice_tx::{Kernel, KernelOptions, OpenReport, TxError};
+use lattice_tx::{
+    Command, Kernel, KernelError, KernelOptions, OpenReport, Subject, TxError, codes,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -57,6 +67,12 @@ pub const REGISTRY_TMP_FILE: &str = "databases.toml.tmp";
 /// uninitialized Host — `latticedb init` may have been stopped before the
 /// registry, and the first `database create` completes it.
 pub const GENERATED_CONFIG_FILE: &str = "config.toml";
+/// The role a database's first grant is made through: every scope, on the
+/// database — granted to the subject the database is born owned by.
+pub const OWNER_ROLE: &str = "owner";
+/// The subject the trusted host makes a database's first grant under, as it
+/// advances journal time (`host_serve`).
+pub const HOST_SUBJECT: &str = "host";
 const REGISTRY_HEADER: &str = "# LatticeDB host registry (ARCHITECTURE §4). Replaced atomically by \
 `latticedb-cli\n# database`; change it with the CLI, never by hand.\n";
 
@@ -211,6 +227,14 @@ pub enum HostError {
         /// DEC-50); `None` when it names none.
         held_by: Option<u32>,
     },
+    /// The database has sessions open on it: nothing is dropped from under a
+    /// session (SPEC-02 §12.56, DEC-54). `own`: the session that asked to
+    /// drop it is one of them.
+    SessionsOpen {
+        key: String,
+        sessions: u32,
+        own: bool,
+    },
     /// `databases.toml` is not a well-formed registry.
     Registry {
         reason: String,
@@ -261,6 +285,26 @@ impl fmt::Display for HostError {
                  put there by hand; remove it, then create again",
                 path.display()
             ),
+            Self::SessionsOpen { key, sessions, own } => {
+                let _ = write!(
+                    f,
+                    "database `{key}` has {} open on it",
+                    sessions_of(*sessions)
+                );
+                if *own {
+                    write!(
+                        f,
+                        " — this session among them: a session cannot drop the database it is \
+                         connected to; close the other sessions and drop it from a session on \
+                         another database"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "; close them first — nothing is dropped from under a session"
+                    )
+                }
+            }
             Self::InUse { key, path, held_by } => match held_by {
                 Some(pid) => write!(
                     f,
@@ -312,6 +356,89 @@ fn io(reason: std::io::Error) -> HostError {
     HostError::Io {
         reason: reason.to_string(),
     }
+}
+
+/// `1 session`, `2 sessions`.
+fn sessions_of(sessions: u32) -> String {
+    if sessions == 1 {
+        "1 session".into()
+    } else {
+        format!("{sessions} sessions")
+    }
+}
+
+impl HostError {
+    /// This refusal on the wire (SPEC-02 §12.56, DEC-54): its code in §7's
+    /// registry by the variant, and its hint — the known databases, where
+    /// they can be listed. The detail is the embedded refusal's own text:
+    /// the same words at both distances.
+    pub fn refusal(&self) -> (u16, String) {
+        match self {
+            Self::InvalidKey { .. } => (codes::INVALID_KEY, String::new()),
+            Self::UnknownDatabase { known, .. } => (
+                codes::NOT_FOUND,
+                KernelError::name_hint("database", known.iter().cloned()),
+            ),
+            Self::AlreadyExists { .. } | Self::Occupied { .. } => {
+                (codes::ALREADY_EXISTS, String::new())
+            }
+            Self::InUse { .. } | Self::SessionsOpen { .. } => (codes::IN_USE, String::new()),
+            _ => (codes::INTERNAL, String::new()),
+        }
+    }
+}
+
+/// The refusal as the wire carries it: the code and the hint by the
+/// variant, the embedded text as the detail.
+impl From<HostError> for crate::serve::Refusal {
+    fn from(e: HostError) -> Self {
+        let (code, hint) = e.refusal();
+        Self {
+            code,
+            hint,
+            detail: e.to_string(),
+        }
+    }
+}
+
+/// The first grant, as the trusted host makes it (`docs/ACCESS-CONTROL.md`
+/// §5.2): the role [`OWNER_ROLE`], holding every scope, granted to
+/// `subject` on the whole database — `init`'s first database (SPEC-02
+/// §12.46) and one created over the wire (§12.56) are born owned by it.
+pub fn first_grant(
+    kernel: &mut Kernel,
+    owner_role: &Key,
+    subject: &str,
+) -> Result<(), KernelError> {
+    let host = Subject::trusted(HOST_SUBJECT);
+    kernel.execute(
+        0,
+        &host,
+        &Command::SchemaTxn {
+            ops: vec![SchemaOp::CreateRole(Role {
+                key: owner_role.clone(),
+                scopes: vec![
+                    Scope::ReadSubtree,
+                    Scope::WriteStructure,
+                    Scope::WriteAttribute,
+                    Scope::InvokeAction,
+                    Scope::Administer,
+                ],
+            })],
+        },
+    )?;
+    kernel.execute(
+        0,
+        &host,
+        &Command::Grant {
+            grant: Grant {
+                role: owner_role.clone(),
+                subject: subject.to_string(),
+                target: GrantTarget::Database,
+            },
+        },
+    )?;
+    Ok(())
 }
 
 /// One database as the registry lists it.
@@ -512,6 +639,13 @@ impl Host {
         self.entry(key).map(|(id, path)| (id, self.dir.join(path)))
     }
 
+    /// The database's path as the registry records it — relative to the
+    /// Host directory (ARCHITECTURE §4): what the wire answers for it, in
+    /// every reply that carries a `path` (SPEC-02 §12.56).
+    pub fn relative_path(&self, key: &str) -> Result<PathBuf, HostError> {
+        self.entry(key).map(|(_, relative)| relative)
+    }
+
     /// Open a database by key (the kernel's single-writer lock applies).
     pub fn open_database(
         &self,
@@ -540,13 +674,47 @@ impl Host {
     }
 
     /// `CREATE DATABASE <key>`: reserve the id, create the directory,
-    /// register it — in that order (see the module laws).
+    /// register it — in that order (see the module laws). The embedded
+    /// tool's: no grant is made — the tool is the trusted host itself.
     pub fn create_database(
         &mut self,
         key: &str,
         options: &KernelOptions,
     ) -> Result<CreatedDatabase, HostError> {
+        self.create_database_with(key, options, None)
+    }
+
+    /// The same, born owned by `owner` (SPEC-02 §12.56, DEC-54): between the
+    /// create and the register, the first grant as the trusted host makes it
+    /// ([`first_grant`]) — so a registered database always opens, and always
+    /// has its owner. A failure removes what it made, as a failed create
+    /// does.
+    pub fn create_database_owned(
+        &mut self,
+        key: &str,
+        options: &KernelOptions,
+        owner: &str,
+    ) -> Result<CreatedDatabase, HostError> {
+        self.create_database_with(key, options, Some(owner))
+    }
+
+    fn create_database_with(
+        &mut self,
+        key: &str,
+        options: &KernelOptions,
+        owner: Option<&str>,
+    ) -> Result<CreatedDatabase, HostError> {
         Self::check_key(key)?;
+        let owned = match owner {
+            Some(owner) => Some((
+                owner,
+                Key::parse(OWNER_ROLE).map_err(|e| HostError::Kernel {
+                    key: key.into(),
+                    reason: format!("the role key `{OWNER_ROLE}`: {e}"),
+                })?,
+            )),
+            None => None,
+        };
         self.with_lock(|registry, dir| {
             if let Some(entry) = registry.databases.get(key) {
                 return Err(HostError::AlreadyExists {
@@ -565,9 +733,22 @@ impl Host {
             registry.next_database_id = database_id + 1;
             write_atomic(&registry_path(dir), registry.to_text()?.as_bytes())?;
             // 2. Create the database (created and closed: its own writer lock
-            //    is not held past this call).
+            //    is not held past this call) — owned, where an owner is
+            //    named, before the first close.
             let created = Kernel::create(&path, database_id, options.clone())
-                .and_then(|kernel| kernel.close());
+                .map_err(|e| e.to_string())
+                .and_then(|mut kernel| {
+                    let granted = match owned {
+                        Some((owner, role)) => {
+                            first_grant(&mut kernel, &role, owner).map_err(|e| e.to_string())
+                        }
+                        None => Ok(()),
+                    };
+                    // The kernel is closed whatever the grant did: its lock
+                    // is not held past this call.
+                    let closed = kernel.close().map_err(|e| e.to_string());
+                    granted.and(closed)
+                });
             if let Err(e) = created {
                 let reason = match fs::remove_dir_all(&path) {
                     Ok(()) => e.to_string(),
@@ -598,7 +779,9 @@ impl Host {
     }
 
     /// `DROP DATABASE <key>`: refused while the database is open in another
-    /// writer; unregisters first, removes the directory second.
+    /// writer; unregisters first, removes the directory second. A registered
+    /// database whose directory is gone unregisters and answers dropped:
+    /// nothing is there to lock or to remove (SPEC-02 §12.56; ED-94).
     pub fn drop_database(&mut self, key: &str) -> Result<DroppedDatabase, HostError> {
         self.with_lock(|registry, dir| {
             let (database_id, relative) = registry
@@ -610,6 +793,13 @@ impl Host {
                     known: registry.databases.keys().cloned().collect(),
                 })?;
             let path = dir.join(&relative);
+            if !path.exists() {
+                write_atomic(&registry_path(dir), registry.to_text()?.as_bytes())?;
+                return Ok(DroppedDatabase {
+                    key: key.into(),
+                    database_id,
+                });
+            }
             // The database's own writer lock decides: taken here, it also
             // keeps a concurrent open out until the directory is gone.
             let lock_file = OpenOptions::new()

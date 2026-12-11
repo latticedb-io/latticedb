@@ -166,6 +166,38 @@ impl<T: Transport> Session<T> {
         crate::operator::advance_time(self, to_us)
     }
 
+    /// The registry as the Host holds it (DATABASE_LIST), every database in
+    /// key order — `administer` (SPEC-02 §12.54, §12.56).
+    pub fn database_list(&mut self) -> Result<Vec<lattice_wire::operator::Listed>, ClientError> {
+        crate::operator::database_list(self)
+    }
+
+    /// One database as the registry holds it (DATABASE_STATUS) — `administer`.
+    pub fn database_status(
+        &mut self,
+        key: &str,
+    ) -> Result<lattice_wire::operator::DatabaseStatus, ClientError> {
+        crate::operator::database_status(self, key)
+    }
+
+    /// Make a database, born owned by this session's subject, served by the
+    /// Host at once (DATABASE_CREATE) — `administer`.
+    pub fn database_create(
+        &mut self,
+        key: &str,
+    ) -> Result<lattice_wire::operator::Created, ClientError> {
+        crate::operator::database_create(self, key)
+    }
+
+    /// Remove a database (DATABASE_DROP) — `administer`; `IN_USE` while a
+    /// session is open on it.
+    pub fn database_drop(
+        &mut self,
+        key: &str,
+    ) -> Result<lattice_wire::operator::Dropped, ClientError> {
+        crate::operator::database_drop(self, key)
+    }
+
     /// The secret CANCEL proves a right with.
     pub fn secret(&self) -> &[u8] {
         &self.secret

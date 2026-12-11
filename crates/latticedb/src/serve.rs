@@ -22,7 +22,11 @@
 //! back once AUTH admits the connection — the same session id, a fresh
 //! token, its watches rewound to what the connection sent. The Host clock
 //! calls [`ServeHandle::advance_time`] — journal time moves on the
-//! database's own kernel thread (SPEC-03 §9.12).
+//! database's own kernel thread (SPEC-03 §9.12). The database lifecycle
+//! (SPEC-02 §12.54, §12.56) is the Host's: a connection's verb is authorized
+//! at its session's database and run by the [`Lifecycle`] the listener was
+//! started with, which hands a created database to [`Live`] to be served at
+//! once and takes a dropped one from it.
 //! Authentication: `uds_peer` (the kernel's credentials → the host map) and
 //! the two-step `scram_sha_256`; `trust` is library mode only and refused on
 //! the wire. Refused by name until their own slices: reads over the wire
@@ -75,13 +79,15 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::host::HOST_SUBJECT as TIME_SUBJECT;
 use crate::tls;
 
 #[derive(Debug)]
@@ -89,6 +95,18 @@ pub enum ServeError {
     Io(String),
     Kernel(String),
     Admin(String),
+    /// The database is not served right now: it is being dropped, or its
+    /// kernel thread is gone (SPEC-02 §12.56). A clock loop waits; it does
+    /// not end.
+    Away {
+        database: String,
+    },
+    /// The database has connected sessions open on it: it stays served,
+    /// untouched (SPEC-02 §12.56, DEC-54).
+    SessionsOpen {
+        database: String,
+        sessions: u32,
+    },
     /// The Host clock's tick landed behind journal time: an operator's
     /// `ADVANCE_TIME` moved it ahead (SPEC-02 §12.54, DEC-44). `now_us` is
     /// where journal time is — where the clock re-anchors.
@@ -103,6 +121,18 @@ impl std::fmt::Display for ServeError {
             Self::Io(reason) => write!(f, "listener i/o: {reason}"),
             Self::Kernel(reason) => write!(f, "kernel: {reason}"),
             Self::Admin(reason) => write!(f, "admin plane: {reason}"),
+            Self::Away { database } => {
+                write!(f, "no database `{database}` is served right now")
+            }
+            Self::SessionsOpen { database, sessions } => write!(
+                f,
+                "database `{database}` has {} open on it",
+                if *sessions == 1 {
+                    "1 session".to_string()
+                } else {
+                    format!("{sessions} sessions")
+                }
+            ),
             Self::ClockBehind { now_us } => {
                 write!(f, "journal time is ahead of the clock: {now_us} µs")
             }
@@ -121,6 +151,59 @@ pub enum TickRefused {
 }
 
 impl std::error::Error for ServeError {}
+
+/// A refusal of the database lifecycle as the wire carries it (SPEC-02
+/// §12.56, DEC-54): a code of §7's registry, the hint and the detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub code: u16,
+    pub hint: String,
+    pub detail: String,
+}
+
+impl Refusal {
+    /// The ERROR payload that carries it, for the request that asked.
+    pub fn payload(&self, request_id: u64) -> Vec<u8> {
+        error_payload(request_id, self.code, &self.hint, &self.detail)
+    }
+}
+
+/// The Host's arms of the database lifecycle (SPEC-02 §12.54, DEC-44;
+/// §12.56, DEC-54): `DATABASE_LIST`, `DATABASE_STATUS`, `DATABASE_CREATE`
+/// and `DATABASE_DROP`. A listener started with one answers the four by it —
+/// once the session's database has authorized the verb, at the kernel's own
+/// gate; a listener without one refuses them by name. The create and the
+/// drop are handed the listener itself: what a Host serves at once, or
+/// stops serving, is done with [`Live`].
+pub trait Lifecycle: Send + Sync {
+    /// The registry: every database, in key order.
+    fn list(&self) -> Result<Vec<operator::Listed>, Refusal>;
+    /// One database as the registry holds it.
+    fn status(&self, key: &str) -> Result<operator::DatabaseStatus, Refusal>;
+    /// Make a database, born owned by the subject that asked.
+    fn create(
+        &self,
+        listener: &Arc<Live>,
+        key: &str,
+        owner: &str,
+    ) -> Result<operator::Created, Refusal>;
+    /// Remove one. `from` is the asking session's own database.
+    fn drop_database(
+        &self,
+        listener: &Arc<Live>,
+        key: &str,
+        from: &str,
+    ) -> Result<operator::Dropped, Refusal>;
+}
+
+/// What taking a database out of a running listener came to (SPEC-02
+/// §12.56): it was served and is closed now, or it never was this
+/// listener's to close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retired {
+    Closed,
+    NotServed,
+}
 
 /// The source of a session secret — 32 bytes from the host's entropy.
 pub type SessionSecretFn = fn() -> Result<[u8; 32], String>;
@@ -178,6 +261,10 @@ pub struct ServeOptions {
     /// PROXY v2 headers (§12.20), read before HELLO — the address the
     /// header names is the connection's `source`.
     pub proxy_protocol: bool,
+    /// The Host's arms of the database lifecycle (SPEC-02 §12.54, §12.56):
+    /// `None` — a listener with no registry behind it — refuses the four
+    /// frames by name, after the session's database has authorized them.
+    pub lifecycle: Option<Arc<dyn Lifecycle>>,
 }
 
 /// The admin listener's parameters, each a host configuration value.
@@ -226,24 +313,31 @@ impl HotOptions {
 
 /// A running listener: where it listens and a handle to stop it. A Host
 /// serves one or more databases — one kernel thread each — and a connection
-/// picks one by the key HELLO names.
+/// picks one by the key HELLO names. A Host may add a database while the
+/// listener runs and take one away ([`Live`]); at a stop every kernel comes
+/// back.
 pub struct ServeHandle {
     pub uds_path: PathBuf,
     pub tcp: Option<SocketAddr>,
-    databases: BTreeMap<String, Arc<Db>>,
-    /// Where the kernel threads hand their databases back; a receiver is
-    /// not `Sync`, and the clock loops share the handle.
-    back: Mutex<Receiver<(String, Kernel)>>,
-    stopping: Arc<AtomicBool>,
+    live: Arc<Live>,
+    /// Where the kernel threads report at their end — the database they
+    /// hand back, or `None` for one that closed its own for a DROP; a
+    /// receiver is not `Sync`.
+    back: Mutex<Receiver<(String, Option<Kernel>)>>,
+    hot: Arc<Mutex<HotOptions>>,
     /// In `serve`'s order: the UDS acceptor, then the TCP one if any.
     acceptors: Vec<JoinHandle<()>>,
-    kernel_threads: Vec<JoinHandle<()>>,
-    hot: Arc<Mutex<HotOptions>>,
     /// The admin plane's listener, when one is configured.
     admin: Option<AdminServer>,
 }
 
 impl ServeHandle {
+    /// The part of the listener a Host holds while it runs: what a database
+    /// created over the wire joins, what one dropped leaves.
+    pub fn live(&self) -> &Arc<Live> {
+        &self.live
+    }
+
     /// Apply the hot-reloadable class from `next` (SPEC-02 §10, WPT-10.6):
     /// the keepalive interval and misses — every session, at its next tick —
     /// and the credit a new session's READY grants. Returns the keys that
@@ -273,7 +367,7 @@ impl ServeHandle {
 
     /// The keys served, in registry order.
     pub fn keys(&self) -> Vec<String> {
-        self.databases.keys().cloned().collect()
+        self.live.keys()
     }
 
     /// Where the admin plane listens — `None` when none is configured.
@@ -285,22 +379,7 @@ impl ServeHandle {
     /// thread — the Host clock loop's call (SPEC-03 §9.12). The subject is
     /// the Host's: time is a global fact, never a session's private view.
     pub fn advance_time(&self, database: &str, to_us: u64) -> Result<Reply, ServeError> {
-        let db = self
-            .databases
-            .get(database)
-            .ok_or_else(|| ServeError::Kernel(format!("no database `{database}` is served")))?;
-        let (tx, rx) = sync_channel(1);
-        db.requests
-            .send(Request::AdvanceTime { to_us, reply: tx })
-            .map_err(|_| {
-                ServeError::Kernel(format!("the kernel thread of `{database}` is gone"))
-            })?;
-        rx.recv()
-            .map_err(|_| ServeError::Kernel("no reply".into()))?
-            .map_err(|refused| match refused {
-                TickRefused::Behind { now_us } => ServeError::ClockBehind { now_us },
-                TickRefused::Other(e) => ServeError::Kernel(e.to_string()),
-            })
+        self.live.advance_time(database, to_us)
     }
 
     /// Stop the listener and give the database back — the one served.
@@ -320,14 +399,23 @@ impl ServeHandle {
     /// Stop the listener and give every database back, by key: the sockets
     /// close, each kernel thread rolls back its open txns and returns its
     /// database, and open connections end — at once when their next request
-    /// finds the kernel gone, otherwise at their next keepalive tick.
+    /// finds the kernel gone, otherwise at their next keepalive tick. A
+    /// database the Host dropped meanwhile is not among them: its kernel
+    /// was closed with it.
     pub fn shutdown_all(mut self) -> Result<Vec<(String, Kernel)>, ServeError> {
         // The admin plane goes first: its calls are reads, and none may be
         // waiting on a kernel thread that is about to stop.
         if let Some(admin) = self.admin.take() {
             admin.stop();
         }
-        self.stopping.store(true, Ordering::SeqCst);
+        // From here on no database joins: a create in flight sees `stopping`
+        // under the map's own lock. Every database in the map at this moment
+        // is told, and is one that comes back.
+        let told: Vec<Arc<Db>> = {
+            let map = exclusive(&self.live.databases);
+            self.live.stopping.store(true, Ordering::SeqCst);
+            map.values().cloned().collect()
+        };
         // Wake each acceptor with a connection to the listener's own socket:
         // it sees `stopping` and ends without serving the wake-up.
         let tcp_addr = self.tcp;
@@ -335,8 +423,7 @@ impl ServeHandle {
         if let Some(addr) = tcp_addr {
             woken.push(TcpStream::connect(addr).is_ok());
         }
-        let count = self.databases.len();
-        for db in self.databases.values() {
+        for db in &told {
             let _ = db.requests.send(Request::Shutdown);
         }
         for (thread, awake) in self.acceptors.drain(..).zip(woken) {
@@ -351,20 +438,212 @@ impl ServeHandle {
             }
         }
         let _ = std::fs::remove_file(&self.uds_path);
-        for thread in self.kernel_threads.drain(..) {
+        // Every kernel thread ends here and reports once — the database it
+        // hands back, or nothing for one that closed its own for a DROP —
+        // and each is joined: as many reports as threads.
+        let count = locked(&self.live.threads).len();
+        for thread in locked(&self.live.threads).drain(..) {
             thread
                 .join()
                 .map_err(|_| ServeError::Kernel("a kernel thread panicked".into()))?;
         }
-        let mut back = Vec::with_capacity(count);
+        let mut reported = Vec::with_capacity(count);
+        let received = locked(&self.back);
         for _ in 0..count {
-            back.push(locked(&self.back).recv().map_err(|_| {
-                ServeError::Kernel("a kernel thread did not return its database".into())
+            reported.push(received.recv().map_err(|_| {
+                ServeError::Kernel("a kernel thread did not report at its end".into())
             })?);
         }
+        drop(received);
+        let mut back: Vec<(String, Kernel)> = reported
+            .into_iter()
+            .filter_map(|(key, kernel)| kernel.map(|kernel| (key, kernel)))
+            .collect();
         back.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(back)
     }
+}
+
+/// What of a running listener outlives the call that started it, because a
+/// Host adds a database while it runs and takes one away (SPEC-02 §12.56,
+/// DEC-54): the served databases, where the kernel threads hand their
+/// databases back, and the threads. A clock loop holds it, and a Host's
+/// arm of the lifecycle is handed it.
+pub struct Live {
+    /// The listener's shared state — weakly: a kernel thread is spawned
+    /// with it, and what the listener owns must not keep the listener alive.
+    shared: OnceLock<Weak<Shared>>,
+    databases: Arc<RwLock<BTreeMap<String, Arc<Db>>>>,
+    back: Sender<(String, Option<Kernel>)>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    stopping: Arc<AtomicBool>,
+    queue_bound: usize,
+}
+
+impl Live {
+    /// The served database `key` names, if this listener serves it.
+    fn database(&self, key: &str) -> Option<Arc<Db>> {
+        shared(&self.databases).get(key).cloned()
+    }
+
+    /// Every served database, in key order.
+    fn databases(&self) -> Vec<Arc<Db>> {
+        shared(&self.databases).values().cloned().collect()
+    }
+
+    /// The keys served, in registry order.
+    pub fn keys(&self) -> Vec<String> {
+        shared(&self.databases).keys().cloned().collect()
+    }
+
+    /// A database joins the running listener: its kernel moves to a thread
+    /// of its own — its journal, its sequencer, its sessions — and comes
+    /// back at a stop. Refused while the listener stops, or under a key
+    /// already served.
+    pub fn attach(&self, key: String, kernel: Kernel) -> Result<(), ServeError> {
+        let shared = self
+            .shared
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| ServeError::Away {
+                database: key.clone(),
+            })?;
+        let (tx, rx) = sync_channel::<Request>(self.queue_bound.max(1));
+        let db = Arc::new(Db {
+            key: key.clone(),
+            requests: tx,
+            retired: AtomicBool::new(false),
+        });
+        {
+            let mut map = exclusive(&self.databases);
+            // `stopping` is read under the map's own lock: a stop sets it
+            // under the same lock, so no database joins behind a stop.
+            if self.stopping.load(Ordering::SeqCst) {
+                return Err(ServeError::Kernel("the listener is stopping".into()));
+            }
+            if map.contains_key(&key) {
+                return Err(ServeError::Kernel(format!(
+                    "database `{key}` is already served"
+                )));
+            }
+            map.insert(key.clone(), Arc::clone(&db));
+        }
+        let thread = spawn(&format!("latticedb-kernel-{key}"), {
+            let db = Arc::clone(&db);
+            let shared = Arc::clone(&shared);
+            let back = self.back.clone();
+            move || kernel_thread(db, kernel, rx, back, shared)
+        });
+        let thread = match thread {
+            Ok(thread) => thread,
+            Err(e) => {
+                exclusive(&self.databases).remove(&key);
+                return Err(e);
+            }
+        };
+        locked(&self.threads).push(thread);
+        Ok(())
+    }
+
+    /// Take a database out of the running listener for a DROP (SPEC-02
+    /// §12.56): from here no connection picks it, and its kernel thread
+    /// closes the kernel — the writer lock with it. A database a connected
+    /// session holds is not taken: it is served on, untouched, and the
+    /// refusal says how many. One this listener does not serve was never
+    /// this call's to close.
+    pub fn retire(&self, key: &str) -> Result<Retired, ServeError> {
+        let db = {
+            let mut map = exclusive(&self.databases);
+            // Read under the map's own lock: a stop sets it under the same
+            // lock and snapshots the map right there, so a database leaves
+            // either before that snapshot or not at all.
+            if self.stopping.load(Ordering::SeqCst) {
+                return Err(ServeError::Kernel("the listener is stopping".into()));
+            }
+            let Some(db) = map.remove(key) else {
+                return Ok(Retired::NotServed);
+            };
+            db
+        };
+        let (tx, rx) = sync_channel(1);
+        db.requests
+            .send(Request::Retire { reply: tx })
+            .map_err(|_| ServeError::Away {
+                database: key.into(),
+            })?;
+        match rx.recv() {
+            Ok(Ok(())) => Ok(Retired::Closed),
+            // Not under a session: back it goes, as it was.
+            Ok(Err(Retire::Sessions(sessions))) => {
+                exclusive(&self.databases).insert(key.into(), Arc::clone(&db));
+                // A stop may have snapshoted the map while it was out: told
+                // here, its thread still ends and hands the database back.
+                if self.stopping.load(Ordering::SeqCst) {
+                    let _ = db.requests.send(Request::Shutdown);
+                }
+                Err(ServeError::SessionsOpen {
+                    database: key.into(),
+                    sessions,
+                })
+            }
+            Ok(Err(Retire::NotClosed(reason))) => Err(ServeError::Kernel(reason)),
+            Err(_) => Err(ServeError::Kernel(format!(
+                "the kernel thread of `{key}` did not answer its retire"
+            ))),
+        }
+    }
+
+    /// `Kernel::advance_time` on a served database, through its kernel
+    /// thread (SPEC-03 §9.12). The database away — being dropped, or its
+    /// thread gone — is `Away`: the caller says which, and waits.
+    pub fn advance_time(&self, database: &str, to_us: u64) -> Result<Reply, ServeError> {
+        let db = self.database(database).ok_or_else(|| ServeError::Away {
+            database: database.into(),
+        })?;
+        let (tx, rx) = sync_channel(1);
+        db.requests
+            .send(Request::AdvanceTime { to_us, reply: tx })
+            .map_err(|_| ServeError::Away {
+                database: database.into(),
+            })?;
+        rx.recv()
+            .map_err(|_| ServeError::Away {
+                database: database.into(),
+            })?
+            .map_err(|refused| match refused {
+                TickRefused::Behind { now_us } => ServeError::ClockBehind { now_us },
+                TickRefused::Other(e) => ServeError::Kernel(e.to_string()),
+            })
+    }
+}
+
+/// End what has joined the listener so far — a start that failed past its
+/// first database leaves no thread serving behind it, and closes what the
+/// threads hand back.
+fn stop_joined(live: &Live, back: &Receiver<(String, Option<Kernel>)>) {
+    live.stopping.store(true, Ordering::SeqCst);
+    for db in live.databases() {
+        let _ = db.requests.send(Request::Shutdown);
+    }
+    for thread in locked(&live.threads).drain(..) {
+        let _ = thread.join();
+    }
+    while let Ok((_, kernel)) = back.try_recv() {
+        if let Some(kernel) = kernel {
+            let _ = kernel.close();
+        }
+    }
+}
+
+/// A poisoned read lock: the data is recovered, the panic that poisoned it
+/// is a sibling thread's, already logged.
+fn shared<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|p| p.into_inner())
+}
+
+/// A poisoned write lock: the same.
+fn exclusive<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|p| p.into_inner())
 }
 
 /// A read's answer from the kernel thread: the reply, and for a fetch's
@@ -379,6 +658,20 @@ type PlanAnswer = Result<(Vec<lattice_schema::txn::OpResult>, u64), Vec<u8>>;
 struct Db {
     key: String,
     requests: SyncSender<Request>,
+    /// Set by the kernel thread as it closes its database for a DROP (SPEC-02
+    /// §12.56): a connection that picked the database just before answers
+    /// its client by name instead of closing without a word.
+    retired: AtomicBool,
+}
+
+/// Why a kernel thread did not, or will not, close its database for a DROP.
+#[derive(Debug)]
+enum Retire {
+    /// A connected session holds the database: it stays served.
+    Sessions(u32),
+    /// The kernel did not close cleanly; the database is out of the
+    /// listener and stays registered.
+    NotClosed(String),
 }
 
 enum Request {
@@ -459,6 +752,23 @@ enum Request {
     /// back, its place under the cap is free.
     Drop {
         session: u64,
+    },
+    /// The database lifecycle's gate (SPEC-02 §12.54, §12.56): the kernel
+    /// thread asks `administer` of the session's subject for a verb the Host
+    /// then runs — a refusal is journaled as a denied read's — and answers
+    /// with the subject's name, for the grant a created database is born
+    /// with.
+    Authorize {
+        session: u64,
+        request_id: u64,
+        verb: &'static str,
+        reply: SyncSender<Result<String, Vec<u8>>>,
+    },
+    /// A DROP of a served database (SPEC-02 §12.56): refused while a
+    /// connected session holds it; otherwise the thread ends here, closing
+    /// the kernel — the writer lock with it — instead of handing it back.
+    Retire {
+        reply: SyncSender<Result<(), Retire>>,
     },
     /// The Host clock loop's tick (SPEC-03 §9.12): journal time advances to
     /// `to_us` under the Host's own subject.
@@ -541,6 +851,15 @@ pub fn serve_many(
     if databases.is_empty() {
         return Err(ServeError::Kernel("no database to serve".into()));
     }
+    let mut listed = BTreeSet::new();
+    for served in &databases {
+        if !listed.insert(served.key.as_str()) {
+            return Err(ServeError::Kernel(format!(
+                "database `{}` is listed twice",
+                served.key
+            )));
+        }
+    }
     if let Some(parent) = options.uds_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -560,73 +879,78 @@ pub fn serve_many(
             libc::listen(listener.as_raw_fd(), backlog);
         }
     }
-    // One bounded queue per database, filled before any thread starts.
-    let mut map: BTreeMap<String, Arc<Db>> = BTreeMap::new();
-    let mut receivers = Vec::new();
-    for served in databases {
-        if map.contains_key(&served.key) {
-            return Err(ServeError::Kernel(format!(
-                "database `{}` is listed twice",
-                served.key
-            )));
-        }
-        let (req_tx, req_rx) = sync_channel::<Request>(options.queue_bound.max(1));
-        map.insert(
-            served.key.clone(),
-            Arc::new(Db {
-                key: served.key,
-                requests: req_tx,
-            }),
-        );
-        receivers.push((req_rx, served.kernel));
-    }
-    let (back_tx, back_rx) = sync_channel::<(String, Kernel)>(map.len());
+    // What outlives this call: every database joins the same way — the ones
+    // named here and the ones a Host creates while the listener runs.
+    let (back_tx, back_rx) = std::sync::mpsc::channel::<(String, Option<Kernel>)>();
     let stopping = Arc::new(AtomicBool::new(false));
     let hot = Arc::new(Mutex::new(HotOptions::of(&options)));
+    let live = Arc::new(Live {
+        shared: OnceLock::new(),
+        databases: Arc::new(RwLock::new(BTreeMap::new())),
+        back: back_tx,
+        threads: Mutex::new(Vec::new()),
+        stopping: Arc::clone(&stopping),
+        queue_bound: options.queue_bound,
+    });
     let shared = Arc::new(Shared {
         auth: Mutex::new(auth),
-        hot,
+        hot: Arc::clone(&hot),
         options,
         next_session: Mutex::new(1),
         sessions_per_subject: Mutex::new(BTreeMap::new()),
-        stopping: Arc::clone(&stopping),
-        databases: map,
+        stopping,
+        live: Arc::clone(&live),
     });
+    // A kernel thread is spawned with the listener's shared state; the link
+    // from what the listener owns back to it is weak, so nothing it owns
+    // keeps the listener alive past its stop.
+    if live.shared.set(Arc::downgrade(&shared)).is_err() {
+        return Err(ServeError::Kernel(
+            "a listener's shared state was linked twice".into(),
+        ));
+    }
+    for served in databases {
+        if let Err(e) = live.attach(served.key, served.kernel) {
+            stop_joined(&live, &back_rx);
+            let _ = std::fs::remove_file(&shared.uds_path);
+            return Err(e);
+        }
+    }
     let uds_path = shared.uds_path.clone();
     // Where the TCP acceptor actually listens (port 0 asks for any).
     let tcp_addr = tcp
         .as_ref()
         .and_then(|l| l.local_addr().ok())
         .or(shared.tcp);
-    let mut kernel_threads = Vec::new();
-    for ((req_rx, kernel), (key, db)) in receivers.into_iter().zip(shared.databases.iter()) {
-        kernel_threads.push(spawn(&format!("latticedb-kernel-{key}"), {
-            let db = Arc::clone(db);
-            let shared = Arc::clone(&shared);
-            let back = back_tx.clone();
-            move || kernel_thread(db, kernel, req_rx, back, shared)
-        })?);
-    }
-    drop(back_tx);
-    let mut acceptors = vec![spawn("latticedb-listen-uds", {
+    let started = spawn("latticedb-listen-uds", {
         let shared = Arc::clone(&shared);
         move || accept_loop(Acceptor::Uds(uds), shared)
-    })?];
-    if let Some(listener) = tcp {
-        acceptors.push(spawn("latticedb-listen-tcp", {
+    })
+    .and_then(|uds| match tcp {
+        None => Ok((uds, None)),
+        Some(listener) => spawn("latticedb-listen-tcp", {
             let shared = Arc::clone(&shared);
             move || accept_loop(Acceptor::Tcp(listener), shared)
-        })?);
-    }
+        })
+        .map(|thread| (uds, Some(thread))),
+    });
+    let (uds_acceptor, tcp_acceptor) = match started {
+        Ok(started) => started,
+        Err(e) => {
+            stop_joined(&live, &back_rx);
+            let _ = std::fs::remove_file(&shared.uds_path);
+            return Err(e);
+        }
+    };
+    let mut acceptors = vec![uds_acceptor];
+    acceptors.extend(tcp_acceptor);
     let mut handle = ServeHandle {
         uds_path,
         tcp: tcp_addr,
-        databases: shared.databases.clone(),
+        live,
         back: Mutex::new(back_rx),
-        stopping,
+        hot,
         acceptors,
-        kernel_threads,
-        hot: Arc::clone(&shared.hot),
         admin: None,
     };
     if let Some(listen) = &shared.admin {
@@ -732,7 +1056,7 @@ impl AdminSource for AdminLine {
     }
 
     fn databases(&self) -> Vec<String> {
-        self.shared.databases.keys().cloned().collect()
+        self.shared.live.keys()
     }
 
     fn call(
@@ -841,9 +1165,7 @@ impl AdminLine {
     /// The served database `key` names.
     fn database(&self, key: &str) -> Result<Arc<Db>, AdminError> {
         self.shared
-            .databases
-            .get(key)
-            .cloned()
+            .database(key)
             .ok_or_else(|| AdminError::NotFound(format!("no database `{key}` is served")))
     }
 
@@ -945,14 +1267,20 @@ struct Shared {
     next_session: Mutex<u64>,
     sessions_per_subject: Mutex<BTreeMap<String, u32>>,
     stopping: Arc<AtomicBool>,
-    /// The served databases, by key.
-    databases: BTreeMap<String, Arc<Db>>,
+    /// The served databases and the kernel threads — what a Host adds to
+    /// while the listener runs, and takes from.
+    live: Arc<Live>,
 }
 
 impl Shared {
     /// The hot-reloadable parameters as they stand.
     fn hot(&self) -> HotOptions {
         *locked(&self.hot)
+    }
+
+    /// The served database `key` names, if this listener serves it.
+    fn database(&self, key: &str) -> Option<Arc<Db>> {
+        self.live.database(key)
     }
 }
 
@@ -1910,7 +2238,7 @@ fn serve_connection(
     };
     let request_id = tlv.request_id_value().unwrap_or(0);
     let database = tlv.get_str(DATABASE).unwrap_or("").to_string();
-    let Some(db) = shared.databases.get(&database).cloned() else {
+    let Some(db) = shared.database(&database) else {
         let _ = send(
             stream,
             &Frame::new(
@@ -2115,7 +2443,7 @@ fn serve_connection(
                     queue: Arc::clone(&queue),
                     reply: tx,
                 })
-                .map_err(|_| "the kernel thread is gone")?;
+                .map_err(|_| unheard(stream, &db, "the kernel thread is gone"))?;
             match rx.recv() {
                 Ok(Ok(resumed)) => (queue, wake, Some(resumed), fresh),
                 Ok(Err(payload)) => {
@@ -2125,7 +2453,7 @@ fn serve_connection(
                     let (queue, wake) = new_queue(&shared)?;
                     (queue, wake, None, fresh)
                 }
-                Err(_) => return Err("no reply to the resume".into()),
+                Err(_) => return Err(unheard(stream, &db, "no reply to the resume")),
             }
         }
         None => {
@@ -2146,7 +2474,7 @@ fn serve_connection(
                     queue: Arc::clone(&queue),
                     reply: tx,
                 })
-                .map_err(|_| "the kernel thread is gone")?;
+                .map_err(|_| unheard(stream, &db, "the kernel thread is gone"))?;
             // The kernel thread numbers the session it admits: a refused one
             // takes no id.
             match rx.recv() {
@@ -2155,7 +2483,7 @@ fn serve_connection(
                     let _ = send(stream, &Frame::new(FrameType::Error, payload));
                     return Err("session refused".into());
                 }
-                Err(_) => return Err("no reply to the session open".into()),
+                Err(_) => return Err(unheard(stream, &db, "no reply to the session open")),
             }
         }
     };
@@ -2195,6 +2523,28 @@ fn serve_connection(
     ended.map(|_| ())
 }
 
+/// A connection heard nothing from the kernel thread of the database it was
+/// opening on. If that database is being dropped (SPEC-02 §12.56) the
+/// client is told by name and the connection ends; otherwise the thread is
+/// simply gone.
+fn unheard(stream: &mut Stream, db: &Db, what: &str) -> String {
+    if !db.retired.load(Ordering::SeqCst) {
+        return what.into();
+    }
+    let detail = format!(
+        "database `{}` is being dropped: it is no longer served",
+        db.key
+    );
+    let _ = send(
+        stream,
+        &Frame::new(
+            FrameType::Error,
+            error_payload(0, codes::NOT_FOUND, "unknown database", &detail),
+        ),
+    );
+    detail
+}
+
 /// What READY hands a session on its connection (§5, §12.38).
 struct Issued {
     /// The raw resume token (empty: the client negotiated no RESUME).
@@ -2232,7 +2582,7 @@ fn bare_cancel(stream: &mut Stream, shared: &Arc<Shared>, frame: Frame) -> Resul
     // answers for the sessions it holds.
     let mut acked = false;
     let mut refused_secret = false;
-    for db in shared.databases.values() {
+    for db in shared.live.databases() {
         let (tx, rx) = sync_channel(1);
         if db
             .requests
@@ -2782,21 +3132,23 @@ fn session_body(
                 };
                 Frame::new(kind, payload)
             }
-            // DEC-44: the database lifecycle is the Host's — this listener
-            // serves one database and reaches no registry. Said plainly,
-            // until the Host's arms exist (TASKS.md T-515).
-            FrameType::DatabaseList
+            // DEC-44, DEC-54: the database lifecycle is the Host's. The
+            // session's database authorizes the verb at the kernel's own
+            // gate, and the Host's arm runs it with the listener in hand.
+            ft @ (FrameType::DatabaseList
             | FrameType::DatabaseStatus
             | FrameType::DatabaseCreate
-            | FrameType::DatabaseDrop => Frame::new(
-                FrameType::Error,
-                error_payload(
-                    request_id,
-                    codes::INTERNAL,
-                    "the database lifecycle",
-                    "not served over the wire by this listener yet",
-                ),
-            ),
+            | FrameType::DatabaseDrop) => {
+                let verb = match ft {
+                    FrameType::DatabaseList => LifecycleVerb::List,
+                    FrameType::DatabaseStatus => LifecycleVerb::Status,
+                    FrameType::DatabaseCreate => LifecycleVerb::Create,
+                    _ => LifecycleVerb::Drop,
+                };
+                let key = tlv.as_ref().and_then(|t| t.get_str(op::KEY));
+                lifecycle(shared, line, request_id, verb, key, max_frame)
+                    .unwrap_or_else(|e| Frame::new(FrameType::Error, error_from(request_id, &e)))
+            }
             _ => Frame::new(
                 FrameType::Error,
                 error_payload(
@@ -3233,6 +3585,146 @@ fn kernel_watch(
     rx.recv()
         .map_err(|_| KernelError::new(codes::INTERNAL, "", "no reply"))?
         .map_err(|p| error_of(&p))
+}
+
+/// The database lifecycle's frames (SPEC-02 §12.54, DEC-44): the Host's,
+/// authorized through the session's database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LifecycleVerb {
+    List,
+    Status,
+    Create,
+    Drop,
+}
+
+impl LifecycleVerb {
+    /// As the registry spells the frame — and as the AUTHZ record names it.
+    fn name(self) -> &'static str {
+        match self {
+            LifecycleVerb::List => "DATABASE_LIST",
+            LifecycleVerb::Status => "DATABASE_STATUS",
+            LifecycleVerb::Create => "DATABASE_CREATE",
+            LifecycleVerb::Drop => "DATABASE_DROP",
+        }
+    }
+}
+
+/// The lifecycle's gate through the queue (SPEC-02 §12.54, §12.56): the
+/// kernel thread asks `administer` of the session's subject — the ceiling
+/// AND the catalog's grant — and journals a refusal as a denied read's. An
+/// allow writes nothing; it answers with the subject's name.
+fn kernel_authorize(
+    db: &Db,
+    session: u64,
+    request_id: u64,
+    verb: &'static str,
+) -> Result<String, KernelError> {
+    let (tx, rx) = sync_channel(1);
+    db.requests
+        .send(Request::Authorize {
+            session,
+            request_id,
+            verb,
+            reply: tx,
+        })
+        .map_err(|_| KernelError::new(codes::INTERNAL, verb, "the kernel thread is gone"))?;
+    rx.recv()
+        .map_err(|_| KernelError::new(codes::INTERNAL, verb, "no reply"))?
+        .map_err(|p| error_of(&p))
+}
+
+/// The database lifecycle's arm (SPEC-02 §12.54, §12.56 — DEC-44, DEC-54).
+/// A request without the `key` its frame carries is refused before anything
+/// is authorized; the verb is authorized at the session's database, by the
+/// kernel's own gate; and the Host the listener was started with runs it —
+/// a listener without one says so by name. A refusal keeps its code; the
+/// reply is one frame, or `LIMIT_EXCEEDED` naming the clamp.
+fn lifecycle(
+    shared: &Arc<Shared>,
+    line: &Line,
+    request_id: u64,
+    verb: LifecycleVerb,
+    key: Option<&str>,
+    max_frame: u64,
+) -> Result<Frame, KernelError> {
+    let name_of = || {
+        key.ok_or_else(|| {
+            KernelError::new(
+                codes::INVALID_KEY,
+                verb.name(),
+                "the request carries no `key`: it names the database",
+            )
+        })
+    };
+    if verb != LifecycleVerb::List
+        && let Err(refused) = name_of()
+    {
+        return Err(refused);
+    }
+    let owner = kernel_authorize(&line.db, line.session, request_id, verb.name())?;
+    let host = shared.lifecycle.as_ref().ok_or_else(|| {
+        KernelError::new(
+            codes::INTERNAL,
+            verb.name(),
+            "this listener was started without a Host's registry: the database lifecycle is \
+             `latticedb serve`'s, or a host's that gives its listener one",
+        )
+    })?;
+    let listener = &shared.live;
+    let fields = match verb {
+        LifecycleVerb::List => host.list().map(|listed| {
+            let mut t = TlvMap::new();
+            operator::put_databases(&mut t, &listed);
+            t
+        }),
+        LifecycleVerb::Status => host.status(name_of()?).map(|status| {
+            let mut t = TlvMap::new();
+            operator::put_database_status(&mut t, &status);
+            t
+        }),
+        LifecycleVerb::Create => host.create(listener, name_of()?, &owner).map(|created| {
+            let mut t = TlvMap::new();
+            operator::put_created(&mut t, &created);
+            t
+        }),
+        LifecycleVerb::Drop => {
+            host.drop_database(listener, name_of()?, &line.db.key)
+                .map(|dropped| {
+                    let mut t = TlvMap::new();
+                    operator::put_dropped(&mut t, &dropped);
+                    t
+                })
+        }
+    };
+    let answer = fields
+        .map(|mut t| {
+            t.put_u64(REQUEST_ID, request_id);
+            Frame::new(FrameType::Ack, t.encode())
+        })
+        .map_err(|refusal| KernelError::new(refusal.code, &refusal.hint, &refusal.detail))
+        .and_then(|ack| {
+            within_clamp(
+                ack,
+                max_frame,
+                verb.name(),
+                "raise max_frame, or list the registry on the Host",
+            )
+        });
+    // Past the kernel's gate, a refusal is the Host's: said in its log, as
+    // the kernel's denials are said in theirs.
+    if let Err(refused) = &answer {
+        tracing::warn!(
+            target: "latticedb::host",
+            event = "host.database_refused",
+            verb = verb.name(),
+            database = key.unwrap_or(""),
+            session = line.session,
+            code = refused.code,
+            reason = %refused.detail,
+            "the database lifecycle was refused by the Host"
+        );
+    }
+    answer
 }
 
 /// An operator's verb through the queue (SPEC-02 §12.54, DEC-44): the
@@ -3742,14 +4234,30 @@ fn kernel_thread(
     db: Arc<Db>,
     mut kernel: Kernel,
     requests: Receiver<Request>,
-    back: SyncSender<(String, Kernel)>,
+    back: Sender<(String, Option<Kernel>)>,
     shared: Arc<Shared>,
 ) {
     let mut sessions: BTreeMap<u64, SessionState> = BTreeMap::new();
     let mut resumable: BTreeMap<String, Resumable> = BTreeMap::new();
+    // Set when a DROP takes this database out of the listener: the loop
+    // ends here, and the kernel is closed instead of handed back.
+    let mut retiring: Option<SyncSender<Result<(), Retire>>> = None;
     while let Ok(req) = requests.recv() {
         match req {
             Request::Shutdown => break,
+            Request::Retire { reply } => {
+                // Not under a session (SPEC-02 §12.56): a connected one
+                // holds the database here, and the thread serves on. The
+                // check and the end are one step on this thread — no
+                // session opens between them.
+                if !sessions.is_empty() {
+                    let held = u32::try_from(sessions.len()).unwrap_or(u32::MAX);
+                    let _ = reply.send(Err(Retire::Sessions(held)));
+                    continue;
+                }
+                retiring = Some(reply);
+                break;
+            }
             Request::Admin { call, reply } => {
                 let answer = match call {
                     AdminCall::Status => Ok(AdminAnswer::Status(standing_of(kernel.standing()))),
@@ -3929,6 +4437,39 @@ fn kernel_thread(
                         listener,
                     },
                 );
+            }
+            Request::Authorize {
+                session,
+                request_id,
+                verb,
+                reply,
+            } => {
+                let answer = match sessions.get(&session) {
+                    None => Err(error_payload(
+                        request_id,
+                        codes::AUTH_FAILED,
+                        "no session",
+                        "",
+                    )),
+                    Some(state) => match kernel.authorize_admin(&state.subject, verb) {
+                        Err(e) => Err(error_payload(request_id, e.code, &e.hint, &e.detail)),
+                        Ok(()) => Ok(state.subject.id.clone()),
+                    },
+                };
+                // A refused verb is said in the host's log, not only to the client.
+                if let Err(payload) = &answer {
+                    let refused = error_of(payload);
+                    tracing::warn!(
+                        target: "latticedb::host",
+                        event = "host.operator_refused",
+                        verb,
+                        session,
+                        code = refused.code,
+                        hint = %refused.hint,
+                        "an operator verb was refused"
+                    );
+                }
+                let _ = reply.send(answer);
             }
             Request::Operator {
                 session,
@@ -4354,12 +4895,26 @@ fn kernel_thread(
             let _ = kernel.rollback_txn(session);
         }
     }
-    let _ = back.send((db.key.clone(), kernel));
+    if let Some(reply) = retiring {
+        // The database is dropped (SPEC-02 §12.56). No connected session
+        // held it; the released ones end for good here — their places under
+        // the cap are free — and the kernel is closed by the thread that
+        // owns it: the writer lock goes with it, before the directory does.
+        for found in resumable.into_values() {
+            finalize(&mut kernel, &shared, found.session, &found.state);
+        }
+        for (session, state) in sessions {
+            finalize(&mut kernel, &shared, session, &state);
+        }
+        // From here a connection that picked the database just before is
+        // answered by name, not closed without a word.
+        db.retired.store(true, Ordering::SeqCst);
+        let _ = reply.send(kernel.close().map_err(|e| Retire::NotClosed(e.to_string())));
+        let _ = back.send((db.key.clone(), None));
+        return;
+    }
+    let _ = back.send((db.key.clone(), Some(kernel)));
 }
-
-/// The subject the Host advances journal time under (SPEC-03 §9.12): time is
-/// a global fact the Host owns, never a session's private view.
-const TIME_SUBJECT: &str = "host";
 
 /// A read as the kernel runs it, with what a fetch's first frame resolved:
 /// the allowance it runs on from its next frames (§12.13 b). `None` for

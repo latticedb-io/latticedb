@@ -133,7 +133,8 @@ notes = [
 
 [set."latticedb.host_serve"]
 notes = [
-  "One test of six drives the real `latticedb serve` binary: start → serve → SIGTERM → lock released → socket gone. Not covered on the binary: a crash mid-serve, a restart with a torn tail under load, SIGHUP. The first two are **T-501** (compaction under load, M5) and **T-506**'s corruption cases in-process; SIGHUP has no task — the reload trigger is the admin plane's (`ReloadPolicyTable`, T-401).",
+  "**The database lifecycle over the wire** (SPEC-02 §12.54, §12.56; DEC-44, DEC-54): six tests through `host_serve::start` — the code the binary's `serve` runs, without its signal loop — and `lattice-client` over the real socket, by SCRAM. Shown: the registry read as the embedded tool reads it; a database created over the wire born owned and served at once; DROP closing what the Host serves, refused under a session by count and for the asking session's own database, refused by the embedded rules under another writer, and what a refused one leaves; all four verbs refused without `administer`, four denials journaled. **Known gap:** the re-serve after a drop refused in the instant the kernel is unlocked has no test — that instant cannot be made to order; the path that re-registers nothing is the one shown.",
+  "One test of the set drives the real `latticedb serve` binary: start → serve → SIGTERM → lock released → socket gone. Not covered on the binary: a crash mid-serve, a restart with a torn tail under load, SIGHUP. The first two are **T-501** (compaction under load, M5) and **T-506**'s corruption cases in-process; SIGHUP has no task — the reload trigger is the admin plane's (`ReloadPolicyTable`, T-401).",
   "The binary is started with `--profile dev` (text logs): its pair is matched on time and events only. No id check runs for it.",
 ]
 
@@ -194,6 +195,7 @@ notes = [
 notes = [
   "The listener runs inside the test process, not as the `latticedb serve` binary: what the binary adds (the registry, the auth files read from disk, SIGTERM) is `host_serve`'s one binary test.",
   "WPT-8.3's zero-copy JVM read is the SDK's half (**T-311**); from Rust the same test reads Arrow IPC into memory.",
+  "**A database joins a running listener and leaves it** (SPEC-02 §12.56): `Live::attach` and `Live::retire` by hand — served at once, refused under a session and served on untouched, closed by its own thread when it leaves; the connection that picked the database just before its drop is answered `NOT_FOUND` by name; nothing joins or leaves a stopping listener. The lifecycle verbs themselves are not asked here: this listener has no registry (`latticedb.operator_block`, `latticedb.host_serve`).",
 ]
 
 [set."lattice-client.connect_string"]
@@ -230,7 +232,7 @@ notes = [
 
 [set."latticedb.operator_block"]
 notes = [
-  "**The operator block over the wire** (SPEC-02 §12.54–§12.55; DEC-44, DEC-45): STATUS, CHECKPOINT, ADVANCE_TIME and REINDEX answered to a session that holds `administer`, and refused FORBIDDEN — by its ceiling, by its grant — to one that does not, every refusal journaled as its own `AUTHZ` unit; the ACKs of ROW_APPEND and ACTION; PARAMS' `server_version`; the lifecycle frames refused by name until the Host's arms exist.",
+  "**The operator block over the wire** (SPEC-02 §12.54–§12.55; DEC-44, DEC-45): STATUS, CHECKPOINT, ADVANCE_TIME and REINDEX answered to a session that holds `administer`, and refused FORBIDDEN — by its ceiling, by its grant — to one that does not, every refusal journaled as its own `AUTHZ` unit; the ACKs of ROW_APPEND and ACTION; PARAMS' `server_version`; the database lifecycle on a listener started WITHOUT a registry — the frame's own fault before any gate (a request with no `key`), the kernel's gate refusing a session without `administer` before the registry is missed, then `INTERNAL` by name. The Host's own arms are the `latticedb.host_serve` set's.",
   "The listener runs inside the test process, without the Host's clock loop: journal time moves only by an operator's word here. A word ahead of a RUNNING clock is `latticedb`'s `host_serve` set's to show.",
   "A checkpoint that FAILS has no test: nothing here can make one fail, so STATUS's `checkpoint_failures` is compared with the kernel's own zero only. No task owns a failing checkpoint.",
   "The host's `clock.re_anchored` and `host.operator_refused` log lines are not asserted: no test reads the host's log for them.",

@@ -591,3 +591,85 @@ fn a_failed_create_burns_its_id_and_leaves_no_directory() {
         1
     );
 }
+
+/// SPEC-02 §12.56 (DEC-54), ED-94: a registered database whose directory
+/// is gone unregisters and answers dropped — nothing is there to lock or to
+/// remove. (The embedded `database drop` refused it with an I/O error, so
+/// the entry went away by hand only.) No id moves, and the key is free
+/// again under a fresh one.
+#[test]
+fn a_registered_database_with_no_directory_unregisters() {
+    let dir = test_dir("drop-absent");
+    let options = options();
+    let mut host = Host::open(&dir).expect("host");
+    host.create_database("pm", &options).expect("pm");
+    let next = host.next_database_id();
+    std::fs::remove_dir_all(dir.join("pm")).expect("the directory goes by hand");
+    assert!(!host.list()[0].present, "registered, and absent");
+
+    let dropped = host.drop_database("pm").expect("unregisters");
+    assert_eq!((dropped.key.as_str(), dropped.database_id), ("pm", 1));
+    assert!(host.list().is_empty(), "the entry went with the verb");
+    assert_eq!(host.next_database_id(), next, "no id moved");
+    assert!(
+        !registry_text(&dir).contains("[databases.pm]"),
+        "the file says it: {}",
+        registry_text(&dir)
+    );
+    let again = host.create_database("pm", &options).expect("pm again");
+    assert_eq!(again.database_id, 2, "a fresh id, never the retired one");
+}
+
+/// SPEC-02 §12.56 (DEC-54): a database is born owned where its owner is
+/// named. `init`'s first database and one created over the wire take the
+/// first grant from the trusted host — the role `owner`, every scope,
+/// granted to the subject on the whole database — between the create and
+/// the register: a registered database always opens, and always has its
+/// owner. The embedded tool's create makes no grant.
+#[test]
+fn a_database_is_born_owned_where_its_owner_is_named() {
+    let dir = test_dir("owned");
+    let options = options();
+    let mut host = Host::open(&dir).expect("host");
+    let created = host
+        .create_database_owned("pm", &options, "alice")
+        .expect("pm, owned");
+    assert_eq!(created.database_id, 1);
+
+    let (owned, _) = host.open_database("pm", options.clone()).expect("opens");
+    let catalog = &owned.state().schema.catalog;
+    assert_eq!(
+        catalog
+            .roles
+            .get(&key("owner"))
+            .map(|role| role.scopes.clone()),
+        Some(vec![
+            Scope::ReadSubtree,
+            Scope::WriteStructure,
+            Scope::WriteAttribute,
+            Scope::InvokeAction,
+            Scope::Administer
+        ]),
+        "the owner role holds every scope"
+    );
+    assert_eq!(
+        catalog.grants,
+        vec![Grant {
+            role: key("owner"),
+            subject: "alice".into(),
+            target: GrantTarget::Database,
+        }],
+        "granted to the named subject alone, on the whole database"
+    );
+    let owned_lsn = owned.last_lsn();
+    assert_eq!(owned_lsn, 6, "two units: the role, and the grant");
+    owned.close().expect("close");
+
+    host.create_database("ops", &options)
+        .expect("the embedded create");
+    let (plain, _) = host.open_database("ops", options).expect("opens");
+    let catalog = &plain.state().schema.catalog;
+    assert!(catalog.roles.is_empty() && catalog.grants.is_empty());
+    assert_eq!(plain.last_lsn(), 0, "the trusted tool grants explicitly");
+    plain.close().expect("close");
+}

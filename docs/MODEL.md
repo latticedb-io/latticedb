@@ -848,11 +848,43 @@ checkpoint makes a stream seek again.
   `Kernel::authorize_admin` is their gate. ADVANCE_TIME is `Command::AdvanceTime`
   and passes `execute`'s own gate for commands — the same check, `administer` at the
   database — journaled as every command is: a deny as a unit of its own, an allow's
-  record closing the word's unit (SPEC-03 §9.12a). The lifecycle verbs are
-  authorized the same way through the session's database and then run by the Host — a
-  database created while the Host runs is served at once (ED-52's live-registry half).
-  *Status (2026-12-10, T-515):* STATUS, ADVANCE_TIME, CHECKPOINT and REINDEX answer
-  over the wire; the lifecycle verbs are refused honestly until the Host's arms exist.
+  record closing the word's unit (SPEC-03 §9.12a). *Status (2026-12-10, T-515):*
+  STATUS, ADVANCE_TIME, CHECKPOINT and REINDEX answer over the wire.
+- **[S] The lifecycle verbs are the Host's — DEC-54 (SPEC-02 §12.56), done
+  2026-12-11 (T-515's last step).** Authorized through the session's
+  database, at the kernel's own gate — `administer` in the ceiling AND the
+  catalog's grant; a deny is journaled as a denied read's, an allow writes
+  nothing — and then run by the Host the listener was started with
+  (`Lifecycle`); a listener without one refuses them `INTERNAL`, by name,
+  after the gate. A request without the `key` its frame carries is refused
+  `INVALID_KEY` before any gate.
+  - **[S]** `path` is the registry's: relative to the Host directory, in
+    LIST, STATUS and CREATE alike.
+  - **[S] CREATE makes a database born owned**: the Host, as the trusted
+    host, makes the first grant — the role `owner` with every scope,
+    granted to the creating session's subject on the whole database —
+    between the create and the register (the two units `init` writes). It
+    is served at once, whatever `--database` narrowed at start: a kernel
+    thread, and a clock loop with it. The embedded `database create` makes
+    no grant — the tool is the trusted host itself.
+  - **[S] DROP of a database the Host serves**: the Host is its writer and
+    steps aside — the kernel is closed first, the writer lock with it, its
+    clock loop ended — and the embedded `database drop` runs as it is. Not
+    under a session: a database with a connected session open on it is
+    refused `IN_USE` (`0x031C`) naming how many — the asking session's own
+    database, always. A session whose connection ended holds nothing. A
+    registered entry with no directory unregisters. A drop refused after
+    the kernel closed (another writer in the instant it was unlocked)
+    serves the database again; one that unregisters and cannot remove the
+    directory leaves what the embedded leaves — the entry gone, the
+    directory there, visible.
+  - **[D]** The session check and the end are one step on the kernel
+    thread: no session opens between them. A connection that picked the
+    database just before is answered `NOT_FOUND` by name, never closed
+    without a word.
+  - **[S] A `u32` of the block — and of DEC-45's tags — is four bytes**,
+    as every `u32` tag on the wire; eight do not decode (§11 has the
+    guess). `present` and `dropped` are 0 or 1.
 - **[S]** A client sends an operator frame only to a host whose PARAMS say minor 1
   or later: `lattice-client` refuses it before a frame leaves
   (`ClientError::Minor`).
@@ -1023,3 +1055,10 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-515 Host clock | the clock loop's "any error from a tick = the kernel thread is gone" read as harmless: the Host's own clock never lands behind the journal | an operator's ADVANCE_TIME ahead of the clock makes the Host's next tick `NOT_MONOTONE`: the loop STOPPED, at debug level — journal time would have stood still for the rest of the Host's life | `TickRefused::Behind { now_us }` → `JournalClock::re_anchor`; `host_serve::an_operators_advance_time_moves_journal_time_and_the_host_clock_follows` (fails in 10 s without it); ED-91 |
 | T-515 wire | `GraphView::attributes` read as naming every attribute the view has | it names what the SCALAR cells hold; `vectors` counts every cell at any key — a vector with no cell at `k = 0` anywhere is in the one list's reach and not the other's | `GraphView::vector_attrs` (`lattice_tx::read`), read by `arrow::snapshot_batches`; ED-93; the regression test in `latticedb` `reads` |
 | T-515 wire | ACTION's `cancelled` entries written in DEC-45 as `{node, transition}` — read off the tool's field name | the kernel answers `(node, reason)`: the engine's own string, `cancel_siblings: superseded by NodeId(3)`; the embedded tool prints only the count, so nothing had ever read an entry | the tag is `reason` (`control::tags::REASON`, `0x009B`); DEC-45 (2) corrected the same day, before release; `operator_block::an_actions_ack_carries_where_it_came_from_what_it_spawned_and_what_it_cancelled` |
+| T-515 wire | the operator block's and DEC-45's `u32` fields written in EIGHT bytes and read in eight — `u64::from(x).to_le_bytes()`, the convenience of `put_u64` | DEC-44 and DEC-45 declare `(u32)`, and every other `u32` tag on the wire is four bytes (`CREDIT`, a command's `node`): a private agreement of the two halves, which a client written from the spec could not have joined — a STATUS's `database_id` was unreadable to it | four bytes both ways (`operator::put_u32`, `need_u32`), the eight-byte form refused by name; pinned by `lattice-wire`'s unit tests; SPEC-02 §12.56 (11) |
+| T-515 spec | DEC-44's reply list read as right as it was written | it gave `0x01AE` to `journal_offset` AND to `dropped`; two tags cannot share a number — the registry had `0x01AD` for `journal_offset` and the golden pinned it | the text corrected, the registry's number stands; §12.56 (1) |
+| T-515 listener | "DATABASE_DROP removes one by the embedded `database drop`'s own rules" read as "call it as it is" | on a served database the HOST is the writer that rule refuses: every wire DROP would have said "open in another writer" and named the Host's own pid | the Host steps aside — closes the kernel first — and the rule that stays is the one it was for: not under a session, `IN_USE`; §12.56 (6) |
+| T-515 Host | "served at once" read as "attached to the listener" | a created database's catalog is empty — no role, no grant — so nobody but the trusted tool could have used it over the wire: a trap dressed as a database | born owned: the first grant to the creating session's subject, as `init`'s; §12.56 (5); `host::first_grant` |
+| T-515 wire | "a database's path on the Host" read as the embedded tool's joined path | that path is wherever the tool was started from (`--dir` may be relative); the registry's is one value | the registry's path, relative to the Host directory; §12.56 (2) |
+| T-322 host | `database drop` of a registered database with no directory — never read | `LOCK` was opened with `create` in a directory that is not there: an I/O error, and the entry went away by hand only | unregisters and answers dropped; ED-94; §12.56 (7) |
+| T-515 listener | a connection opening on a database being dropped: the reply's ABSENCE was answered by name (`NOT_FOUND`), and read as the only way the thread is gone | one fact has two failure paths: the `send` fails once the kernel thread has dropped its receiver, the `recv` before — the send's failure closed the stream without a word, and three whole suites passed while 32 of 60 isolated runs failed | both paths through `unheard`; `serve::a_database_joins_a_running_listener_and_leaves_it`, looped alone |

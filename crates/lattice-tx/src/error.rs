@@ -43,6 +43,10 @@ pub mod codes {
     /// A client on the wrong listener (SPEC-02 §1, WPT-1.2): the data plane's
     /// protocol on the admin listener, or HTTP/2 on a data-plane one.
     pub const WRONG_PLANE: u16 = 0x031B;
+    /// A removal refused because something live holds what it would remove
+    /// (SPEC-02 §12.56): a database open in another writer, or with a
+    /// session open on it.
+    pub const IN_USE: u16 = 0x031C;
     pub const INTERNAL: u16 = 0x03FF;
 
     /// Registry name of a code (`""` for codes outside the registry).
@@ -75,6 +79,7 @@ pub mod codes {
             LIMIT_EXCEEDED => "LIMIT_EXCEEDED",
             NO_OPEN_TXN => "NO_OPEN_TXN",
             WRONG_PLANE => "WRONG_PLANE",
+            IN_USE => "IN_USE",
             INTERNAL => "INTERNAL",
             _ => "",
         }

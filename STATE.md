@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-10 (T-515: four steps done and in review, the lifecycle verbs' Host arms its last piece; T-514, T-525 and T-526 in review; SQ-82 and ED-90 open for the owner) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-11 (T-515 is whole and in `review` — its last step, the Host's arms of the database lifecycle, DEC-54; T-514, T-525 and T-526 in `review`; SQ-82 and ED-90 open for the owner) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,17 +10,48 @@
 
 ## Where we are
 
-- **START HERE: T-514, T-525 and T-526 are in `review`; T-515 is four
-  steps in (`review`) and its LAST piece — the lifecycle verbs' Host arms —
-  is next;
-  two questions wait for the owner (SQ-82, ED-90), and neither blocks
-  T-515.** The owner's standing instruction (2026-12-09): *go on with the
+- **START HERE: T-514, T-515, T-525 and T-526 are in `review` — T-515 is
+  WHOLE since 2026-12-11 (tag `t515f-host-arms`); the next task is T-516 —
+  the tool as a network client — and ONE question of the owner's touches it
+  (SQ-82), beside ED-90; neither has an answer yet.** The last step in one
+  paragraph: **DEC-54** (SPEC-02 §12.56) decided, before any code, what
+  DEC-44 had left open — the number `0x01AD`, `path` = the registry's, a
+  code for "in use" (`IN_USE 0x031C`), a database created over the wire
+  BORN OWNED (the role `owner`, every scope, granted to the creating
+  session's subject — `init`'s first grant, now `host::first_grant`) and
+  SERVED AT ONCE under its own clock loop, DROP that closes what the Host
+  serves and is REFUSED UNDER A SESSION (a session cannot drop the database
+  it is connected to), a registered entry with no directory unregisters
+  (ED-94), a registry-less listener refusing `INTERNAL` after the gate —
+  and **a `u32` of the block is FOUR bytes**: T-515's own first steps wrote
+  eight (MODEL §11 has the six guesses). Code: `serve.rs`'s served
+  databases are a shared map behind `Live` (`attach`, `retire`,
+  `advance_time` typing `Away`), `Request::{Authorize, Retire}`,
+  `Db::retired`, the `Lifecycle` trait (`ServeOptions::lifecycle`) and its
+  arm; `host_serve::Registry` + `Clocks` by key (`RunningHost::clock_loops`);
+  `HostError::SessionsOpen`, `refusal()`, `relative_path`,
+  `create_database_owned`; the wire's codecs and the client's four calls.
+  Tests: `host_serve` +6 over a real Host, `host_registry` +2, `serve` +2,
+  `operator_block` rewritten, the wire's and the client's unit tests.
+  **899 green ×3 (120 s a run); fmt and clippy clean; 62/62 mutants**
+  (`tools/mutation/mutants_t515f.py` — two first survived and one was
+  BROKEN; the tests followed).
+  **Tell the owner (rule 14): DEC-54 is the lead agent's — six delegated
+  decisions in one entry; the two a client would feel are the born-owned
+  grant (a subject holding `administer` at one database creates another and
+  owns it) and `IN_USE` on a database with a session open on it (the
+  embedded `drop`'s refusal of a database under a writer, kept for
+  sessions; a session cannot drop its own database).** Also found: a
+  denied READ inside an explicit txn moves `write_seq` and refuses the
+  session's own commit — SQ-82's class, noted in its row.
+  The owner's standing instruction (2026-12-09): *go on with the
   rest, auto-approving minor decisions where the option is clear, until
   faced with a real decision; do not stop for any other reason.* The plan
   is TASKS.md §"The client/server plan (2026-12-08)": T-521 ✓ → T-517 ✓ →
   T-513 ✓ (`review`) → T-524 ✓ (`review`) → **T-514 ✓ (`review`)** →
   **T-525 ✓ (`review`)** → **T-526 ✓ (`review`, 2026-12-10 — SQ-81 →
-  DEC-53, opened and done between T-525 and T-515)** → **T-515** → T-516 →
+  DEC-53, opened and done between T-525 and T-515)** → **T-515 ✓ (`review`,
+  2026-12-11)** → T-516 →
   T-520 → T-519 → T-518 → T-522 → T-523.
   **T-526 (2026-12-10; tag `t526-dec53`) is whole:** SQ-81 → **DEC-53**
   (SPEC-02 §12.53; §12.30 revised; §5 carries the pointer; MODEL §8a and
@@ -56,8 +87,8 @@
   **The workspace: 863 green ×3.** Mutants for the three tasks: 42 + 10 +
   20, all killed (`tools/mutation/mutants_t514{f,g,h}.py`, `mutants_t525.py`,
   `mutants_t526.py`).
-  **T-515 (2026-12-10; step 1 `12bbc8d` / `t515a-dec44-45`; step 2
-  `t515b-operator-block`) — in progress.** Step 1: DEC-44 (SPEC-02 §12.54)
+  **T-515's first four steps (2026-12-10; step 1 `12bbc8d` / `t515a-dec44-45`; step 2
+  `t515b-operator-block`) — history, each tagged; the fifth closed it (above).** Step 1: DEC-44 (SPEC-02 §12.54)
   and DEC-45 (§12.55) — the numbers, the registry golden. Step 2: the
   operator block end to end. Two findings from the re-read, fixed first:
   (1) the kernel refused EVERY grant-checked `ADVANCE_TIME` ("journal time
@@ -97,34 +128,14 @@
   on ONE database (wire while served, tool after the listener stopped).
   ED-92 fixed on the way (the tool printed a node's graph as an internal
   id). **886 green ×3; 20/20 mutants** (`mutants_t515e.py`).
-  **Still open in T-515 — the LAST piece: the lifecycle verbs' Host arms**
-  — `DATABASE_LIST`, `DATABASE_STATUS`, `DATABASE_CREATE`, `DATABASE_DROP`
-  (DEC-44; R1; ED-52's live-registry half). Today the listener refuses them
-  by name (`serve.rs`, "not served over the wire by this listener yet").
-  Where to start: `latticedb::host_serve` (`latticedb serve`: the Host's
-  registry, one kernel thread and one clock loop a database,
-  `ServeCommand`, `start`), `latticedb::host::Host` (the registry:
-  `create_database`, `resolve`, `open_database`), the embedded `database
-  list | status | create | drop` (`cli/src/app.rs`) whose refusals the wire
-  answers by name, and DEC-44's text: authorized through the session's
-  database's kernel (`authorize_admin`), then run by the Host; a database
-  created while the Host runs is served at once; the reply shapes are
-  numbered (`0x01A8–0x01AE`; `lattice_wire::operator` has
-  `LISTED_KEY … DROPPED`, no codecs yet).
-  **What the listener is today (read, not yet changed):** `serve_many`
-  builds `Shared.databases: BTreeMap<String, Arc<Db>>` ONCE — a connection
-  picks its `Db` at HELLO (`shared.databases.get(&database)`); the `back`
-  channel that returns kernels is sized at start; each kernel thread owns
-  its sessions; `RunningHost` (`host_serve`) owns the
-  `Arc<ServeHandle>`, one clock loop a database and one `stop` flag for
-  all. So CREATE at runtime needs, at least: a shared, mutable database
-  map; a way to add a kernel thread (and a clock loop) to a running
-  listener and to end one's sessions on DROP; and a hook the connection
-  thread calls after `authorize_admin` — the listener knows no Host
-  (`ServeOptions` carries none today). Decide the shape under AGENTS rule
-  14 and record it (a DEC in SPEC-02 §12.54's entry or a BACKLOG ED) BEFORE
-  coding; the embedded `database list | status | create | drop`
-  (`cli/src/app.rs`) are the law for the refusals by name.
+  **T-515's last piece is done (2026-12-11 — the first entry has it).** What
+  the re-read had listed as needed — a shared mutable database map, a way to
+  add a kernel thread and a clock loop to a running listener and to end a
+  database's sessions on DROP, a hook the connection thread calls after the
+  kernel's gate — became `Live`, `Request::Retire` and `Lifecycle`; what it
+  had not seen — that the Host is the writer the embedded drop refuses, that
+  a created database had no grant, that the block's `u32`s were eight bytes —
+  is DEC-54 and MODEL §11.
   **Decided by the owner and done:** SQ-81 → DEC-53 (T-526, above).
   **Open for the owner — each in BACKLOG with options and a
   recommendation; neither is done here:**
@@ -191,13 +202,39 @@
   that never joins a txn (`SCHEMA_TXN`, `ADVANCE_TIME`) asked inside one
   now ENDS it, where the kernel used to leave it open — because on the
   wire every refusal already did, and the rule is one.
-  **Next: T-515 — the wire's completion** (D7, D8: additive frames for
-  `status`, `checkpoint`, `advance-time`, `reindex` and the database
-  lifecycle; the reply fields the embedded tool prints and the wire did not
-  carry). Re-read first (rule 10): the row, SPEC-02 §7–§8, §12.19–§12.23,
-  §12.54–§12.55 (DEC-44, DEC-45), and TASKS.md's plan decisions R1, R2 —
-  numbers are assigned by DEC in the registry, never guessed. SQ-81 and
-  SQ-82 touch T-516 (the tool's `txn` over the wire), not T-515.
+  **Next: T-516 — the tool as a network client (R5).** Re-read first (rule
+  10): TASKS.md's row and its plan text, including the note T-515 left for it
+  (the embedded `database list | status | create` print two different
+  `path`s; the wire carries the registry's; the embedded create makes no
+  grant where the wire's is born owned — DEC-54 (2), (5)); SPEC-02 §12.16,
+  §12.43, §12.30, §12.53; `docs/CLI.md`. SQ-82 is the owner's and touches
+  T-516's `txn` over the wire (a tick inside an explicit txn refuses its
+  commit `ORDER_CONFLICT`; the workload retries, bounded, until decided) —
+  ask for it in the report, do not wait on it for the rest of T-516. ED-90
+  (the product's own scratch under `/tmp`) is T-516's and T-503's to
+  decide too. In client mode every verb's text and JSON must equal the
+  embedded mode's: the parity file to grow is `cli/tests/wire_parity.rs`.
+  **Lessons of T-515's last step.** (1) A green run before the last edit is
+  no gate: a full suite passed, then one assertion added afterwards failed
+  in the copy's baseline — run what changed after every change. (2) A
+  mutant that survives is the TEST's: one fixture's fields were all zero
+  (a fresh MANIFEST), one guard was already passed by `Session::request`
+  (say what a non-ACK reply does), one was BROKEN by a closure whose error
+  type could not be inferred (a mutant must compile). (3) `tools/mutation`
+  has no filter: a re-run is a selection file — and it needs the copy
+  synced and the baselines green first, every time. (4) Mutation runs keep
+  what killed them: sweep `/tmp/latticedb-*` newer than the run's start by
+  hand (today's red and mutation runs left about 390, swept; the old
+  backlog of 38 644 stays, as decided). (5) A pattern matched against a file `cargo fmt` has reflowed
+  fails: read the lines, then slice by anchors. (6) In zsh a stray word
+  before a command runs as one (`/home fmt:`): read a composite line before
+  it goes. (7) **Loop a new concurrency test ALONE** (`--exact`, and under
+  `--test-threads 8`): the late connection's refusal passed three whole
+  suites and six mutation baselines, and failed 32 of 60 alone — one fact
+  (the kernel thread gone) has two failure paths, `send` and `recv`, and
+  only one was answered by name (MODEL §11). (8) After a fix to a path a
+  mutant covers, the gate is run again whole: baselines, 62 mutants, the
+  suite ×3 — a verdict on an earlier tree is a verdict on that tree.
   **Rules the owner set this session, beyond AGENTS.md:** a problem is
   brought as options with pros and cons and one recommendation, one problem
   at a time; the TODO list is kept current; a stop needs a real decision.

@@ -1689,6 +1689,7 @@ fn a_host_serves_several_databases_and_hello_picks_one() {
             proxy_protocol: false,
             admin: None,
             policy_table_path: None,
+            lifecycle: None,
         },
     )
     .expect("listener");
@@ -1742,6 +1743,217 @@ fn a_host_serves_several_databases_and_hello_picks_one() {
     assert_eq!(back[1].1.logical_us(), 5_000, "beta's did");
     assert_eq!(back[0].1.state().arrays().len(), 1);
     assert_eq!(back[1].1.state().arrays().len(), 2);
+}
+
+/// A database joins a running listener and leaves it (SPEC-02 §12.56) —
+/// what the Host's arms of the lifecycle work with. One that joins is
+/// served at once: HELLO's key picks it, and its writes land in its own
+/// journal. One taken for a DROP is refused under a session and served on
+/// untouched; without one it leaves whole — its kernel is closed by its own
+/// thread, so the writer lock is free — its key is unknown from then on, and
+/// the rest is served on. At a stop only the one that stayed comes back.
+#[test]
+fn a_database_joins_a_running_listener_and_leaves_it() {
+    use latticedb::serve::{Retired, ServeError, Served, serve_many};
+    let fx_a = database("live-a");
+    let fx_b = database("live-b");
+    let fx_c = database("live-c");
+    let policy = PolicyTable {
+        rules: vec![PolicyRule {
+            listener: "uds".into(),
+            database: "any".into(),
+            subject_pattern: "*".into(),
+            source: "any".into(),
+            tls_state: TlsState::Any,
+            methods: vec![AuthMethod::UdsPeer],
+            scope_bound: vec!["all".into()],
+        }],
+    };
+    let mut auth = AuthEngine::new(policy);
+    auth.uds_map.insert(
+        format!("{}:{}", my_uid(), std::process::id()),
+        "alice".into(),
+    );
+    let options = Tune::default();
+    let handle = serve_many(
+        vec![Served {
+            key: "alpha".into(),
+            kernel: opened(&fx_a),
+        }],
+        auth,
+        ServeOptions {
+            uds_path: fx_a.sock.clone(),
+            tcp: None,
+            database: String::new(),
+            listen_backlog: 64,
+            max_frame_bytes: options.max_frame,
+            credit_frames: options.credit_frames,
+            credit_bytes: 1 << 20,
+            keepalive_interval_ms: options.keepalive_ms,
+            keepalive_misses: 3,
+            resume_ttl_s: 300,
+            session_cap_per_subject: 8,
+            queue_bound: 64,
+            clock: Arc::new(|| 42),
+            secret_fn: test_secret,
+            cursor_window_rows: 1024,
+            cursor_window_bytes: 1 << 20,
+            tls: None,
+            proxy_protocol: false,
+            admin: None,
+            policy_table_path: None,
+            lifecycle: None,
+        },
+    )
+    .expect("listener");
+    assert_eq!(handle.keys(), vec!["alpha".to_string()]);
+
+    // It joins: served at once, on a kernel thread of its own.
+    handle
+        .live()
+        .attach("beta".into(), opened(&fx_b))
+        .expect("beta joins");
+    assert_eq!(handle.keys(), vec!["alpha".to_string(), "beta".to_string()]);
+    let mut in_beta = connect_key(&fx_a, "beta", 1);
+    assert_eq!(node_of(&in_beta.create("project", None)), 0, "beta's first");
+    // A key already served is refused, and nothing changes.
+    match handle.live().attach("alpha".into(), opened(&fx_c)) {
+        Err(ServeError::Kernel(reason)) => {
+            assert_eq!(reason, "database `alpha` is already served")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(handle.keys().len(), 2);
+
+    // It leaves — not under a session: the ask is refused by how many are
+    // open, and the database is served on, untouched.
+    match handle.live().retire("beta") {
+        Err(ServeError::SessionsOpen { database, sessions }) => {
+            assert_eq!((database.as_str(), sessions), ("beta", 1));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(node_of(&in_beta.create("project", None)), 1, "served on");
+    in_beta.bye();
+    // A connection that picked `beta` just before it left, and has not
+    // opened its session yet: no session of the kernel thread's, so it does
+    // not hold the database.
+    let mut late = Conn::uds(&fx_a.sock);
+    let _params = hello_named(&mut late, "beta", PIPELINE | WATCH, 64 * 1024);
+    // The kernel thread hears of the BYE after the client sent it.
+    let by = Instant::now() + Duration::from_secs(10);
+    let closed = loop {
+        match handle.live().retire("beta") {
+            Ok(retired) => break retired,
+            Err(ServeError::SessionsOpen { .. }) => {
+                assert!(
+                    Instant::now() < by,
+                    "beta still has a session open on it after 10 s"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("retire beta: {e}"),
+        }
+    };
+    assert_eq!(closed, Retired::Closed);
+    assert_eq!(handle.keys(), vec!["alpha".to_string()]);
+    // The connection that picked it just before opens its session now:
+    // answered by name, not closed without a word.
+    match auth_peer(&mut late) {
+        Err(e) => assert!(
+            e.is_refused(codes::NOT_FOUND),
+            "the database is unknown to the one who picked it: {e}"
+        ),
+        Ok(_) => panic!("a session opened on a database that was dropped"),
+    }
+    assert!(late.ends_cleanly(Duration::from_secs(2)));
+
+    // Unknown from then on; never this listener's to take, gamma; the
+    // clock's call on it is away.
+    let mut unknown = Conn::uds(&fx_a.sock);
+    hello_db(&mut unknown, "beta");
+    let err = unknown.recv().expect("refused");
+    assert_eq!(error_of(&err).0, codes::NOT_FOUND);
+    assert!(unknown.closes_within(Duration::from_secs(2)));
+    assert_eq!(
+        handle
+            .live()
+            .retire("gamma")
+            .expect("never this listener's"),
+        Retired::NotServed
+    );
+    assert!(matches!(
+        handle.advance_time("beta", 5_000),
+        Err(ServeError::Away { database }) if database == "beta"
+    ));
+
+    // The rest is served on.
+    let mut in_alpha = connect_key(&fx_a, "alpha", 2);
+    assert_eq!(
+        node_of(&in_alpha.create("project", None)),
+        0,
+        "alpha's first"
+    );
+    in_alpha.bye();
+
+    // At a stop the one that stayed comes back. The one that left closed
+    // its own kernel — by the thread that owned it — so its writer lock is
+    // free, and what was written on it is in its journal.
+    let back = handle.shutdown_all().expect("kernels back");
+    assert_eq!(
+        back.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        vec!["alpha"]
+    );
+    assert_eq!(back[0].1.state().arrays().len(), 1);
+    drop(back);
+    let (beta, _) = Kernel::open(&fx_b.dir, fx_b.options.clone()).expect("beta's lock is free");
+    assert_eq!(beta.state().arrays().len(), 2, "both writes landed");
+    beta.close().expect("close");
+}
+
+/// Nothing joins a listener that is stopping (SPEC-02 §12.56). A connection
+/// still in its handshake keeps the listener's shared state alive after the
+/// stop — and a database offered then is refused by name, not left to a
+/// thread that nobody would stop or ask for its database back.
+#[test]
+fn nothing_joins_a_listener_that_is_stopping() {
+    use latticedb::serve::ServeError;
+    let fx = database("stopping");
+    let fx_other = database("stopping-other");
+    // A long keepalive: a handshake gets interval × misses for its budget,
+    // so a connection that stops after HELLO holds the listener for minutes.
+    let tune = Tune {
+        keepalive_ms: 60_000,
+        ..Tune::default()
+    };
+    let handle = start(&fx, tune, uds_peer_engine(), false);
+    let live = Arc::clone(handle.live());
+    let mut parked = Conn::uds(&fx.sock);
+    let _params = hello(&mut parked, PIPELINE | WATCH, 64 * 1024);
+    let kernel = opened(&fx_other);
+    let back = handle.shutdown().expect("the database back");
+    assert_eq!(back.database_id(), 1, "the one that stayed came back");
+    back.close().expect("close");
+
+    // The parked connection still holds the listener's shared state: the
+    // stop is what refuses, by name.
+    match live.attach("other".into(), kernel) {
+        Err(ServeError::Kernel(reason)) => {
+            assert_eq!(reason, "the listener is stopping")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(live.keys(), vec!["db".to_string()], "nothing joined");
+    // Nor leaves: a drop asked of a stopping listener is refused by the
+    // stop, before anything is taken.
+    match live.retire("db") {
+        Err(ServeError::Kernel(reason)) => {
+            assert_eq!(reason, "the listener is stopping")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(live.keys(), vec!["db".to_string()], "nothing left");
+    drop(parked);
 }
 
 /// §12.21 with §12.24: the kernel thread wakes an idle connection — the

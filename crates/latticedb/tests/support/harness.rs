@@ -394,6 +394,7 @@ fn try_start(
             }),
             cursor_window_rows: tune.cursor_window_rows,
             cursor_window_bytes: tune.cursor_window_bytes,
+            lifecycle: None,
         },
     )
 }

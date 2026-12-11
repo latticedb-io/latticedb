@@ -2,32 +2,44 @@
 //! (ARCHITECTURE §4, §8; SPEC-02 §10, §12.26; SPEC-03 §9.12). A real Host
 //! directory with two registered databases, real auth files, the listener
 //! over both, a clock loop per database — and the binary itself, stopped by
-//! SIGTERM.
+//! SIGTERM. And T-515's last step (SPEC-02 §12.54, §12.56 — DEC-44, DEC-54):
+//! the database lifecycle over the wire, read through `lattice-client` from
+//! a real Host — the registry as the embedded tool reads it, a database
+//! created over the wire owned and served at once, DROP closing what the
+//! Host serves and refusing under a session, every refusal by its code and
+//! the embedded refusal's own words.
 
 #[path = "../../lattice-tx/tests/common/mod.rs"]
 mod common;
 
 use common::{key, schema_ops, subject};
+use lattice_client::request::ack_of;
+use lattice_client::{ClientError, Credentials, Options, Request};
 use lattice_core::ids::NodeId;
+use lattice_core::value::Value;
 use lattice_schema::entities::*;
 use lattice_schema::txn::SchemaOp;
 use lattice_storage::journal::{self, RecordKind};
+use lattice_storage::manifest;
+use lattice_tx::codes;
 use lattice_tx::{Command, Kernel, KernelOptions, Record, RecordData};
 use lattice_wire::control::operator_tags as op;
+use lattice_wire::control::tags::{ERROR_CODE, ERROR_DETAIL, ERROR_HINT};
 use lattice_wire::frame::{Frame, FrameType};
-use lattice_wire::handshake::WIRE_PROTOCOL_VERSION;
+use lattice_wire::handshake::{Capabilities, WIRE_PROTOCOL_VERSION};
 use lattice_wire::operator;
 use lattice_wire::secrets::SecretsFile;
 use lattice_wire::tlv::TlvMap;
 use latticedb::config::{HostConfig, profiles::load_profile};
-use latticedb::host::Host;
+use latticedb::host::{Host, HostError};
 use latticedb::host_serve::{
-    HostServeError, SERVE_USAGE, ServeCommand, THREADS_SESSION_CEILING, load_auth_engine,
-    parse_args, start,
+    HostServeError, RunningHost, SERVE_USAGE, ServeCommand, THREADS_SESSION_CEILING,
+    load_auth_engine, parse_args, start,
 };
 use latticedb::kernel_options::{kernel_options, monotonic_clock};
 use latticedb_tests::alone::alone;
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -940,4 +952,720 @@ fn the_admin_listener_follows_the_config_and_needs_the_tls_files() {
         start(&command_for(&config, &dir, &[])).expect("the Host starts without an admin plane");
     assert!(running.admin_address().is_none(), "no key, no listener");
     running.stop().expect("stop");
+}
+
+// -- the database lifecycle over the wire (SPEC-02 §12.54, §12.56) -----------------
+
+/// The auth files of a Host whose every database admits two SCRAM subjects
+/// on the UDS listener: `alice`, granted every scope on `alpha` and `beta`
+/// by `two_databases`, and `bob`, granted nothing.
+fn write_scram_auth(dir: &Path) {
+    std::fs::write(
+        dir.join("policies.toml"),
+        "# every database, by SCRAM: the ceiling is the rule's, the right is the grant's\n\
+         [[rules]]\n\
+         listener = \"uds\"\n\
+         database = \"any\"\n\
+         subject = \"*\"\n\
+         source = \"any\"\n\
+         tls = \"any\"\n\
+         method = \"scram_sha_256\"\n\
+         scope = [\"all\"]\n",
+    )
+    .expect("policy table");
+    let mut secrets = SecretsFile::default();
+    for user in ["alice", "bob"] {
+        secrets
+            .set_password(user, "s3cret", &[0x42; 16])
+            .expect("the verifier");
+    }
+    secrets
+        .save(&dir.join("secrets.toml"))
+        .expect("secrets file");
+    std::fs::write(dir.join("identity.toml"), "[uds]\n").expect("identity map");
+}
+
+fn alice() -> Credentials<'static> {
+    Credentials::Password {
+        username: "alice",
+        password: "s3cret",
+        binding: None,
+    }
+}
+
+fn bob() -> Credentials<'static> {
+    Credentials::Password {
+        username: "bob",
+        password: "s3cret",
+        binding: None,
+    }
+}
+
+fn connection_string(socket: &Path, database: &str) -> String {
+    format!("host={} dbname={database}", socket.display())
+}
+
+/// A session on `database` of the Host at `socket`, as `who`.
+fn session(
+    socket: &Path,
+    database: &str,
+    who: &Credentials<'_>,
+) -> lattice_client::Session<lattice_client::Stream> {
+    let string = lattice_client::connect::parse(&connection_string(socket, database))
+        .expect("the connection string");
+    let options = Options {
+        capabilities: Capabilities::PIPELINE | Capabilities::WATCH,
+        client_max_frame: 64 * 1024,
+        budget: Duration::from_secs(10),
+        resume: None,
+        layout_sockets: None,
+    };
+    lattice_client::open(&string, who, &options).expect("the session")
+}
+
+/// A running Host over `alpha` and `beta` — both `alice`'s — serving
+/// `serve` (none named: every database that is present).
+fn serving(
+    name: &str,
+    serve: &[&str],
+) -> (
+    latticedb_tests::scratch::Scratch,
+    KernelOptions,
+    RunningHost,
+) {
+    let dir = test_host(name);
+    let config = load_profile("dev").expect("dev profile");
+    let options = kernel_options(&config, monotonic_clock());
+    two_databases(&dir, &options);
+    write_scram_auth(&dir);
+    let host = start(&command_for(&config, &dir, serve)).expect("the Host starts");
+    (dir, options, host)
+}
+
+/// A refusal as `(code, hint, detail)`; anything else is not one.
+fn refused<T>(outcome: Result<T, ClientError>) -> (u16, String, String) {
+    match outcome {
+        Err(ClientError::Refused { code, hint, detail }) => (code, hint, detail),
+        Err(e) => panic!("not a refusal: {e}"),
+        Ok(_) => panic!("not refused"),
+    }
+}
+
+/// The refusal the outcome ended in, borrowed.
+fn denial(outcome: Option<&ClientError>) -> (u16, &str, &str) {
+    match outcome {
+        Some(ClientError::Refused { code, hint, detail }) => (*code, hint, detail),
+        Some(e) => panic!("not a refusal: {e}"),
+        None => panic!("not refused"),
+    }
+}
+
+/// Ask for the drop until the session that holds the database is gone —
+/// the kernel thread hears of a BYE after the client sent it.
+fn dropped_when_closed(
+    session: &mut lattice_client::Session<lattice_client::Stream>,
+    key: &str,
+) -> operator::Dropped {
+    let by = Instant::now() + Duration::from_secs(10);
+    loop {
+        match session.database_drop(key) {
+            Ok(dropped) => return dropped,
+            Err(e) if e.is_refused(codes::IN_USE) => {
+                assert!(
+                    Instant::now() < by,
+                    "`{key}` still has a session open on it after 10 s: {e}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("DROP `{key}`: {e}"),
+        }
+    }
+}
+
+/// DATABASE_LIST and DATABASE_STATUS read the registry as the embedded tool
+/// reads it: every database in key order — served or not — its key, id, the
+/// registry's own path and whether it is present; present, what its
+/// MANIFEST says. A refusal carries its code and the embedded refusal's own
+/// words; a registered database with no directory unregisters.
+#[test]
+fn the_registry_is_read_over_the_wire_as_the_embedded_tool_reads_it() {
+    let _alone = alone();
+    let dir = test_host("lifecycle-list");
+    let config = load_profile("dev").expect("dev profile");
+    let options = kernel_options(&config, monotonic_clock());
+    two_databases(&dir, &options);
+    // Registered, and no directory: the entry a hand-made mess leaves.
+    Host::open(&dir)
+        .expect("the Host")
+        .create_database("ghost", &options)
+        .expect("ghost");
+    std::fs::remove_dir_all(dir.join("ghost")).expect("the directory goes by hand");
+    write_scram_auth(&dir);
+    let host = start(&command_for(&config, &dir, &[])).expect("the Host starts");
+    assert_eq!(
+        host.databases(),
+        vec!["alpha".to_string(), "beta".to_string()],
+        "an absent database is not served"
+    );
+
+    let mut on_alpha = session(host.socket(), "alpha", &alice());
+    let listed = on_alpha.database_list().expect("DATABASE_LIST");
+    let embedded = Host::open(&dir).expect("the Host").list();
+    assert_eq!(listed.len(), embedded.len(), "every database, once");
+    for (wire, tool) in listed.iter().zip(&embedded) {
+        assert_eq!(wire.key, tool.key);
+        assert_eq!(wire.database_id, tool.database_id);
+        assert_eq!(wire.path, tool.path.display().to_string());
+        assert_eq!(wire.present, tool.present);
+    }
+    assert_eq!(
+        listed.iter().map(|d| d.key.as_str()).collect::<Vec<_>>(),
+        vec!["alpha", "beta", "ghost"],
+        "in key order, served or not"
+    );
+    assert!(!listed[2].present, "ghost is registered and absent");
+
+    // A MANIFEST that says something: a node with a cell written on `beta`,
+    // and a checkpoint taken over the wire — the last checkpoint's standing
+    // is what DATABASE_STATUS reads, field for field, as the tool reads it.
+    let mut on_beta = session(host.socket(), "beta", &alice());
+    let node = Request::CreateNode {
+        graph: "pm".into(),
+        node_type: "project".into(),
+        parent: None,
+        attrs: vec![("title".into(), Value::str("P").expect("a string"))],
+    }
+    .send_with(&mut on_beta)
+    .expect("a node with a cell");
+    assert_eq!(node.frame_type, FrameType::Ack);
+    on_beta.checkpoint().expect("CHECKPOINT");
+    for key in ["alpha", "beta"] {
+        let status = on_alpha.database_status(key).expect("DATABASE_STATUS");
+        assert_eq!(status.key, key);
+        assert_eq!(
+            status.path, key,
+            "the registry's path: relative to the Host"
+        );
+        assert!(status.present());
+        let said = status.manifest.expect("present: its MANIFEST's fields");
+        let tool =
+            manifest::read_manifest(&dir.join(key)).expect("the MANIFEST, as the tool reads it");
+        assert_eq!(
+            (
+                said.generation,
+                said.snapshot_id,
+                said.schema_epoch,
+                said.journal_offset,
+                said.parts
+            ),
+            (
+                tool.generation,
+                tool.snapshot_id,
+                tool.schema_epoch,
+                tool.journal_offset,
+                tool.parts.len() as u64
+            )
+        );
+    }
+    let beta = on_alpha
+        .database_status("beta")
+        .expect("DATABASE_STATUS")
+        .manifest
+        .expect("present");
+    assert_eq!(
+        (beta.generation, beta.snapshot_id),
+        (2, 2),
+        "one checkpoint"
+    );
+    assert!(beta.parts > 0, "the cell is in a part: {beta:?}");
+    assert!(beta.journal_offset > 0, "{beta:?}");
+    assert!(beta.schema_epoch > 0, "{beta:?}");
+    on_beta.bye().expect("BYE");
+
+    let ghost = on_alpha.database_status("ghost").expect("DATABASE_STATUS");
+    assert_eq!((ghost.database_id, ghost.present()), (3, false));
+    assert_eq!(ghost.manifest, None, "absent: no MANIFEST's fields");
+
+    // An unknown key: `NOT_FOUND`, the known databases in the hint, the
+    // embedded refusal's own sentence as the detail.
+    let tool = Host::open(&dir)
+        .expect("the Host")
+        .resolve("nope")
+        .expect_err("the embedded refusal");
+    let (code, hint, detail) = refused(on_alpha.database_status("nope"));
+    assert_eq!(code, codes::NOT_FOUND);
+    assert_eq!(hint, "known databases: alpha, beta, ghost");
+    assert_eq!(detail, tool.to_string());
+    assert_eq!(
+        detail, "unknown database `nope`; registered: alpha, beta, ghost",
+        "the hint law: an unknown key lists what is registered"
+    );
+
+    // A registered database with no directory unregisters and answers
+    // dropped: nothing is there to lock or to remove.
+    let dropped = on_alpha.database_drop("ghost").expect("DROP ghost");
+    assert_eq!((dropped.key.as_str(), dropped.database_id), ("ghost", 3));
+    let left: Vec<String> = Host::open(&dir)
+        .expect("the Host")
+        .list()
+        .into_iter()
+        .map(|d| d.key)
+        .collect();
+    assert_eq!(left, vec!["alpha", "beta"]);
+    assert!(!dir.join("ghost").exists());
+
+    on_alpha.bye().expect("BYE");
+    host.stop().expect("the Host stops cleanly");
+}
+
+/// A database created over the wire is born owned and served at once: its
+/// creator's session declares its schema and writes where a subject with no
+/// grant on it is refused; the Host lists it; the first grant is in its
+/// journal. The refusals are the embedded create's, by code and by words,
+/// and a refused create writes nothing.
+#[test]
+fn a_database_created_over_the_wire_is_owned_and_served_at_once() {
+    let _alone = alone();
+    let (dir, options, host) = serving("lifecycle-create", &[]);
+    let mut on_alpha = session(host.socket(), "alpha", &alice());
+    assert_eq!(on_alpha.database_list().expect("DATABASE_LIST").len(), 2);
+
+    let created = on_alpha.database_create("gamma").expect("DATABASE_CREATE");
+    assert_eq!(
+        created,
+        operator::Created {
+            key: "gamma".into(),
+            database_id: 3,
+            path: "gamma".into(),
+        },
+        "the registry's path, and the next id"
+    );
+    assert_eq!(
+        host.databases(),
+        vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()],
+        "served at once"
+    );
+
+    // Served at once, and owned: alice does on it what an owner does.
+    let mut on_gamma = session(host.socket(), "gamma", &alice());
+    assert_eq!(on_gamma.status().expect("STATUS").database_id, 3);
+    let reply = Request::SchemaTxn { ops: schema_ops() }
+        .send_with(&mut on_gamma)
+        .expect("the owner declares a schema");
+    assert_eq!(
+        ack_of(&reply).expect("the ACK").schema_epoch,
+        Some(3),
+        "the first grant raised the catalog to epoch 2 before: the role, and the grant"
+    );
+    let project =
+        Request::create_node(&mut on_gamma, "pm", "project", None).expect("the owner writes");
+    assert_eq!(project, 0, "a database of its own: its first node");
+    // bob holds no grant on it: the database is alice's.
+    let mut bob = session(host.socket(), "gamma", &bob());
+    let denied = Request::create_node(&mut bob, "pm", "project", None)
+        .expect_err("nothing of gamma is bob's");
+    assert!(denied.is_refused(codes::FORBIDDEN), "{denied}");
+
+    // The refusals: the embedded create's own words, each with its code.
+    let mut tool = Host::open(&dir).expect("the Host");
+    let again = tool
+        .create_database("gamma", &options)
+        .expect_err("the embedded refusal");
+    let (code, _, detail) = refused(on_alpha.database_create("gamma"));
+    assert_eq!(
+        (code, detail.as_str()),
+        (codes::ALREADY_EXISTS, again.to_string().as_str())
+    );
+    let bad_key = tool
+        .create_database("Bad-Key", &options)
+        .expect_err("the embedded refusal");
+    let (code, hint, detail) = refused(on_alpha.database_create("Bad-Key"));
+    assert_eq!(
+        (code, hint.as_str(), detail.as_str()),
+        (codes::INVALID_KEY, "", bad_key.to_string().as_str())
+    );
+    assert!(
+        detail.starts_with("database key `Bad-Key` is not a valid key"),
+        "{detail}"
+    );
+    // An unregistered directory in the way.
+    std::fs::create_dir(dir.join("stale")).expect("a directory put there by hand");
+    let occupied = tool
+        .create_database("stale", &options)
+        .expect_err("the embedded refusal");
+    let (code, _, detail) = refused(on_alpha.database_create("stale"));
+    assert_eq!(
+        (code, detail.as_str()),
+        (codes::ALREADY_EXISTS, occupied.to_string().as_str())
+    );
+    assert!(detail.contains("exists but is not registered"), "{detail}");
+    // Nothing was written by a refusal: no id burned, nothing registered.
+    assert_eq!(tool.next_database_id(), 4, "only gamma's id was issued");
+    assert_eq!(tool.list().len(), 3);
+    assert!(
+        !dir.join("Bad-Key").exists() && !dir.join("stale").join("MANIFEST").exists(),
+        "a refused create makes no database"
+    );
+
+    // A request without the key its frame carries is refused before
+    // anything is authorized.
+    let id = on_alpha
+        .send(FrameType::DatabaseCreate, &mut TlvMap::new())
+        .expect("sent");
+    let reply = on_alpha.reply_frame().expect("the reply");
+    assert_eq!(reply.frame_type, FrameType::Error);
+    let t = TlvMap::decode(&reply.payload).expect("TLV");
+    assert_eq!(t.get_u64(REQUEST_ID), Some(id), "the id echoes");
+    assert_eq!(
+        t.get(ERROR_CODE),
+        Some(codes::INVALID_KEY.to_le_bytes().as_slice())
+    );
+    assert_eq!(t.get_str(ERROR_HINT), Some("DATABASE_CREATE"));
+    assert_eq!(
+        t.get_str(ERROR_DETAIL),
+        Some("the request carries no `key`: it names the database")
+    );
+
+    on_alpha.bye().expect("BYE");
+    on_gamma.bye().expect("BYE");
+    bob.bye().expect("BYE");
+    host.stop().expect("the Host stops cleanly");
+
+    // The first grant is in the journal: the role `owner`, every scope,
+    // granted to alice on the whole database — and to nobody else.
+    let (gamma, _) = Kernel::open(&dir.join("gamma"), options).expect("gamma closed");
+    let catalog = &gamma.state().schema.catalog;
+    let owner = catalog.roles.get(&key("owner")).expect("the owner role");
+    assert_eq!(
+        owner.scopes,
+        vec![
+            Scope::ReadSubtree,
+            Scope::WriteStructure,
+            Scope::WriteAttribute,
+            Scope::InvokeAction,
+            Scope::Administer
+        ]
+    );
+    assert!(
+        catalog.grants.iter().any(|grant| grant.role == key("owner")
+            && grant.subject == "alice"
+            && grant.target == GrantTarget::Database),
+        "{:?}",
+        catalog.grants
+    );
+    assert!(
+        !catalog.grants.iter().any(|grant| grant.subject == "bob"),
+        "nobody else was granted"
+    );
+    assert_eq!(gamma.state().arrays().len(), 1, "the owner's node is there");
+    gamma.close().expect("close");
+}
+
+/// DROP closes what the Host serves — its kernel and the writer lock with
+/// it — and removes the directory; it is refused under a session, by name
+/// with how many are open, and the asking session's own database is among
+/// the refused. The rest of the Host lives on, and an id is never reissued.
+#[test]
+fn drop_closes_what_the_host_serves_and_refuses_under_a_session() {
+    let _alone = alone();
+    let (dir, options, host) = serving("lifecycle-drop", &[]);
+    assert_eq!(host.clock_loops(), 2, "one a database");
+    let mut on_alpha = session(host.socket(), "alpha", &alice());
+    let mut on_beta = session(host.socket(), "beta", &alice());
+    let also_on_beta = session(host.socket(), "beta", &bob());
+
+    // Not under a session: other connections' — both named by their count...
+    let (code, hint, detail) = refused(on_alpha.database_drop("beta"));
+    assert_eq!(code, codes::IN_USE);
+    assert_eq!(hint, "");
+    assert_eq!(
+        detail,
+        "database `beta` has 2 sessions open on it; close them first — nothing is dropped \
+         from under a session"
+    );
+    assert_eq!(
+        on_beta.status().expect("served on, untouched").database_id,
+        2
+    );
+    // ... nor the asking session's own.
+    let (code, _, detail) = refused(on_alpha.database_drop("alpha"));
+    assert_eq!(code, codes::IN_USE);
+    assert_eq!(
+        detail,
+        "database `alpha` has 1 session open on it — this session among them: a session \
+         cannot drop the database it is connected to; close the other sessions and drop it \
+         from a session on another database"
+    );
+    assert_eq!(
+        host.databases(),
+        vec!["alpha".to_string(), "beta".to_string()],
+        "nothing was dropped"
+    );
+
+    on_beta.bye().expect("BYE");
+    also_on_beta.bye().expect("BYE");
+    let dropped = dropped_when_closed(&mut on_alpha, "beta");
+    assert_eq!((dropped.key.as_str(), dropped.database_id), ("beta", 2));
+    assert!(!dir.join("beta").exists(), "the directory went with it");
+    assert_eq!(host.databases(), vec!["alpha".to_string()]);
+    assert_eq!(host.clock_loops(), 1, "beta's clock loop ended with it");
+    let registered: Vec<String> = Host::open(&dir)
+        .expect("the Host")
+        .list()
+        .into_iter()
+        .map(|d| d.key)
+        .collect();
+    assert_eq!(registered, vec!["alpha"], "unregistered");
+    // HELLO names a database that is gone.
+    let string = lattice_client::connect::parse(&connection_string(host.socket(), "beta"))
+        .expect("the connection string");
+    let gone = match lattice_client::open(
+        &string,
+        &alice(),
+        &Options {
+            capabilities: Capabilities::PIPELINE,
+            client_max_frame: 64 * 1024,
+            budget: Duration::from_secs(10),
+            resume: None,
+            layout_sockets: None,
+        },
+    ) {
+        Ok(_) => panic!("a session on a database that was dropped"),
+        Err(e) => e,
+    };
+    assert!(gone.is_refused(codes::NOT_FOUND), "{gone}");
+    let (code, _, detail) = refused(on_alpha.database_status("beta"));
+    assert_eq!(
+        (code, detail.as_str()),
+        (
+            codes::NOT_FOUND,
+            "unknown database `beta`; registered: alpha"
+        )
+    );
+
+    // The listener lives on: the other session works, and its clock runs.
+    let before = on_alpha.status().expect("STATUS").logical_us;
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        on_alpha.status().expect("STATUS").logical_us > before,
+        "alpha's clock loop is not beta's"
+    );
+
+    // An id is never reissued; an unknown key names what is registered.
+    let again = on_alpha.database_create("beta").expect("created again");
+    assert_eq!(again.database_id, 3, "the dropped id 2 stays retired");
+    assert_eq!(host.clock_loops(), 2, "served at once, under a clock");
+    let (code, _, detail) = refused(on_alpha.database_drop("nope"));
+    assert_eq!(code, codes::NOT_FOUND);
+    assert_eq!(
+        detail, "unknown database `nope`; registered: alpha, beta",
+        "the hint law"
+    );
+
+    on_alpha.bye().expect("BYE");
+    host.stop().expect("the Host stops cleanly");
+    let (alpha, _) = Kernel::open(&dir.join("alpha"), options.clone()).expect("alpha closed");
+    assert!(
+        alpha.logical_us() > 0,
+        "alpha's journal time ran under its clock all along"
+    );
+    alpha.close().expect("close");
+    let (beta, _) = Kernel::open(&dir.join("beta"), options).expect("the new beta closed");
+    assert_eq!(beta.database_id(), 3);
+    assert_eq!(
+        beta.state().arrays().len(),
+        0,
+        "a database of its own: the old one is gone"
+    );
+    beta.close().expect("close");
+}
+
+/// A drop whose directory will not go is refused, and leaves what the
+/// embedded leaves: unregistered first, the directory still there — visible,
+/// and named by a re-create — with the refusal saying why (SPEC-02 §12.56).
+#[test]
+fn a_drop_whose_directory_will_not_go_is_refused_and_unregisters() {
+    let _alone = alone();
+    let (dir, options, host) = serving("lifecycle-stuck", &[]);
+    let mut on_alpha = session(host.socket(), "alpha", &alice());
+    // Every directory under `beta` is made read-only to its owner while the
+    // Host serves it: nothing inside can be unlinked.
+    let mut stuck = vec![dir.join("beta")];
+    let mut queue = vec![dir.join("beta")];
+    while let Some(at) = queue.pop() {
+        for entry in std::fs::read_dir(&at).expect("read_dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stuck.push(path.clone());
+                queue.push(path);
+            }
+        }
+    }
+    for at in &stuck {
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o500))
+            .expect("read-only to its owner");
+    }
+    let outcome = on_alpha.database_drop("beta");
+    for at in &stuck {
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o700))
+            .expect("writable again");
+    }
+    let (code, hint, detail) = refused(outcome);
+    assert_eq!((code, hint.as_str()), (codes::INTERNAL, ""));
+    assert!(
+        detail.starts_with("host i/o: "),
+        "the removal's own failure: {detail}"
+    );
+    assert!(
+        !detail.contains("does not serve it"),
+        "unregistered: there is nothing to serve again — {detail}"
+    );
+
+    // Unregistered first, the directory there: what `database drop` leaves.
+    assert!(dir.join("beta").is_dir(), "the directory stays");
+    let registered: Vec<String> = Host::open(&dir)
+        .expect("the Host")
+        .list()
+        .into_iter()
+        .map(|d| d.key)
+        .collect();
+    assert_eq!(registered, vec!["alpha"], "the entry went first");
+    assert_eq!(
+        host.databases(),
+        vec!["alpha".to_string()],
+        "and the Host does not serve what is not registered"
+    );
+    assert_eq!(host.clock_loops(), 1, "its clock loop ended with it");
+    let (code, _, detail) = refused(on_alpha.database_status("beta"));
+    assert_eq!(
+        (code, detail.as_str()),
+        (
+            codes::NOT_FOUND,
+            "unknown database `beta`; registered: alpha"
+        )
+    );
+    // The leftover is refused by name on a re-create, with the way out.
+    let (code, _, detail) = refused(on_alpha.database_create("beta"));
+    assert_eq!(code, codes::ALREADY_EXISTS);
+    assert!(
+        detail.contains("exists but is not registered")
+            && detail.contains("remove it, then create again"),
+        "{detail}"
+    );
+
+    on_alpha.bye().expect("BYE");
+    host.stop().expect("the Host stops cleanly");
+    let (alpha, _) = Kernel::open(&dir.join("alpha"), options).expect("alpha closed");
+    alpha.close().expect("close");
+}
+
+/// A database the Host does not serve — `--database` left it out — is
+/// dropped by the embedded rules alone: refused `IN_USE` while another
+/// writer holds it, by the embedded refusal's own words, and dropped once
+/// that writer closes it.
+#[test]
+fn a_database_the_host_does_not_serve_is_dropped_by_the_embedded_rules() {
+    let _alone = alone();
+    let (dir, options, host) = serving("lifecycle-narrowed", &["alpha"]);
+    assert_eq!(
+        host.databases(),
+        vec!["alpha".to_string()],
+        "narrowed to alpha"
+    );
+    let mut on_alpha = session(host.socket(), "alpha", &alice());
+    assert_eq!(
+        on_alpha.database_list().expect("DATABASE_LIST").len(),
+        2,
+        "the registry is read whole, served or not"
+    );
+
+    let holder = Host::open(&dir)
+        .expect("the Host")
+        .open_database("beta", options.clone())
+        .expect("the test process opens beta")
+        .0;
+    let (code, hint, detail) = refused(on_alpha.database_drop("beta"));
+    assert_eq!((code, hint.as_str()), (codes::IN_USE, ""));
+    assert_eq!(
+        detail,
+        HostError::InUse {
+            key: "beta".into(),
+            path: dir.join("beta"),
+            held_by: Some(std::process::id()),
+        }
+        .to_string()
+    );
+    assert!(
+        dir.join("beta").join("MANIFEST").exists(),
+        "not dropped from under its writer"
+    );
+    assert!(on_alpha.database_status("beta").is_ok(), "still registered");
+    holder.close().expect("the writer closes it");
+
+    let dropped = on_alpha.database_drop("beta").expect("no writer: dropped");
+    assert_eq!((dropped.key.as_str(), dropped.database_id), ("beta", 2));
+    assert!(!dir.join("beta").exists());
+
+    on_alpha.bye().expect("BYE");
+    host.stop().expect("the Host stops cleanly");
+}
+
+/// A session without `administer` — here by its grant — is refused on all
+/// four by the kernel's own gate, and each denial is journaled: an `AUTHZ`
+/// record naming the verb, a unit of its own. Nothing of it happened.
+#[test]
+fn a_session_without_administer_is_refused_on_the_lifecycle_and_the_denials_are_journaled() {
+    let _alone = alone();
+    let (dir, options, host) = serving("lifecycle-refused", &[]);
+    let mut on_alpha = session(host.socket(), "alpha", &bob());
+    let asked: [(&str, Option<ClientError>); 4] = [
+        ("DATABASE_LIST", on_alpha.database_list().err()),
+        ("DATABASE_STATUS", on_alpha.database_status("alpha").err()),
+        ("DATABASE_CREATE", on_alpha.database_create("gamma").err()),
+        ("DATABASE_DROP", on_alpha.database_drop("beta").err()),
+    ];
+    for (verb, outcome) in &asked {
+        let (code, hint, detail) = denial(outcome.as_ref());
+        assert_eq!(code, codes::FORBIDDEN, "{verb}");
+        assert!(hint.contains("`administer`"), "{verb}: {hint} — {detail}");
+        assert!(
+            detail.contains("no grant covering"),
+            "{verb} does not say it is the grant: {detail}"
+        );
+    }
+    // Nothing of it happened.
+    assert!(!dir.join("gamma").exists());
+    assert_eq!(
+        host.databases(),
+        vec!["alpha".to_string(), "beta".to_string()]
+    );
+    on_alpha.bye().expect("BYE");
+    host.stop().expect("the Host stops cleanly");
+
+    let denies: Vec<Vec<RecordData>> = journal_units(&dir.join("alpha"))
+        .into_iter()
+        .filter(|unit| matches!(unit.first(), Some(RecordData::Authz { allow: false, .. })))
+        .collect();
+    assert_eq!(denies.len(), 4, "one unit of one record per refusal");
+    for (unit, (verb, _)) in denies.iter().zip(&asked) {
+        assert_eq!(unit.len(), 1);
+        let RecordData::Authz {
+            subject,
+            allow,
+            command,
+            scopes,
+            targets,
+            missing,
+        } = &unit[0]
+        else {
+            panic!("{unit:?}")
+        };
+        assert!(!*allow);
+        assert_eq!((subject.as_str(), command.as_str()), ("bob", *verb));
+        assert_eq!(scopes, &vec!["administer".to_string()]);
+        assert_eq!(targets, &vec!["the database".to_string()]);
+        assert_eq!(missing.as_deref(), Some("administer"));
+    }
+    let (alpha, _) = Kernel::open(&dir.join("alpha"), options).expect("alpha closed");
+    alpha.close().expect("close");
 }

@@ -146,7 +146,7 @@ is answered with what it names and exit 2; the parser is the product's
 | `database create <key>` | creates `<host>/<key>/` and registers it with the next id |
 | `database list` | the registry: `key`, `database_id`, `path`, `present` |
 | `database status <key>` | the registry entry and the database's MANIFEST, without opening it |
-| `database drop <key>` | unregisters, then removes the directory |
+| `database drop <key>` | unregisters, then removes the directory — a registered key whose directory is gone unregisters |
 | `database export <key> --to <dir>` | the backup: one checkpoint, then the database's live file set — into a directory that must be empty or absent (below) |
 | `database import <key> --from <dir>` | a restore from an export: verified, copied, opened, replayed twice, registered (below) |
 
@@ -154,6 +154,20 @@ Refused by name: an unknown key (the message lists what is registered), a
 key outside the grammar (exit 2), an unregistered directory in the way,
 `drop` of a database open in another writer, a directory with content and no
 `databases.toml`.
+
+**Over the wire (SPEC-02 §12.54, §12.56 — DEC-44, DEC-54).** The same four
+verbs are frames of the operator block — `DATABASE_LIST`, `DATABASE_STATUS`,
+`DATABASE_CREATE`, `DATABASE_DROP` — asked by a session that holds
+`administer` at its database (`lattice-client`: `Session::database_list`,
+`database_status`, `database_create`, `database_drop`), and refused with
+these verbs' own words, each under its code. Two things differ on purpose. A
+database created **over the wire is born owned**: the Host grants the role
+`owner` (every scope) to the creating session's subject, where the embedded
+tool's create makes no grant — the tool is the trusted host itself and
+grants explicitly. And a database the Host serves is **not dropped under a
+session**: `IN_USE`, naming how many are open on it — a session cannot drop
+the database it is connected to. The embedded tool has no session; it is
+refused for an open writer, as before. The tool's own client mode is T-516.
 
 ### Backup and restore (SPEC-02 §12.28, §12.42)
 
@@ -615,6 +629,10 @@ refuses a database a served Host holds (above). **It does not run as root.**
 
 - The log's `host.config` line names the configuration's source, the data
   directory and whether it came from `host.data_dir` or `--dir`.
+- A database created **over the wire** while the Host runs is served at
+  once, on a kernel thread and a clock loop of its own. A database created
+  with the embedded `database create` while the Host runs is registered, and
+  is not served until the Host restarts.
 - The data directory must already be a Host's — `latticedb init`, or
   `latticedb-cli --dir <dir> database create <key>`: a directory with files and
   no registry is refused, never adopted. The auth files are

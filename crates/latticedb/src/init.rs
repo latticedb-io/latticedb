@@ -28,10 +28,7 @@ use crate::host::{HOST_LOCK_FILE, Host, HostError};
 use crate::kernel_options::{kernel_options, monotonic_clock};
 use crate::layout;
 use crate::password::{self, PasswordError};
-use lattice_schema::entities::{Grant, GrantTarget, Role, Scope};
 use lattice_schema::key::Key;
-use lattice_schema::txn::SchemaOp;
-use lattice_tx::{Command, Subject};
 use lattice_wire::secrets::{SecretsError, SecretsFile, random_salt};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -43,8 +40,9 @@ pub const DEFAULT_PROFILE: &str = "dev";
 pub const DEFAULT_DATABASE: &str = "demo";
 /// The first subject.
 pub const DEFAULT_SUBJECT: &str = "admin";
-/// The role the first subject is granted: every scope, on the database.
-pub const OWNER_ROLE: &str = "owner";
+/// The role the first subject is granted: every scope, on the database —
+/// the role every database born owned is granted through.
+pub use crate::host::OWNER_ROLE;
 /// The policy table's name, beside the configuration.
 pub const POLICY_FILE: &str = "policies.toml";
 /// The identity map's name, beside the configuration.
@@ -697,45 +695,6 @@ fn remove(files: &[PathBuf], data_dir: &Path) {
     let _ = std::fs::remove_file(data_dir.join(HOST_LOCK_FILE));
 }
 
-/// The first grant, as the trusted host makes it (`docs/ACCESS-CONTROL.md`
-/// §5.2): the role that holds every scope, granted to the first subject on
-/// the whole database.
-fn first_grant(
-    kernel: &mut lattice_tx::Kernel,
-    owner: &Key,
-    subject: &str,
-) -> Result<(), InitError> {
-    let host = Subject::trusted("host");
-    kernel.execute(
-        0,
-        &host,
-        &Command::SchemaTxn {
-            ops: vec![SchemaOp::CreateRole(Role {
-                key: owner.clone(),
-                scopes: vec![
-                    Scope::ReadSubtree,
-                    Scope::WriteStructure,
-                    Scope::WriteAttribute,
-                    Scope::InvokeAction,
-                    Scope::Administer,
-                ],
-            })],
-        },
-    )?;
-    kernel.execute(
-        0,
-        &host,
-        &Command::Grant {
-            grant: Grant {
-                role: owner.clone(),
-                subject: subject.to_string(),
-                target: GrantTarget::Database,
-            },
-        },
-    )?;
-    Ok(())
-}
-
 /// Run `init`: check everything, then write.
 pub fn run(command: &InitCommand) -> Result<Initialized, InitError> {
     // 1. Nothing is written — no directory is even made — before everything
@@ -752,8 +711,6 @@ pub fn run(command: &InitCommand) -> Result<Initialized, InitError> {
     if let Some(addr) = tcp {
         config.network.listen_tcp = addr.to_string();
     }
-    let owner = Key::parse(OWNER_ROLE)
-        .map_err(|e| InitError::Kernel(format!("the role key `{OWNER_ROLE}`: {e}")))?;
     let password = password::read(command.password_stdin)?;
     if password.is_empty() {
         return Err(InitError::Usage(
@@ -824,7 +781,6 @@ pub fn run(command: &InitCommand) -> Result<Initialized, InitError> {
         config_path: &config_path,
         database: &command.database,
         subject: &command.subject,
-        owner: &owner,
         tls: tls.as_ref().map(|(addr, pair)| (*addr, pair.clone())),
     };
     let database_id = match write(&plan, &password, &mut files) {
@@ -881,7 +837,6 @@ struct WritePlan<'a> {
     config_path: &'a Path,
     database: &'a str,
     subject: &'a str,
-    owner: &'a Key,
     /// The TCP listener asked for and its development certificate.
     tls: Option<(SocketAddr, (String, String))>,
 }
@@ -897,15 +852,11 @@ fn write(plan: &WritePlan<'_>, password: &str, files: &mut Vec<PathBuf>) -> Resu
     // The registry is reserved before anything is created in it (the
     // registry discipline of ARCHITECTURE §4): it is init's from here on.
     files.push(roots.data_dir.join("databases.toml"));
-    let created = host.create_database(plan.database, &options)?;
+    // Born owned (DEC-46 (b), SPEC-02 §12.56): the first grant — the role
+    // `owner`, every scope, to the first subject — is made before the
+    // database is registered, and the kernel is closed before this returns.
+    let created = host.create_database_owned(plan.database, &options, plan.subject)?;
     files.push(created.path.clone());
-    let (mut kernel, _) = host.open_database(plan.database, options)?;
-    // The kernel is closed whatever the grant did: its lock is not held
-    // past init.
-    let granted = first_grant(&mut kernel, plan.owner, plan.subject);
-    let closed = kernel.close().map_err(|e| InitError::Kernel(e.to_string()));
-    granted?;
-    closed?;
 
     let secrets_path = roots.data_dir.join(SECRETS_FILE);
     let mut secrets = SecretsFile::default();

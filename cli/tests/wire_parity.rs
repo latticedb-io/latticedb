@@ -309,6 +309,7 @@ fn served(dir: &Path, socket: &Path) -> ServeHandle {
             admin: None,
             policy_table_path: None,
             proxy_protocol: false,
+            lifecycle: None,
         },
     )
     .expect("the listener")

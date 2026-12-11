@@ -16,9 +16,8 @@ and, where a contract decision is involved, its DEC.
   `REINDEX` and the database lifecycle (`DATABASE_LIST`, `DATABASE_STATUS`,
   `DATABASE_CREATE`, `DATABASE_DROP`), with their tags and the replies'
   additive fields. A 1.1 host takes a 1.0 client's HELLO as before; a 1.0
-  host refuses a 1.1 client `VERSION_MISMATCH`. The frames themselves
-  answer one unit at a time under T-515 — which of them exist is said in
-  TASKS.md's row.
+  host refuses a 1.1 client `VERSION_MISMATCH`. Every frame of the block
+  answers since 2026-12-11, when T-515's last step landed.
 
 - **An operator may advance journal time over the wire (T-515, DEC-44 —
   SPEC-02 §12.54).** `ADVANCE_TIME` from a session that holds `administer`
@@ -42,9 +41,29 @@ and, where a contract decision is involved, its DEC.
   `Operator`, `Request::AdvanceTime`, the `Ack`'s new fields,
   `Session::status`, `checkpoint`, `reindex`, `advance_time`, and the
   minor's guard (`ClientError::Minor`): no operator frame leaves for a
-  host whose PARAMS say an older minor. The database lifecycle's four
-  frames are assigned (DEC-44) and refused by name until the Host's arms
-  exist.
+  host whose PARAMS say an older minor.
+
+- **The database lifecycle goes over the wire (T-515, DEC-54 — SPEC-02
+  §12.56; R1; ED-52's live-registry half).** A session that holds
+  `administer` at its database reads the Host's registry and changes it:
+  `DATABASE_LIST` (every database in key order, served or not — its key,
+  id, path relative to the Host directory and whether it is present) and
+  `DATABASE_STATUS` (the same, and what the last checkpoint's MANIFEST
+  says of it); `DATABASE_CREATE`, which makes a database **born owned** —
+  a role `owner` holding every scope, granted to the creating session's
+  subject, as `init` grants its first database — and serves it at once,
+  under a clock loop of its own; `DATABASE_DROP`, which closes what the
+  Host serves and removes it by the embedded `database drop`'s own rules.
+  **Not under a session:** a database with a session open on it is refused
+  with the new code `IN_USE` (`0x031C`), naming how many — so a session
+  cannot drop the database it is connected to. Every refusal keeps the
+  embedded refusal's own words and has its code (`INVALID_KEY`,
+  `NOT_FOUND` with the known databases in the hint, `ALREADY_EXISTS`,
+  `IN_USE`, `INTERNAL`). A listener started without a registry — `serve`
+  in a process that carries none — refuses the four `INTERNAL` by name,
+  after the session's database has authorized them. In `lattice-client`:
+  `Session::database_list`, `database_status`, `database_create`,
+  `database_drop`.
 
 - **The read plane carries what the tool prints (T-515, DEC-45 (3)–(6) —
   SPEC-02 §12.55).** A snapshot's `DATA_ARROW` frame carries five streams
@@ -517,6 +536,23 @@ and, where a contract decision is involved, its DEC.
   profile, its log at `/var/log/latticedb/latticedb.log`.
 
 ### Fixed
+
+- **`database drop` removes a registered database whose directory is gone
+  (ED-94).** It opened the database's `LOCK` in a directory that is not
+  there and failed with an I/O error, so the registry's entry could be
+  removed by hand only. It now unregisters and answers dropped — nothing
+  is there to lock or to remove.
+
+- **T-515: the operator block's `u32` fields are four bytes on the wire
+  (DEC-54, SPEC-02 §12.56).** DEC-44 and DEC-45 declare `database_id`,
+  `cursors_open`, a fired deadline's `node`, ROW_APPEND's `count` and the
+  entries of ACTION's `spawned` and `cancelled` as `u32`; the first steps
+  of T-515 wrote and read them in eight — a private agreement of the two
+  halves that a client written from the spec could not have joined. Four
+  bytes both ways now, the width every other `u32` tag carries; the
+  eight-byte form does not decode. DEC-44's reply list also named
+  `0x01AE` twice (`journal_offset` and `dropped`): the registry's
+  `0x01AD` for `journal_offset` stands, and the text says so.
 
 - **The embedded tool prints a node's graph by its key (ED-92).**
   `read-node` and `snapshot` printed the graph's internal id (`0`) where the
