@@ -497,6 +497,7 @@ fn database(global: &Global, words: &[String], o: &mut Out) -> Result<(), CliErr
                 ("key", s(created.key)),
                 ("database_id", n(u64::from(created.database_id))),
                 ("path", s(created.path.display().to_string())),
+                ("served", s("when the Host next starts")),
             ]);
         }
         "list" => {
@@ -642,6 +643,7 @@ fn database(global: &Global, words: &[String], o: &mut Out) -> Result<(), CliErr
                 ("state", s(tag)),
                 ("path", s(imported.path.display().to_string())),
                 ("verified", Value::Bool(true)),
+                ("served", s("when the Host next starts")),
             ]);
         }
         "status" => {

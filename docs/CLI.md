@@ -631,8 +631,12 @@ refuses a database a served Host holds (above). **It does not run as root.**
   directory and whether it came from `host.data_dir` or `--dir`.
 - A database created **over the wire** while the Host runs is served at
   once, on a kernel thread and a clock loop of its own. A database created
-  with the embedded `database create` while the Host runs is registered, and
-  is not served until the Host restarts.
+  or imported with the embedded `database create` / `database import`
+  reports `served: "when the Host next starts"` (in text and JSON); if a
+  client connects to a registered database the running Host does not serve,
+  the Host answers `NOT_FOUND` naming it (`registered, not served; restart
+  the Host to serve it` — or `its directory is missing` when absent) and
+  logs `host.database_unserved`.
 - The data directory must already be a Host's — `latticedb init`, or
   `latticedb-cli --dir <dir> database create <key>`: a directory with files and
   no registry is refused, never adopted. The auth files are

@@ -448,6 +448,16 @@ and, where a contract decision is involved, its DEC.
 
 ### Changed
 
+- **Embedded `database create` / `database import` report `served`, and the
+  Host names registered-but-unserved databases on HELLO (T-527; BACKLOG
+  ED-52).** The embedded tool's `database create` and `database import`
+  records now carry `served: "when the Host next starts"` in text and JSON.
+  When a client connects (`HELLO`) to a database that is registered in the
+  Host's registry but not served by the running Host, the Host answers
+  `NOT_FOUND` naming it (`registered, not served; restart the Host to serve
+  it`, or `its directory is missing` when absent) instead of `"unknown
+  database"`, and logs `host.database_unserved` (`present: true|false`).
+
 - **A failed command inside an explicit txn keeps it ended — at every reach
   distance (DEC-53, SPEC-02 §12.30 revised and §12.53; BACKLOG SQ-81;
   T-526). Breaking for an alpha library caller.** Through library calls the

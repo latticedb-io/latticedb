@@ -2239,14 +2239,41 @@ fn serve_connection(
     let request_id = tlv.request_id_value().unwrap_or(0);
     let database = tlv.get_str(DATABASE).unwrap_or("").to_string();
     let Some(db) = shared.database(&database) else {
+        let hint = match shared
+            .lifecycle
+            .as_ref()
+            .and_then(|host| host.status(&database).ok())
+        {
+            Some(status) if status.present() => {
+                tracing::warn!(
+                    target: "latticedb::host",
+                    event = "host.database_unserved",
+                    database = %database,
+                    present = true,
+                    "a client asked for a registered database the Host is not serving; restart the Host to serve it"
+                );
+                "registered, not served; restart the Host to serve it"
+            }
+            Some(_) => {
+                tracing::warn!(
+                    target: "latticedb::host",
+                    event = "host.database_unserved",
+                    database = %database,
+                    present = false,
+                    "a client asked for a registered database whose directory is missing"
+                );
+                "registered, not served; its directory is missing"
+            }
+            None => "unknown database",
+        };
         let _ = send(
             stream,
             &Frame::new(
                 FrameType::Error,
-                error_payload(request_id, codes::NOT_FOUND, "unknown database", &database),
+                error_payload(request_id, codes::NOT_FOUND, hint, &database),
             ),
         );
-        return Err("unknown database".into());
+        return Err(hint.into());
     };
     // The host advertises what it carries: pipelining, watches and resume
     // across connections (§12.23), Arrow bulk reads (§12.13), and STARTTLS on a TCP listener that

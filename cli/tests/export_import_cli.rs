@@ -296,9 +296,21 @@ fn export_then_import_restores_the_database_whole() {
         "replay identity (SPEC-03 D2): the restored database is the source's twin"
     );
     assert_eq!(imported["verified"], true);
+    assert_eq!(imported["served"], "when the Host next starts");
     assert_eq!(
         imported["path"],
         other.host.join("pm").to_str().expect("utf8")
+    );
+    let text_host = Lab::new("other-host-text");
+    let imported_text = text_host.ok(
+        "",
+        &[
+            "--format", "text", "database", "import", "pm", "--from", &export,
+        ],
+    );
+    assert!(
+        imported_text.contains("served       when the Host next starts\n"),
+        "{imported_text}"
     );
     let listed = other.ok("", &["--format", "json", "database", "list"]);
     assert_eq!(

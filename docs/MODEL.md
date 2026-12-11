@@ -866,7 +866,14 @@ checkpoint makes a stream seek again.
     between the create and the register (the two units `init` writes). It
     is served at once, whatever `--database` narrowed at start: a kernel
     thread, and a clock loop with it. The embedded `database create` makes
-    no grant — the tool is the trusted host itself.
+    no grant — the tool is the trusted host itself — and embedded `create`
+    and `import` report `served: "when the Host next starts"`. When a client
+    asks `HELLO` for a registered database the running Host is not serving,
+    the Host refuses `NOT_FOUND` by name (`registered, not served; restart
+    the Host to serve it`, or `its directory is missing` when absent) and
+    logs `host.database_unserved` (T-527; BACKLOG ED-52 — target 1B, the
+    registry's atomic write as the trigger, deferred to the admin-plane
+    reload task).
   - **[S] DROP of a database the Host serves**: the Host is its writer and
     steps aside — the kernel is closed first, the writer lock with it, its
     clock loop ended — and the embedded `database drop` runs as it is. Not

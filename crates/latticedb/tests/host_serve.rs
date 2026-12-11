@@ -1669,3 +1669,154 @@ fn a_session_without_administer_is_refused_on_the_lifecycle_and_the_denials_are_
     let (alpha, _) = Kernel::open(&dir.join("alpha"), options).expect("alpha closed");
     alpha.close().expect("close");
 }
+
+/// ED-52 / T-527: a database created over the wire is served at once; a
+/// database registered by the embedded tool under a running Host is refused by
+/// name (not as an unknown database) with `host.database_unserved` logged on
+/// the Host, and is served after the Host restarts. The test name carries
+/// `t527` so the deferred registry-write trigger flips the until-restart half.
+#[test]
+fn t527_wire_create_serves_at_once_while_embedded_registration_waits_for_restart() {
+    let _alone = alone();
+    let dir = test_host("t527-unserved");
+    let mut config = load_profile("dev").expect("dev profile");
+    config.observability.log_format = latticedb::config::LogFormat::Json;
+    let options = kernel_options(&config, monotonic_clock());
+    two_databases(&dir, &options);
+    write_scram_auth(&dir);
+    let cmd = command_for(&config, &dir, &[]);
+    std::fs::write(
+        dir.join("config.toml"),
+        cmd.located.config().to_toml().expect("the file"),
+    )
+    .expect("config beside data");
+
+    let argv = [
+        env!("CARGO_BIN_EXE_latticedb").to_string(),
+        "serve".to_string(),
+        "--dir".to_string(),
+        dir.to_string_lossy().into_owned(),
+    ];
+    let child = latticedb_tests::evidence::start(&argv, |command| {
+        command
+            .env("NO_COLOR", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    })
+    .expect("the Host binary");
+    let socket = run_dir(&dir).join("latticedb.sock");
+    let client_options = Options {
+        capabilities: Capabilities::PIPELINE | Capabilities::WATCH,
+        client_max_frame: 64 * 1024,
+        budget: Duration::from_secs(10),
+        resume: None,
+        layout_sockets: None,
+    };
+    let by = Instant::now() + Duration::from_secs(30);
+    let mut on_alpha = loop {
+        let string = lattice_client::connect::parse(&connection_string(&socket, "alpha"))
+            .expect("connection string");
+        if let Ok(session) = lattice_client::open(&string, &alice(), &client_options) {
+            break session;
+        }
+        assert!(Instant::now() < by, "the Host never listened");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    // Wire create: served at once.
+    let created = on_alpha.database_create("wire_db").expect("wire create");
+    assert_eq!(created.key, "wire_db");
+    let mut on_wire = session(&socket, "wire_db", &alice());
+    assert_eq!(
+        on_wire.status().expect("STATUS").database_id,
+        created.database_id
+    );
+    on_wire.bye().expect("BYE");
+
+    // Embedded registration while the Host runs: present, and absent directory.
+    let mut embedded = Host::open(&dir).expect("the Host");
+    let tool_created = embedded
+        .create_database_owned("tool_db", &options, "alice")
+        .expect("embedded create");
+    embedded
+        .create_database_owned("ghost_db", &options, "alice")
+        .expect("embedded ghost");
+    std::fs::remove_dir_all(dir.join("ghost_db")).expect("remove ghost dir");
+
+    let refused_open = |db: &str| {
+        let string =
+            lattice_client::connect::parse(&connection_string(&socket, db)).expect("string");
+        match lattice_client::open(&string, &alice(), &client_options) {
+            Err(ClientError::Refused { code, hint, detail }) => (code, hint, detail),
+            Ok(_) => panic!("expected refusal for `{db}`"),
+            Err(other) => panic!("expected server refusal for `{db}`, got {other}"),
+        }
+    };
+
+    let (code, hint, detail) = refused_open("tool_db");
+    assert_eq!(code, codes::NOT_FOUND);
+    assert_eq!(
+        hint, "registered, not served; restart the Host to serve it",
+        "registered database is named, not misreported as unknown"
+    );
+    assert_eq!(detail, "tool_db");
+
+    let (code, hint, detail) = refused_open("ghost_db");
+    assert_eq!(code, codes::NOT_FOUND);
+    assert_eq!(hint, "registered, not served; its directory is missing");
+    assert_eq!(detail, "ghost_db");
+
+    let (code, hint, detail) = refused_open("nope");
+    assert_eq!(code, codes::NOT_FOUND);
+    assert_eq!(hint, "unknown database");
+    assert_eq!(detail, "nope");
+
+    on_alpha.bye().expect("BYE");
+    let rc = unsafe { libc::kill(i32::try_from(child.id()).expect("a pid"), libc::SIGTERM) };
+    assert_eq!(rc, 0, "SIGTERM sent");
+    let out = child.wait_with_output().expect("the Host stops");
+    assert!(
+        out.status.success(),
+        "status {:?}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let unserved: Vec<serde_json::Value> = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|v| v["event"] == "host.database_unserved")
+        .collect();
+    assert!(
+        unserved
+            .iter()
+            .any(|v| v["database"] == "tool_db" && v["present"] == true),
+        "Host logs host.database_unserved for tool_db: {stderr}"
+    );
+    assert!(
+        unserved
+            .iter()
+            .any(|v| v["database"] == "ghost_db" && v["present"] == false),
+        "Host logs host.database_unserved for ghost_db: {stderr}"
+    );
+    assert!(
+        !unserved.iter().any(|v| v["database"] == "nope"),
+        "truly unknown database does not log host.database_unserved: {stderr}"
+    );
+
+    // After a restart, the embedded-registered database is served.
+    let restarted = start(&command_for(&config, &dir, &[])).expect("Host restarts");
+    assert!(
+        restarted.databases().contains(&"tool_db".to_string()),
+        "served after restart: {:?}",
+        restarted.databases()
+    );
+    let mut on_tool = session(restarted.socket(), "tool_db", &alice());
+    assert_eq!(
+        on_tool.status().expect("STATUS").database_id,
+        tool_created.database_id
+    );
+    on_tool.bye().expect("BYE");
+    restarted.stop().expect("Host stops cleanly");
+}

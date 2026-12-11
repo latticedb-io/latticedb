@@ -95,7 +95,9 @@ fn create_list_status_and_drop_through_separate_processes() {
     ]);
     assert_eq!(
         text,
-        format!("key          pm\ndatabase_id  1\npath         {host}/pm\n"),
+        format!(
+            "key          pm\ndatabase_id  1\npath         {host}/pm\nserved       when the Host next starts\n"
+        ),
         "a record in text: field, value"
     );
 
@@ -115,6 +117,7 @@ fn create_list_status_and_drop_through_separate_processes() {
     assert_eq!(by(&lines[0], "key"), "ops");
     assert_eq!(by(&lines[0], "database_id"), 2);
     assert_eq!(by(&lines[0], "path"), &Value::String(format!("{host}/ops")));
+    assert_eq!(by(&lines[0], "served"), "when the Host next starts");
 
     let text = ok(&["--host", host, "database", "list"]);
     assert_eq!(
