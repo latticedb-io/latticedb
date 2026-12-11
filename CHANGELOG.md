@@ -10,6 +10,28 @@ and, where a contract decision is involved, its DEC.
 
 ### Added
 
+- **`latticedb-cli` as a network client (T-516; SPEC-02 §12.16, §12.22,
+  §12.43, §12.54–§12.56; DEC-43, DEC-44, DEC-45, DEC-54).** `--connect` (or
+  `LATTICEDB_URL`) now opens a live wire session through `lattice-client`
+  over UDS (peer credentials or SCRAM), the layout socket (DEC-49 D8), or
+  TCP + STARTTLS (SCRAM-SHA-256-PLUS or client certificate), resolving SCRAM
+  passwords from `--password-file`, `LATTICEDB_PASSWORD_FILE`,
+  `LATTICEDB_PASSWORD`, or a single tty prompt. Every data, schema (`plan`,
+  `apply`, `bundle`, `dump`), read (`snapshot`, `read-node`, `cursor`,
+  `blockers`, `history`), `watch`, operator (`status`, `checkpoint`,
+  `reindex`, `advance-time`), transaction (`script` with `txn`), and
+  database lifecycle (`database list|status|create|drop`, with `served: "at
+  once"` on wire create) verb runs through one `Backend` with identical text
+  and JSON output; embedded-only flags and file-only verbs (`verify`,
+  `user *`, `audit *`, `database export|import|rebuild-from-snapshot`) are
+  refused by name with exit 2. `lattice-wire::arrow` gains `decode_cell` and
+  `decode_catalog` (all 14 `SCHEMA_READ` tables and 4 deprecation sets);
+  `lattice-client` gains typed `schema_plan`, `schema_read`, `blockers`,
+  `history`, `cursor_open`/`shared_cursor_open`/`cursor_fetch` (multi-frame
+  stitching)/`cursor_close`, `watch_sub`/`watch_unsub`, `Snapshot::decode`,
+  and `Request::Action { payload }`; `serve.rs` now decodes `ACTION` tag
+  `0x0052` (`PAYLOAD`).
+
 - **The wire's protocol is 1.1 — the operator block (T-515, DEC-44 and
   DEC-45, SPEC-02 §12.54–§12.55).** Eight frame types are assigned and
   pinned by the registry golden: `STATUS`, `CHECKPOINT`, `ADVANCE_TIME`,

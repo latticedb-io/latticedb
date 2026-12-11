@@ -19,12 +19,12 @@
 //! ```
 
 use crate::app::CliError;
-use crate::session::{Session, parse_key, parse_u64, unknown};
+use crate::session::{PlanRowInfo, Session, parse_key, parse_u64, unknown};
 use lattice_core::value::Value;
 use lattice_schema::catalog::Catalog;
 use lattice_schema::entities::*;
 use lattice_schema::key::Key;
-use lattice_schema::txn::{OpResult, SchemaOp};
+use lattice_schema::txn::SchemaOp;
 use lattice_tx::{Command, Reply};
 use latticedb::bundles::shipped;
 use latticedb_cli::args::{ArgError, Args};
@@ -44,11 +44,7 @@ fn usage(message: impl Into<String>) -> CliError {
 const SUBS: &str =
     "schema takes: plan <file> | apply <file> | bundle install <name> | bundle list | dump";
 
-pub fn dispatch(
-    session: &mut Session<'_>,
-    words: &[String],
-    out: &mut Out,
-) -> Result<(), CliError> {
+pub fn dispatch(session: &mut Session, words: &[String], out: &mut Out) -> Result<(), CliError> {
     let Some((sub, rest)) = words.split_first() else {
         return Err(usage(SUBS));
     };
@@ -57,7 +53,7 @@ pub fn dispatch(
             let args = Args::parse(rest, &[], &[]).map_err(arg)?;
             let path = args.one_positional("schema file").map_err(arg)?;
             let (ops, _lines) = read_ops(session, path)?;
-            let results = session.kernel.schema_plan(&ops);
+            let results = session.schema_plan(&ops)?;
             plan_table(&results, out);
             if results.iter().any(|r| !r.accepted) {
                 return Err(CliError::Failed(format!(
@@ -105,7 +101,7 @@ pub fn dispatch(
 /// resolve against the catalog AS THE FILE BUILDS IT — a predicate may name
 /// an attribute the line above declared, and a default is parsed as the
 /// type it is declared with.
-fn read_ops(session: &Session<'_>, path: &str) -> Result<(Vec<SchemaOp>, usize), CliError> {
+fn read_ops(session: &Session, path: &str) -> Result<(Vec<SchemaOp>, usize), CliError> {
     let text = if path == "-" {
         use std::io::Read;
         let mut text = String::new();
@@ -203,7 +199,7 @@ fn at(path: &str, line_no: usize, e: CliError) -> CliError {
     }
 }
 
-fn plan_table(results: &[OpResult], out: &mut Out) {
+fn plan_table(results: &[PlanRowInfo], out: &mut Out) {
     let rows: Vec<Vec<Dual>> = results
         .iter()
         .map(|r| {
@@ -216,12 +212,12 @@ fn plan_table(results: &[OpResult], out: &mut Out) {
                 },
                 r.error
                     .as_ref()
-                    .map(|e| Json::String(e.to_string()))
+                    .map(|e| Json::String(e.clone()))
                     .unwrap_or(Json::Null)
                     .into(),
                 r.r13
                     .as_ref()
-                    .map(|v| Json::String(v.to_string()))
+                    .map(|v| Json::String(v.clone()))
                     .unwrap_or(Json::Null)
                     .into(),
             ]
@@ -1010,7 +1006,7 @@ fn field(text: &str) -> Result<(Key, ElemType), CliError> {
 
 // -- bundles -----------------------------------------------------------------
 
-fn bundle(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Result<(), CliError> {
+fn bundle(session: &mut Session, words: &[String], out: &mut Out) -> Result<(), CliError> {
     let Some((sub, rest)) = words.split_first() else {
         return Err(usage("schema bundle takes: install <name> | list"));
     };
@@ -1026,7 +1022,7 @@ fn bundle(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Result<
                 })?;
             // Idempotence (SGT-17.2): what the catalog already satisfies is
             // skipped; the rest is ONE schema txn.
-            let pending = latticedb::bundles::pending_ops(&session.kernel.state().schema, &bundle);
+            let pending = latticedb::bundles::pending_ops(session.schema_state(), &bundle);
             let skipped = bundle.ops.len() - pending.len();
             let (applied, epoch) = if pending.is_empty() {
                 (0, session.catalog().schema_epoch)
@@ -1057,8 +1053,7 @@ fn bundle(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Result<
             let rows: Vec<Vec<Dual>> = shipped()
                 .iter()
                 .map(|b| {
-                    let pending =
-                        latticedb::bundles::pending_ops(&session.kernel.state().schema, b).len();
+                    let pending = latticedb::bundles::pending_ops(session.schema_state(), b).len();
                     vec![
                         b.name.into(),
                         b.version.into(),
@@ -1080,7 +1075,7 @@ fn bundle(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Result<
 
 /// The catalog as the CLI can read it back: every entity in a section, a
 /// `kind` per line — the SGT-17.1 catalog dump.
-fn dump(session: &Session<'_>, out: &mut Out) {
+fn dump(session: &Session, out: &mut Out) {
     let catalog = session.catalog();
     out.record(&[
         ("kind", Json::String("catalog".into())),
@@ -1195,9 +1190,7 @@ fn dump(session: &Session<'_>, out: &mut Out) {
             .values()
             .map(|a| {
                 let deprecated = session
-                    .kernel
-                    .state()
-                    .schema
+                    .schema_state()
                     .deprecations
                     .attributes
                     .contains(&a.key);

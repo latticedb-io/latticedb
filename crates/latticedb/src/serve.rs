@@ -5357,11 +5357,18 @@ fn decode_command(frame_type: FrameType, payload: &[u8]) -> Result<Command, Kern
                     ));
                 }
             };
+            let payload = match t.get(wire::PAYLOAD) {
+                Some(bytes) => Some(
+                    lattice_wire::value::decode_inline(bytes)
+                        .map_err(|e| invalid("ACTION: payload", &e.to_string()))?,
+                ),
+                None => None,
+            };
             Command::Action {
                 node: node(wire::NODE)?,
                 transition: key(wire::TRANSITION)?,
                 actor,
-                payload: None,
+                payload,
             }
         }
         // The schema plane (§12.33): the ops as the wire carries them.

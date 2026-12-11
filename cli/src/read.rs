@@ -1,20 +1,22 @@
-//! The SPEC-02 §8 reads and the §9 watch, in their library form: `snapshot`,
-//! `read-node`, `cursor`, `blockers`, `history`, `watch`.
+//! The SPEC-02 §8 reads and the §9 watch, in both library and client modes:
+//! `snapshot`, `read-node`, `cursor`, `blockers`, `history`, `watch`.
 //!
 //! Every cursor kind is one ascending `(node_id, k)` sequence over every
 //! graph (SPEC-02 §12.13). A one-shot `cursor` opens, drains every page and
 //! closes (`--max-rows` bounds it); in a script `cursor open|fetch|close`
-//! pages by id. `watch` in library mode drains the retained event buffer from
-//! an LSN — the long-running subscription is the wire's.
+//! pages by id. `watch` drains retained events from an LSN.
 
 use crate::app::CliError;
 use crate::session::{Session, parse_key, parse_node, parse_u64};
-use lattice_core::ids::{AttrId, NodeId};
+use lattice_client::read::{
+    AlignedRow, ColumnRow, CursorPage, DecodedSnapshot, SnapshotCell, SnapshotVector,
+};
+use lattice_core::ids::NodeId;
 use lattice_core::value::Value;
 use lattice_schema::entities::AttrType;
 use lattice_schema::key::Key;
-use lattice_tx::read::{AlignedBatch, AlignedFilter, Batch, Budget, KeyScope};
-use lattice_tx::{CellRow, CursorFilter, EventKind, GraphView, Read, ReadReply, Selector};
+use lattice_tx::read::{AlignedFilter, KeyScope};
+use lattice_tx::{CursorFilter, EventKind, Selector};
 use latticedb_cli::args::{ArgError, Args};
 use latticedb_cli::output::{Dual, Out, absent};
 use latticedb_cli::value::{self, to_json};
@@ -29,26 +31,23 @@ fn usage(message: impl Into<String>) -> CliError {
     CliError::Usage(message.into())
 }
 
-fn internal(what: &str) -> CliError {
-    CliError::Internal(format!("{what} answered with another reply kind"))
-}
-
 /// `None` is a JSON null — an empty cell in text.
 fn nullable(text: Option<impl Into<Json>>) -> Json {
     text.map(Into::into).unwrap_or(Json::Null)
 }
 
-/// The type of an attribute by key, for rendering enum cells by value.
-fn ty_of(session: &Session<'_>, attr: &Key) -> Option<AttrType> {
+/// The type of an attribute by key, for rendering enum/record cells by value.
+fn ty_of(session: &Session, attr: &str) -> Option<AttrType> {
+    let key = Key::parse(attr).ok()?;
     session
         .catalog()
         .attributes
-        .get(attr)
+        .get(&key)
         .map(|def| def.attr_type.clone())
 }
 
 pub fn dispatch(
-    session: &mut Session<'_>,
+    session: &mut Session,
     verb: &str,
     words: &[String],
     out: &mut Out,
@@ -64,15 +63,13 @@ pub fn dispatch(
         "blockers" => {
             let args = Args::parse(words, &[], &[]).map_err(arg)?;
             let node = parse_node(args.one_positional("node id").map_err(arg)?)?;
-            let ReadReply::Blockers(entries) = session.read(&Read::Blockers { node })? else {
-                return Err(internal("BLOCKERS"));
-            };
+            let entries = session.blockers(node)?;
             let rows: Vec<Vec<Dual>> = entries
                 .iter()
                 .map(|b| {
                     vec![
-                        b.kind.to_string().into(),
-                        nullable(b.transition.as_ref().map(|t| t.as_str().to_string())).into(),
+                        b.kind.clone().into(),
+                        nullable(b.transition.clone()).into(),
                         b.detail.clone().into(),
                     ]
                 })
@@ -94,15 +91,13 @@ pub fn dispatch(
                         .unwrap_or(u64::MAX),
                 )),
             };
-            let ReadReply::History(events) = session.read(&Read::History { node, range })? else {
-                return Err(internal("HISTORY"));
-            };
+            let events = session.history(node, range)?;
             let rows: Vec<Vec<Dual>> = events
                 .iter()
                 .map(|e| {
                     vec![
                         e.lsn.into(),
-                        e.kind.to_string().into(),
+                        e.kind.clone().into(),
                         e.detail.clone().into(),
                         nullable(e.author.clone()).into(),
                     ]
@@ -122,7 +117,7 @@ const NODE_COLUMNS: [&str; 7] = ["kind", "node", "graph", "type", "state", "epoc
 const EDGE_COLUMNS: [&str; 6] = ["kind", "edge", "src", "dst", "kind_id", "aux"];
 const SCALAR_COLUMNS: [&str; 6] = ["kind", "node", "attr", "k", "lsn", "value"];
 
-fn snapshot(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Result<(), CliError> {
+fn snapshot(session: &mut Session, words: &[String], out: &mut Out) -> Result<(), CliError> {
     let args = Args::parse(words, &["graph", "subtree", "at-epoch"], &[]).map_err(arg)?;
     args.no_positionals().map_err(arg)?;
     let graph = args.flag("graph").map(parse_key).transpose()?;
@@ -131,15 +126,7 @@ fn snapshot(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Resul
         .flag("at-epoch")
         .map(|v| parse_u64(v, "an epoch (a COMMIT LSN)"))
         .transpose()?;
-    let ReadReply::Snapshot(view) = session.read(&Read::Snapshot {
-        graph,
-        subtree,
-        at_epoch,
-    })?
-    else {
-        return Err(internal("SNAPSHOT"));
-    };
-    let lineage = session.kernel.state().schema.attr_id_lineage();
+    let view = session.snapshot(graph, subtree, at_epoch)?;
     out.record(&[
         ("kind", Json::String("snapshot".into())),
         ("epoch", Json::from(view.epoch)),
@@ -151,11 +138,9 @@ fn snapshot(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Resul
             vec![
                 "node".into(),
                 n.node.into(),
-                // The graph by its key — what the wire carries (SPEC-02
-                // §12.32; ED-92: it was printed as an internal id).
-                nullable(view.graphs.get(&n.graph).map(|k| k.as_str().to_string())).into(),
-                nullable(n.type_key.as_ref().map(|k| k.as_str().to_string())).into(),
-                nullable(n.state_key.as_ref().map(|k| k.as_str().to_string())).into(),
+                nullable((!n.graph.is_empty()).then(|| n.graph.clone())).into(),
+                nullable(n.type_key.clone()).into(),
+                nullable(n.state.clone()).into(),
                 n.epoch.into(),
                 nullable(n.parent).into(),
             ]
@@ -170,39 +155,36 @@ fn snapshot(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Resul
                 e.edge_id.into(),
                 e.src.into(),
                 e.dst.into(),
-                e.kind.into(),
+                e.kind_id.into(),
                 e.aux.into(),
             ]
         })
         .collect();
     section(out, "nodes", &NODE_COLUMNS, &nodes);
     section(out, "edges", &EDGE_COLUMNS, &edges);
-    cells(session, out, &view, &lineage);
+    cells(session, out, &view);
     Ok(())
 }
 
 /// The `scalars` section: every cell at `k = 0`, each as the attribute's
 /// one value — or, for a vector, as the first of the cells it holds, with
 /// their count; a vector with no cell at `k = 0` is listed by its count
-/// alone (T-521, the audit's F1: a vector's row read as one value). In JSON
-/// a vector's row is `kind: "vector"` and carries `count`, `first_k` and
-/// `last_k`; a scalar's row is unchanged.
-fn cells(session: &Session<'_>, out: &mut Out, view: &GraphView, lineage: &BTreeMap<Key, AttrId>) {
-    let mut by_key: BTreeMap<(u32, AttrId), Option<&CellRow>> = BTreeMap::new();
+/// alone (T-521, the audit's F1). Ordered deterministically by `(node, attr)`
+/// in both embedded and client modes.
+fn cells(session: &Session, out: &mut Out, view: &DecodedSnapshot) {
+    let mut by_key: BTreeMap<(u32, String), Option<&SnapshotCell>> = BTreeMap::new();
     for cell in &view.scalars {
-        by_key.insert((cell.node, cell.attr), Some(cell));
+        by_key.insert((cell.node, cell.attr.clone()), Some(cell));
     }
-    for key in view.vectors.keys() {
-        by_key.entry(*key).or_insert(None);
+    let mut spans: BTreeMap<(u32, String), &SnapshotVector> = BTreeMap::new();
+    for v in &view.vectors {
+        spans.insert((v.node, v.attr.clone()), v);
+        by_key.entry((v.node, v.attr.clone())).or_insert(None);
     }
     let mut rows: Vec<Vec<Dual>> = Vec::new();
     for ((node, attr), cell) in by_key {
-        let key = lineage
-            .iter()
-            .find(|(_, known)| **known == attr)
-            .map(|(key, _)| key.clone());
-        let ty = key.as_ref().and_then(|k| ty_of(session, k));
-        let span = view.vectors.get(&(node, attr)).copied();
+        let ty = ty_of(session, &attr);
+        let span = spans.get(&(node, attr.clone())).copied();
         let (kind, marker) = match (span, cell) {
             (Some(s), Some(_)) => (
                 "vector",
@@ -232,15 +214,13 @@ fn cells(session: &Session<'_>, out: &mut Out, view: &GraphView, lineage: &BTree
                 },
             )
         });
+        let attr_field = (!attr.is_empty()).then(|| Json::String(attr.clone()));
         if out.is_json() {
             let mut fields: Vec<(&str, Json)> = vec![
                 ("kind", Json::String(kind.into())),
                 ("node", Json::from(node)),
-                (
-                    "attr",
-                    nullable(key.map(|k| Json::String(k.as_str().to_string()))),
-                ),
-                ("k", cell.map_or(Json::Null, |c| Json::from(c.k))),
+                ("attr", nullable(attr_field)),
+                ("k", cell.map_or(Json::Null, |_| Json::from(0u64))),
                 ("lsn", cell.map_or(Json::Null, |c| Json::from(c.lsn))),
                 ("value", shown.as_ref().map_or(Json::Null, |v| v.0.clone())),
             ];
@@ -256,8 +236,8 @@ fn cells(session: &Session<'_>, out: &mut Out, view: &GraphView, lineage: &BTree
             rows.push(vec![
                 kind.into(),
                 node.into(),
-                nullable(key.map(|k| Json::String(k.as_str().to_string()))).into(),
-                cell.map_or_else(absent, |c| c.k.into()),
+                nullable(attr_field).into(),
+                cell.map_or_else(absent, |_| 0u64.into()),
                 cell.map_or_else(absent, |c| c.lsn.into()),
                 shown.unwrap_or_else(|| {
                     marker.map_or_else(absent, |m| Dual(Json::Null, format!("({m})")))
@@ -291,37 +271,24 @@ fn section(out: &mut Out, title: &str, columns: &[&str], rows: &[Vec<Dual>]) {
 
 // -- read-node --------------------------------------------------------------
 
-fn node_read(session: &mut Session<'_>, node: NodeId, out: &mut Out) -> Result<(), CliError> {
-    let ReadReply::Node(view) = session.read(&Read::NodeRead { node })? else {
-        return Err(internal("NODE_READ"));
-    };
-    let n = &view.node;
-    let ty_of = |key: &Key| ty_of(session, key);
+fn node_read(session: &mut Session, node: NodeId, out: &mut Out) -> Result<(), CliError> {
+    let view = session.node_read(node)?;
     let mut fields: Vec<(&str, Json)> = vec![
-        ("node", Json::from(n.node)),
-        (
-            "graph",
-            nullable(view.graph.as_ref().map(|k| k.as_str().to_string())),
-        ),
-        (
-            "type",
-            nullable(n.type_key.as_ref().map(|k| k.as_str().to_string())),
-        ),
-        (
-            "state",
-            nullable(n.state_key.as_ref().map(|k| k.as_str().to_string())),
-        ),
-        ("epoch", Json::from(n.epoch)),
-        ("parent", nullable(n.parent)),
+        ("node", Json::from(view.node)),
+        ("graph", nullable(view.graph.clone())),
+        ("type", nullable(view.type_key.clone())),
+        ("state", nullable(view.state.clone())),
+        ("epoch", Json::from(view.epoch)),
+        ("parent", nullable(view.parent)),
     ];
     if out.is_json() {
         let scalars: serde_json::Map<String, Json> = view
             .scalars
             .iter()
-            .map(|(key, value)| {
+            .map(|(attr, value)| {
                 (
-                    key.as_str().to_string(),
-                    to_json(value, ty_of(key).as_ref(), session.catalog()),
+                    attr.clone(),
+                    to_json(value, ty_of(session, attr).as_ref(), session.catalog()),
                 )
             })
             .collect();
@@ -329,14 +296,12 @@ fn node_read(session: &mut Session<'_>, node: NodeId, out: &mut Out) -> Result<(
             .vectors
             .iter()
             .map(|v| {
+                let ty = ty_of(session, &v.attr);
                 let pair = |(k, value): &(u64, Value)| {
-                    serde_json::json!([
-                        k,
-                        to_json(value, ty_of(&v.attr).as_ref(), session.catalog())
-                    ])
+                    serde_json::json!([k, to_json(value, ty.as_ref(), session.catalog())])
                 };
                 serde_json::json!({
-                    "attr": v.attr.as_str(),
+                    "attr": v.attr,
                     "count": v.count,
                     "first_k": v.first_k,
                     "last_k": v.last_k,
@@ -354,9 +319,9 @@ fn node_read(session: &mut Session<'_>, node: NodeId, out: &mut Out) -> Result<(
     let scalars: Vec<Vec<Dual>> = view
         .scalars
         .iter()
-        .map(|(key, value)| {
-            let literal = value::render(value, ty_of(key).as_ref(), session.catalog());
-            vec![key.as_str().into(), Dual(Json::Null, literal)]
+        .map(|(attr, value)| {
+            let literal = value::render(value, ty_of(session, attr).as_ref(), session.catalog());
+            vec![attr.clone().into(), Dual(Json::Null, literal)]
         })
         .collect();
     section(out, "scalars", &["attr", "value"], &scalars);
@@ -364,13 +329,14 @@ fn node_read(session: &mut Session<'_>, node: NodeId, out: &mut Out) -> Result<(
         .vectors
         .iter()
         .map(|v| {
+            let ty = ty_of(session, &v.attr);
             let list = |cells: &[(u64, Value)]| -> String {
                 cells
                     .iter()
                     .map(|(k, value)| {
                         format!(
                             "{k}:{}",
-                            value::render(value, ty_of(&v.attr).as_ref(), session.catalog())
+                            value::render(value, ty.as_ref(), session.catalog())
                         )
                     })
                     .collect::<Vec<_>>()
@@ -419,7 +385,39 @@ const CURSOR_FLAGS: [&str; 17] = [
 ];
 const FETCH_FLAGS: [&str; 2] = ["rows", "bytes"];
 
-fn cursor(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Result<(), CliError> {
+enum OpenSpec {
+    Column {
+        attr: Key,
+        selector: Selector,
+        filter: CursorFilter,
+        kernel: Option<lattice_tx::read::Kernel>,
+    },
+    Shared {
+        key_type: Key,
+        attrs: Option<Vec<Key>>,
+        scope: KeyScope,
+        filter: AlignedFilter,
+    },
+}
+
+fn open_cursor(session: &mut Session, spec: OpenSpec) -> Result<u64, CliError> {
+    match spec {
+        OpenSpec::Column {
+            attr,
+            selector,
+            filter,
+            kernel,
+        } => session.cursor_open(attr, selector, filter, kernel),
+        OpenSpec::Shared {
+            key_type,
+            attrs,
+            scope,
+            filter,
+        } => session.shared_cursor_open(key_type, attrs, scope, filter),
+    }
+}
+
+fn cursor(session: &mut Session, words: &[String], out: &mut Out) -> Result<(), CliError> {
     let (first, rest) = words.split_first().ok_or_else(|| {
         usage("cursor takes: <flags> (one-shot) | open <flags> | fetch <id> | close <id>")
     })?;
@@ -431,7 +429,8 @@ fn cursor(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Result<
                 args.one_positional("cursor id").map_err(arg)?,
                 "a cursor id",
             )?;
-            fetch(session, id, budget(&args, session.window)?, None, out)?;
+            let (rows, bytes) = fetch_budget(&args)?;
+            fetch(session, id, rows, bytes, None, out)?;
             Ok(())
         }
         "close" => {
@@ -440,39 +439,31 @@ fn cursor(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Result<
                 args.one_positional("cursor id").map_err(arg)?,
                 "a cursor id",
             )?;
-            let ReadReply::Closed = session.read(&Read::CursorClose { cursor: id })? else {
-                return Err(internal("CURSOR_CLOSE"));
-            };
+            session.cursor_close(id)?;
             out.record(&[("cursor", Json::from(id)), ("closed", Json::Bool(true))]);
             Ok(())
         }
         "open" => {
-            let (read, _) = open_read(session, &rest)?;
-            let ReadReply::Cursor(id) = session.read(&read)? else {
-                return Err(internal("CURSOR_OPEN"));
-            };
+            let (spec, _) = parse_open(session, &rest)?;
+            let id = open_cursor(session, spec)?;
             out.record(&[("cursor", Json::from(id))]);
             Ok(())
         }
         // One-shot: open, drain every page, close.
         _ => {
             let words: Vec<String> = std::iter::once(first.clone()).chain(rest).collect();
-            let (read, max_rows) = open_read(session, &words)?;
-            let ReadReply::Cursor(id) = session.read(&read)? else {
-                return Err(internal("CURSOR_OPEN"));
-            };
+            let (spec, max_rows) = parse_open(session, &words)?;
+            let id = open_cursor(session, spec)?;
             let mut printed = 0usize;
             loop {
                 let left = max_rows.map(|max| max.saturating_sub(printed));
-                let page = fetch(session, id, session.window, left, out)?;
-                printed += page;
-                if page == 0 || max_rows.is_some_and(|max| printed >= max) {
+                let (page_rows, remaining) = fetch(session, id, None, None, left, out)?;
+                printed += page_rows;
+                if !remaining || page_rows == 0 || max_rows.is_some_and(|max| printed >= max) {
                     break;
                 }
             }
-            let ReadReply::Closed = session.read(&Read::CursorClose { cursor: id })? else {
-                return Err(internal("CURSOR_CLOSE"));
-            };
+            session.cursor_close(id)?;
             Ok(())
         }
     }
@@ -517,7 +508,7 @@ fn kernel(args: &Args) -> Result<Option<lattice_tx::read::Kernel>, CliError> {
 
 /// The open request from `--attr …` (a column cursor) or `--key-type …`
 /// (the key-aligned cursor), and the row cap if any.
-fn open_read(session: &Session<'_>, words: &[String]) -> Result<(Read, Option<usize>), CliError> {
+fn parse_open(session: &Session, words: &[String]) -> Result<(OpenSpec, Option<usize>), CliError> {
     let args = Args::parse_with(words, &CURSOR_FLAGS, &[], &["where"]).map_err(arg)?;
     args.no_positionals().map_err(arg)?;
     let max_rows = match args.flag("max-rows") {
@@ -527,10 +518,10 @@ fn open_read(session: &Session<'_>, words: &[String]) -> Result<(Read, Option<us
         ),
         None => None,
     };
-    let read = match (args.flag("attr"), args.flag("key-type")) {
+    let spec = match (args.flag("attr"), args.flag("key-type")) {
         (Some(attr), None) => {
             let (attr, ty) = session.attr_type(attr)?;
-            Read::CursorOpen {
+            OpenSpec::Column {
                 attr,
                 selector: selector(&args)?,
                 filter: filter(session, &args, &ty)?,
@@ -593,7 +584,7 @@ fn open_read(session: &Session<'_>, words: &[String]) -> Result<(Read, Option<us
                 };
                 aligned.values.insert(attr, (parse(lo)?, parse(hi)?));
             }
-            Read::SharedCursorOpen {
+            OpenSpec::Shared {
                 key_type: parse_key(key_type)?,
                 attrs,
                 scope,
@@ -607,7 +598,7 @@ fn open_read(session: &Session<'_>, words: &[String]) -> Result<(Read, Option<us
         }
         (None, None) => return Err(usage("a cursor needs --attr <key> or --key-type <key>")),
     };
-    Ok((read, max_rows))
+    Ok((spec, max_rows))
 }
 
 /// The node selector flags — one at a time.
@@ -652,7 +643,7 @@ fn selector(args: &Args) -> Result<Selector, CliError> {
 
 /// `--k-min/--k-max` is the key range; a value range needs BOTH `--v-min`
 /// and `--v-max`, parsed like the column's cells.
-fn filter(session: &Session<'_>, args: &Args, ty: &AttrType) -> Result<CursorFilter, CliError> {
+fn filter(session: &Session, args: &Args, ty: &AttrType) -> Result<CursorFilter, CliError> {
     let mut filter = CursorFilter::default();
     if args.has("k-min") || args.has("k-max") {
         filter.k = Some((
@@ -680,49 +671,59 @@ fn filter(session: &Session<'_>, args: &Args, ty: &AttrType) -> Result<CursorFil
     Ok(filter)
 }
 
-/// A fetch's budget: the flags, else the profile's cursor window.
-fn budget(args: &Args, window: Budget) -> Result<Budget, CliError> {
-    let count = |name: &str, what: &str| -> Result<Option<usize>, CliError> {
-        match args.flag(name) {
-            Some(text) => usize::try_from(parse_u64(text, what)?)
-                .map(Some)
-                .map_err(|_| usage(format!("`{name}` is too large"))),
-            None => Ok(None),
-        }
-    };
-    Ok(Budget {
-        rows: count("rows", "a row count")?.unwrap_or(window.rows),
-        bytes: count("bytes", "a byte count")?.unwrap_or(window.bytes),
-    })
+fn fetch_budget(args: &Args) -> Result<(Option<u64>, Option<u64>), CliError> {
+    let rows = args
+        .flag("rows")
+        .map(|text| parse_u64(text, "a row count"))
+        .transpose()?;
+    let bytes = args
+        .flag("bytes")
+        .map(|text| parse_u64(text, "a byte count"))
+        .transpose()?;
+    Ok((rows, bytes))
 }
 
-/// One page of a cursor; the rows it printed.
+/// One page of a cursor; returns `(rows_printed, remaining)`.
 /// `limit` caps the rows printed from this page (a one-shot `--max-rows`).
 fn fetch(
-    session: &mut Session<'_>,
+    session: &mut Session,
     id: u64,
-    budget: Budget,
+    rows: Option<u64>,
+    bytes: Option<u64>,
     limit: Option<usize>,
     out: &mut Out,
-) -> Result<usize, CliError> {
-    match session.read(&Read::CursorFetch { cursor: id, budget })? {
-        ReadReply::Batch(batch) => {
-            column_rows(session, &batch, limit, out);
-            Ok(limit.unwrap_or(usize::MAX).min(batch.rows.len()))
+) -> Result<(usize, bool), CliError> {
+    match session.cursor_fetch(id, rows, bytes)? {
+        CursorPage::Column {
+            attr,
+            rows,
+            remaining,
+        } => {
+            column_rows(session, &attr, &rows, limit, out);
+            Ok((limit.unwrap_or(usize::MAX).min(rows.len()), remaining))
         }
-        ReadReply::AlignedBatch(batch) => {
-            aligned_rows(session, &batch, limit, out);
-            Ok(limit.unwrap_or(usize::MAX).min(batch.rows.len()))
+        CursorPage::Aligned {
+            columns,
+            rows,
+            remaining,
+            ..
+        } => {
+            aligned_rows(session, &columns, &rows, limit, out);
+            Ok((limit.unwrap_or(usize::MAX).min(rows.len()), remaining))
         }
-        _ => Err(internal("CURSOR_FETCH")),
     }
 }
 
 /// A column batch rendered through its column's type.
-fn column_rows(session: &Session<'_>, batch: &Batch, limit: Option<usize>, out: &mut Out) {
-    let ty = ty_of(session, &batch.schema.attr);
-    let rows: Vec<Vec<Dual>> = batch
-        .rows
+fn column_rows(
+    session: &Session,
+    attr: &str,
+    batch_rows: &[ColumnRow],
+    limit: Option<usize>,
+    out: &mut Out,
+) {
+    let ty = ty_of(session, attr);
+    let rows: Vec<Vec<Dual>> = batch_rows
         .iter()
         .take(limit.unwrap_or(usize::MAX))
         .map(|row| {
@@ -741,17 +742,22 @@ fn column_rows(session: &Session<'_>, batch: &Batch, limit: Option<usize>, out: 
 /// A key-aligned batch: `node`, `k`, then one column per attribute in the
 /// cursor's order; an absent cell is empty (text) or null (JSON). A present
 /// cell carries its LSN — `value@lsn` in text, `{"lsn","value"}` in JSON.
-fn aligned_rows(session: &Session<'_>, batch: &AlignedBatch, limit: Option<usize>, out: &mut Out) {
+fn aligned_rows(
+    session: &Session,
+    attr_columns: &[String],
+    batch_rows: &[AlignedRow],
+    limit: Option<usize>,
+    out: &mut Out,
+) {
     let mut columns: Vec<&str> = vec!["node", "k"];
-    columns.extend(batch.schema.columns.iter().map(|c| c.attr.as_str()));
-    let rows: Vec<Vec<Dual>> = batch
-        .rows
+    columns.extend(attr_columns.iter().map(String::as_str));
+    let rows: Vec<Vec<Dual>> = batch_rows
         .iter()
         .take(limit.unwrap_or(usize::MAX))
         .map(|row| {
             let mut cells: Vec<Dual> = vec![row.node.into(), row.k.into()];
-            for (column, present) in batch.schema.columns.iter().zip(&row.cells) {
-                let ty = ty_of(session, &column.attr);
+            for (attr, present) in attr_columns.iter().zip(&row.cells) {
+                let ty = ty_of(session, attr);
                 match present {
                     Some(aligned) => {
                         let literal = value::render(&aligned.value, ty.as_ref(), session.catalog());
@@ -774,14 +780,13 @@ fn aligned_rows(session: &Session<'_>, batch: &AlignedBatch, limit: Option<usize
 
 // -- watch --------------------------------------------------------------
 
-fn watch(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Result<(), CliError> {
+fn watch(session: &mut Session, words: &[String], out: &mut Out) -> Result<(), CliError> {
     let args = Args::parse(words, &["since", "kinds", "subtree", "max"], &[]).map_err(arg)?;
     args.no_positionals().map_err(arg)?;
     let since = args
         .flag("since")
         .map(|v| parse_u64(v, "an LSN"))
-        .transpose()?
-        .unwrap_or(0);
+        .transpose()?;
     let max = args
         .flag("max")
         .map(|v| parse_u64(v, "an event count"))
@@ -792,42 +797,28 @@ fn watch(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Result<(
         None => Vec::new(),
     };
     let subtree = args.flag("subtree").map(parse_node).transpose()?;
-    let events = session
-        .kernel
-        .watch_events_since(since, max.unwrap_or(usize::MAX));
-    let dropped = session.kernel.watch_events_dropped();
+    let drain = session.watch(since, &kinds, subtree, max)?;
     out.record(&[
         ("kind", Json::String("watch".into())),
-        ("since", Json::from(since)),
-        ("events", Json::from(events.len())),
-        ("dropped", Json::from(dropped)),
+        ("since", Json::from(drain.since)),
+        ("events", Json::from(drain.rows.len())),
+        ("dropped", Json::from(drain.dropped)),
     ]);
-    let rows: Vec<Vec<Dual>> = events
+    let rows: Vec<Vec<Dual>> = drain
+        .rows
         .iter()
-        .filter(|e| kinds.is_empty() || kinds.contains(&e.event.kind))
-        .filter(|e| subtree.is_none_or(|root| session.kernel.in_subtree(e.event.node, root)))
         .map(|e| {
             vec![
                 e.lsn.into(),
-                event_name(e.event.kind).into(),
-                e.event.node.0.into(),
-                nullable(e.event.transition.as_ref().map(|t| t.as_str().to_string())).into(),
-                nullable(e.event.enabled.map(|b| b.to_string())).into(),
+                e.kind.into(),
+                e.node.into(),
+                nullable(e.transition.clone()).into(),
+                nullable(e.enabled.map(|b| b.to_string())).into(),
             ]
         })
         .collect();
     out.table(&["lsn", "kind", "node", "transition", "enabled"], &rows);
     Ok(())
-}
-
-fn event_name(kind: EventKind) -> &'static str {
-    match kind {
-        EventKind::State => "state",
-        EventKind::Attr => "attr",
-        EventKind::Struct => "struct",
-        EventKind::Action => "action",
-        EventKind::Enabled => "enabled",
-    }
 }
 
 fn event_kind(name: &str) -> Result<EventKind, CliError> {

@@ -34,7 +34,7 @@ fn text(value: impl Into<String>) -> Json {
 
 /// The write verbs; `verb` is the first word after the globals.
 pub fn dispatch(
-    session: &mut Session<'_>,
+    session: &mut Session,
     verb: &str,
     words: &[String],
     out: &mut Out,
@@ -125,7 +125,7 @@ fn positionals<'a, const N: usize>(
     Ok(std::array::from_fn(|i| got[i].as_str()))
 }
 
-fn create_node(session: &mut Session<'_>, words: &[String]) -> Result<Reply, CliError> {
+fn create_node(session: &mut Session, words: &[String]) -> Result<Reply, CliError> {
     let args = Args::parse(words, &["graph", "type", "parent"], &[]).map_err(arg)?;
     let required = |name: &str| -> Result<String, CliError> {
         args.flag(name)
@@ -149,7 +149,7 @@ fn create_node(session: &mut Session<'_>, words: &[String]) -> Result<Reply, Cli
 }
 
 /// `attr=value` — the value parsed against the attribute's declared type.
-fn attr_value(session: &Session<'_>, word: &str) -> Result<(Key, Value), CliError> {
+fn attr_value(session: &Session, word: &str) -> Result<(Key, Value), CliError> {
     let Some((attr, literal)) = word.split_once('=') else {
         return Err(usage(format!(
             "`{word}` is not an attribute: expected attr=value"
@@ -239,7 +239,7 @@ fn predicate_call(call: &str) -> CliError {
     ))
 }
 
-fn link(session: &mut Session<'_>, words: &[String]) -> Result<Reply, CliError> {
+fn link(session: &mut Session, words: &[String]) -> Result<Reply, CliError> {
     let args = Args::parse(words, &["kind", "aux", "guard"], &[]).map_err(arg)?;
     let [src, dst] = positionals::<2>(&args, ["source node id", "target node id"])?;
     let kind = match args.flag("kind") {
@@ -276,7 +276,7 @@ fn link(session: &mut Session<'_>, words: &[String]) -> Result<Reply, CliError> 
     })
 }
 
-fn append_rows(session: &mut Session<'_>, words: &[String]) -> Result<Reply, CliError> {
+fn append_rows(session: &mut Session, words: &[String]) -> Result<Reply, CliError> {
     let args = Args::parse(words, &["set", "rows"], &[]).map_err(arg)?;
     let node = node_arg(&args)?;
     let set = parse_key(
@@ -312,7 +312,7 @@ fn append_rows(session: &mut Session<'_>, words: &[String]) -> Result<Reply, Cli
 
 /// `append-cells <id> <attr> [k=]value …`: a bare value takes the next `k`
 /// (one past the attribute's greatest), `k=value` names it.
-fn append_cells(session: &mut Session<'_>, words: &[String]) -> Result<Reply, CliError> {
+fn append_cells(session: &mut Session, words: &[String]) -> Result<Reply, CliError> {
     let args = Args::parse(words, &[], &[]).map_err(arg)?;
     let positionals = args.positional();
     if positionals.len() < 3 {
@@ -347,7 +347,7 @@ fn append_cells(session: &mut Session<'_>, words: &[String]) -> Result<Reply, Cl
     session.execute(Command::CellsAppend { node, attr, cells })
 }
 
-fn action(session: &mut Session<'_>, words: &[String]) -> Result<Reply, CliError> {
+fn action(session: &mut Session, words: &[String]) -> Result<Reply, CliError> {
     let args = Args::parse(words, &["actor", "payload"], &[]).map_err(arg)?;
     let [node, transition] = positionals::<2>(&args, ["node id", "transition key"])?;
     let actor = match args.flag("actor") {

@@ -19,7 +19,7 @@ pub enum Mode {
 }
 
 pub fn dispatch(
-    session: &mut Session<'_>,
+    session: &mut Session,
     mode: Mode,
     words: &[String],
     out: &mut Out,
@@ -70,7 +70,7 @@ pub fn dispatch(
 
 /// `txn begin|commit|rollback` (SPEC-02 §5): the session's explicit txn. A
 /// failing command inside it aborts it — the kernel's rule (WPT-5.2).
-fn txn(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Result<(), CliError> {
+fn txn(session: &mut Session, words: &[String], out: &mut Out) -> Result<(), CliError> {
     let Some((sub, rest)) = words.split_first() else {
         return Err(CliError::Usage(
             "txn takes: begin | commit | rollback".into(),
@@ -81,19 +81,19 @@ fn txn(session: &mut Session<'_>, words: &[String], out: &mut Out) -> Result<(),
     }
     let fields: Vec<(&str, Json)> = match sub.as_str() {
         "begin" => {
-            session.kernel.begin_txn(0)?;
+            session.begin_txn()?;
             vec![("txn", Json::String("open".into()))]
         }
         "commit" => {
-            let lsns = session.kernel.commit_txn(0)?;
+            let (first, last) = session.commit_txn()?;
             vec![
                 ("txn", Json::String("committed".into())),
-                ("first_lsn", Json::from(lsns.first)),
-                ("last_lsn", Json::from(lsns.last)),
+                ("first_lsn", Json::from(first)),
+                ("last_lsn", Json::from(last)),
             ]
         }
         "rollback" => {
-            session.kernel.rollback_txn(0)?;
+            session.rollback_txn()?;
             vec![("txn", Json::String("rolled_back".into()))]
         }
         other => {

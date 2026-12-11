@@ -1,15 +1,27 @@
-//! The client mode's door (SPEC-02 §12.43 — DEC-43; TASKS.md T-513): the
-//! connection string the tool is given — `--connect`, else `LATTICEDB_URL`
-//! — is read before any command is, and a password in it is refused, naming
-//! where a password goes instead. The client mode itself arrives with
-//! T-516; until then a well-formed string is answered with what it names.
+//! The client mode's door (SPEC-02 §12.43 — DEC-43; TASKS.md T-513, T-516):
+//! reads `--connect` or `LATTICEDB_URL`, refuses a password in the string,
+//! resolves credentials from `--password-file` / `LATTICEDB_PASSWORD_FILE` /
+//! `LATTICEDB_PASSWORD` / tty prompt / client cert / UDS peer credentials,
+//! and opens a `lattice_client::Session`.
 
+use crate::app::CliError;
 use lattice_client::connect::{self, Connection, Host};
+use lattice_client::{ClientError, Credentials, Options, Session, Stream};
+use lattice_wire::handshake::Capabilities;
 use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Where a password goes instead of the command line.
-pub const PASSWORD_WAYS: &str =
-    "answer the prompt, set LATTICEDB_PASSWORD, or name a password file";
+pub const PASSWORD_WAYS: &str = "answer the prompt, set LATTICEDB_PASSWORD, or name a password file (--password-file / LATTICEDB_PASSWORD_FILE)";
+
+/// Default per-call I/O budget when `connect_timeout_ms` is omitted in the
+/// connection string.
+const DEFAULT_CLIENT_BUDGET: Duration = Duration::from_secs(30);
+
+/// Default client frame size offer; the host clamps it to its own
+/// `network.max_frame_bytes` during PARAMS (WPT-10.1).
+const CLIENT_MAX_FRAME: u64 = 16 * 1024 * 1024;
 
 /// Why the tool takes no step on the connection string it was given.
 #[derive(Debug)]
@@ -35,7 +47,7 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-/// The connection string the tool was given: the flag, else the variable;
+/// The connection string the tool was given: the flag, else `LATTICEDB_URL`;
 /// `None` when neither names one.
 pub fn given(flag: Option<&str>) -> Option<String> {
     match flag {
@@ -56,39 +68,131 @@ pub fn read(text: &str) -> Result<Connection, Refusal> {
     Ok(connection)
 }
 
-/// What the tool says of a well-formed string while the client mode is not
-/// in the build yet: the string is taken, and this is what it names.
-pub fn pending(connection: &Connection) -> String {
-    let mut said = String::new();
-    if let Some(user) = &connection.user {
-        said.push_str(&format!("user {user}"));
-    }
-    if let Some(dbname) = &connection.dbname {
-        if !said.is_empty() {
-            said.push_str(", ");
+/// Resolved client-mode connection settings.
+#[derive(Debug, Clone)]
+pub struct ClientTarget {
+    pub connection: Connection,
+    pub password_file: Option<PathBuf>,
+}
+
+/// Map a [`ClientError`] into [`CliError`]: server refusals stay `Refused`
+/// (exit 1, identical `CODE: hint — detail`), config problems are `Usage`
+/// (exit 2), and transport/protocol errors are `Internal` (exit 3).
+pub fn client_error(err: ClientError) -> CliError {
+    match err {
+        ClientError::Refused { code, hint, detail } => {
+            CliError::Refused(lattice_tx::KernelError::new(code, hint, detail))
         }
-        said.push_str(&format!("database {dbname}"));
+        ClientError::Config(msg) => CliError::Usage(msg),
+        other => CliError::Internal(other.to_string()),
     }
-    let host = match &connection.host {
-        Host::Layout => "the layout's socket (/run/latticedb/latticedb.sock, else \
-             $XDG_RUNTIME_DIR/latticedb/latticedb.sock)"
-            .to_string(),
-        Host::Socket(path) => format!("the socket {}", path.display()),
-        Host::Tcp { host, port } => match port {
-            Some(port) => format!("{host}:{port} over TCP"),
-            None => format!("{host} over TCP, the port left to the configuration"),
-        },
+}
+
+/// Resolve the password file path: `--password-file` wins over
+/// `LATTICEDB_PASSWORD_FILE`.
+fn password_file_path(flag: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = flag {
+        return Some(p.to_path_buf());
+    }
+    std::env::var("LATTICEDB_PASSWORD_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+}
+
+/// Read a password from `--password-file` / `LATTICEDB_PASSWORD_FILE`,
+/// `LATTICEDB_PASSWORD`, or a single tty prompt.
+fn resolve_password(flag: Option<&Path>) -> Result<String, CliError> {
+    if let Some(path) = password_file_path(flag) {
+        let text = std::fs::read_to_string(&path).map_err(|e| {
+            CliError::Usage(format!(
+                "cannot read password file `{}`: {e}",
+                path.display()
+            ))
+        })?;
+        return Ok(text.trim_end_matches(['\n', '\r']).to_string());
+    }
+    if let Ok(pw) = std::env::var("LATTICEDB_PASSWORD") {
+        return Ok(pw);
+    }
+    latticedb::password::prompt_once("password: ").map_err(|e| match e {
+        latticedb::password::PasswordError::Refused(_) => CliError::Usage(format!(
+            "no password available for SCRAM authentication (no tty); {PASSWORD_WAYS}"
+        )),
+        latticedb::password::PasswordError::Failed(msg) => CliError::Internal(msg),
+    })
+}
+
+/// The layout's two sockets (DEC-49 D8): the system's and the user's.
+fn layout_sockets() -> Result<(PathBuf, PathBuf), CliError> {
+    let system = std::env::var("LATTICEDB_SYSTEM_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/run/latticedb"));
+    let user = latticedb::layout::Layout::User
+        .runtime()
+        .map(|(socket, _)| socket)
+        .map_err(|e| CliError::Usage(e.to_string()))?;
+    Ok((system.join(latticedb::layout::SOCKET_FILE), user))
+}
+
+/// Open a wire session from the resolved [`ClientTarget`].
+pub fn open(target: &ClientTarget) -> Result<Session<Stream>, CliError> {
+    let conn = &target.connection;
+    if conn.dbname.is_none() {
+        return Err(CliError::Usage(
+            "the connection names no database — add `/<dbname>` or `dbname=<key>` to the \
+             connection string, or pass --db <key>"
+                .into(),
+        ));
+    }
+    let budget = conn
+        .connect_timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_CLIENT_BUDGET);
+    let options = Options {
+        capabilities: Capabilities::PIPELINE | Capabilities::WATCH | Capabilities::ARROW,
+        client_max_frame: CLIENT_MAX_FRAME,
+        budget,
+        resume: None,
+        // DEC-49 D8: a string that names no host means the layout's socket.
+        layout_sockets: Some(layout_sockets()?),
     };
-    if said.is_empty() {
-        said.push_str(&host);
-    } else {
-        said.push_str(&format!(" on {host}"));
+
+    let has_password_source = password_file_path(target.password_file.as_deref()).is_some()
+        || std::env::var_os("LATTICEDB_PASSWORD").is_some();
+
+    if let Some(user) = &conn.user {
+        let password = resolve_password(target.password_file.as_deref())?;
+        let creds = Credentials::Password {
+            username: user.as_str(),
+            password: password.as_str(),
+            binding: None,
+        };
+        return lattice_client::open(conn, &creds, &options).map_err(client_error);
     }
-    if connection.tls != connect::Tls::Disable {
-        said.push_str(&format!(", tls {}", connection.tls.name()));
+
+    if has_password_source {
+        return Err(CliError::Usage(
+            "a password was given without a user — include `user=<name>` or `latticedb://<user>@…` \
+             in the connection string"
+                .into(),
+        ));
     }
-    format!(
-        "the client mode is not in this build yet (T-516); the connection string is \
-         well-formed and names: {said}"
-    )
+
+    if conn.tls_cert.is_some() {
+        return lattice_client::open(conn, &Credentials::Certificate, &options)
+            .map_err(client_error);
+    }
+
+    match &conn.host {
+        Host::Layout | Host::Socket(_) => {
+            lattice_client::open(conn, &Credentials::Peer, &options).map_err(client_error)
+        }
+        Host::Tcp { .. } => Err(CliError::Usage(
+            "a TCP connection requires credentials: name `user=<name>` for SCRAM (with \
+             LATTICEDB_PASSWORD, --password-file, or a tty prompt) or `tls_cert` + `tls_key` \
+             for client-certificate authentication"
+                .into(),
+        )),
+    }
 }

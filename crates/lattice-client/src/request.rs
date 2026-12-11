@@ -59,11 +59,13 @@ pub enum Request {
         attr: String,
         cells: Vec<(u64, Value)>,
     },
-    /// `ACTION`: a transition, by the actor class that invokes it.
+    /// `ACTION`: a transition, by the actor class that invokes it, with an
+    /// optional inline payload (SPEC-02 §7, §12.22 tag `0x0052`).
     Action {
         node: u32,
         transition: String,
         actor: Actor,
+        payload: Option<Value>,
     },
     /// `GRANT`: a role to a subject on a target (SPEC-01 §14).
     Grant {
@@ -77,6 +79,8 @@ pub enum Request {
         subject: String,
         target: Target,
     },
+    /// `SCHEMA_PLAN`: dry-run the ops without mutating the catalog (§12.33).
+    SchemaPlan { ops: Vec<SchemaOp> },
     /// `SCHEMA_TXN`: the ops, atomic — one schema epoch per commit
     /// (SPEC-01 §16, §12.33).
     SchemaTxn { ops: Vec<SchemaOp> },
@@ -281,6 +285,7 @@ impl Request {
                 node,
                 transition,
                 actor,
+                payload,
             } => {
                 map.put(w::NODE, node.to_le_bytes().to_vec());
                 map.put_str(w::TRANSITION, &transition);
@@ -291,6 +296,9 @@ impl Request {
                         Actor::Agent => "agent",
                     },
                 );
+                if let Some(value) = payload {
+                    map.put(w::PAYLOAD, inline(&value));
+                }
                 FrameType::Action
             }
             Request::Grant {
@@ -308,6 +316,10 @@ impl Request {
             } => {
                 put_grant(&mut map, &role, &subject, &target);
                 FrameType::Revoke
+            }
+            Request::SchemaPlan { ops } => {
+                map.put(st::OPS, lattice_wire::schema::encode_ops(&ops));
+                FrameType::SchemaPlan
             }
             Request::SchemaTxn { ops } => {
                 map.put(st::OPS, lattice_wire::schema::encode_ops(&ops));
@@ -426,6 +438,25 @@ pub fn node_of(reply: &Frame) -> Result<u32, ClientError> {
         frame: "the reply to CREATE_NODE",
         field: "node",
     })
+}
+
+/// The reply to `SCHEMA_PLAN` (SPEC-02 §12.33): each op's outcome and the
+/// unchanged schema epoch.
+pub fn plan_of(reply: &Frame) -> Result<(Vec<lattice_wire::schema::PlanRow>, u64), ClientError> {
+    if reply.frame_type != FrameType::Ack {
+        return Err(ClientError::Unexpected {
+            wanted: "SCHEMA_PLAN's ACK",
+            got: format!("{:?}", reply.frame_type),
+        });
+    }
+    let t = TlvMap::decode(&reply.payload)?;
+    let rows = lattice_wire::schema::decode_results(&t)
+        .map_err(|e| ClientError::Frame(format!("SCHEMA_PLAN: {}", e.detail)))?;
+    let epoch = t.get_u64(st::SCHEMA_EPOCH).ok_or(ClientError::Field {
+        frame: "SCHEMA_PLAN",
+        field: "schema_epoch",
+    })?;
+    Ok((rows, epoch))
 }
 
 #[cfg(test)]
@@ -656,10 +687,16 @@ mod tests {
             node: 4,
             transition: "agent_start".into(),
             actor: Actor::Agent,
+            payload: Some(Value::str("hello").expect("str")),
         });
         assert_eq!(kind, FrameType::Action);
         assert_eq!(t.get_str(w::ACTOR_HINT), Some("agent"));
         assert_eq!(t.get_str(w::TRANSITION), Some("agent_start"));
+        assert_eq!(
+            t.get(w::PAYLOAD)
+                .map(|b| lattice_wire::value::decode_inline(b).expect("payload")),
+            Some(Value::str("hello").expect("str"))
+        );
 
         let (kind, t) = ask(Request::Link {
             src: 1,

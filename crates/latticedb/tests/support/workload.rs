@@ -223,6 +223,7 @@ fn action(session: &mut Client, node: u32, transition: &str) -> Option<String> {
         node,
         transition: transition.into(),
         actor: Actor::Human,
+        payload: None,
     }
     .send_with(session)
     .unwrap_or_else(|e| panic!("action {transition} on node {node}: {e}"));

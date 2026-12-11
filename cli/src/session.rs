@@ -1,26 +1,119 @@
-//! One open database — what every data command runs against. One-shot: opened
-//! for a command and closed with it. Script: opened once, the session of every
-//! line (SPEC-02 §5: one process is one session).
+//! One open database — what every data command runs against, in either mode
+//! (embedded library mode, or network client mode through `lattice-client`).
+//! One-shot: opened for a command and closed with it. Script: opened once, the
+//! session of every line (SPEC-02 §5: one process is one session).
 
 use crate::app::{CliError, Global};
+use crate::connect::{ClientTarget, client_error};
+use lattice_client::read::{
+    AlignedCell, AlignedRow, Blocker, ColumnCursorOpen, ColumnRow, CursorDirection, CursorKernel,
+    CursorPage, CursorSelector, CursorSize, DecodedSnapshot, HistoryEntry, NodeRead,
+    Read as ClientRead, Scope as ClientScope, SharedCursorOpen, SharedCursorScope, SnapshotCell,
+    SnapshotEdge, SnapshotNode, SnapshotVector, Vector as ClientVector, decode_watch_event,
+};
+use lattice_client::request::{Actor, Guard, Request, Row as ClientRow, Target, Txn, ack_of};
 use lattice_core::ids::NodeId;
 use lattice_schema::catalog::Catalog;
-use lattice_schema::entities::AttrType;
+use lattice_schema::entities::{ActorClass, AttrType, GrantTarget};
 use lattice_schema::key::Key;
+use lattice_schema::txn::{SchemaOp, SchemaState};
 use lattice_tx::error::HINT_LIMIT;
-use lattice_tx::{Budget, Command, Kernel, Read, ReadReply, Reply, Subject};
+use lattice_tx::read::{AlignedFilter, KeyScope};
+use lattice_tx::{
+    Budget, Command, CursorFilter, EventKind, Kernel, Read, ReadReply, Reply, Selector, Subject,
+};
+use lattice_wire::operator::Txn as WireTxn;
+use lattice_wire::reads::notice_tags;
+use lattice_wire::watches::EventKind as WireEventKind;
 use latticedb::kernel_options::{kernel_options, monotonic_clock};
 
-pub struct Session<'a> {
-    pub global: &'a Global,
-    pub kernel: Kernel,
-    /// The largest page a cursor returns (`network.cursor_window_*`).
-    pub window: Budget,
+/// Unified dry-run row (same shape from embedded `OpResult` and wire `PlanRow`).
+#[derive(Debug, Clone)]
+pub struct PlanRowInfo {
+    pub op_index: usize,
+    pub accepted: bool,
+    pub error: Option<String>,
+    pub r13: Option<String>,
 }
 
-impl<'a> Session<'a> {
-    /// Open `--db <key>` under `--host <dir>` with the config's limits.
-    pub fn open(global: &'a Global) -> Result<Self, CliError> {
+/// Unified `checkpoint` report.
+#[derive(Debug, Clone, Copy)]
+pub struct CheckpointInfo {
+    pub generation: u64,
+    pub snapshot_id: u64,
+    pub parts: u64,
+    pub cells: u64,
+    pub created_lsn: u64,
+}
+
+/// Unified `reindex` report.
+#[derive(Debug, Clone, Copy)]
+pub struct ReindexInfo {
+    pub views: u64,
+    pub rebuilds: u64,
+}
+
+/// Unified `status` report.
+#[derive(Debug, Clone)]
+pub struct StatusInfo {
+    pub key: String,
+    pub version: String,
+    pub database_id: u32,
+    pub generation: u64,
+    pub snapshot_id: u64,
+    pub schema_epoch: u64,
+    pub last_lsn: u64,
+    pub logical_us: u64,
+    pub journal_bytes_since_checkpoint: u64,
+    pub auto_checkpoints: u64,
+    pub checkpoint_failures: u64,
+    pub cursors_open: u64,
+    pub index_hits: u64,
+    pub index_scans: u64,
+    pub in_txn: bool,
+}
+
+/// One watch event row as rendered by `watch`.
+#[derive(Debug, Clone)]
+pub struct WatchRow {
+    pub lsn: u64,
+    pub kind: &'static str,
+    pub node: u32,
+    pub transition: Option<String>,
+    pub enabled: Option<bool>,
+}
+
+/// Answer of `watch` (embedded buffer drain or wire backlog drain).
+#[derive(Debug, Clone)]
+pub struct WatchDrain {
+    pub since: u64,
+    pub dropped: u64,
+    pub rows: Vec<WatchRow>,
+}
+
+enum Backend {
+    Embedded {
+        kernel: Box<Kernel>,
+        subject: String,
+        database: String,
+        window: Budget,
+    },
+    Client {
+        client: Option<Box<lattice_client::Session<lattice_client::Stream>>>,
+        database: String,
+        schema: Box<SchemaState>,
+        opened_epoch: u64,
+        server_version: String,
+    },
+}
+
+pub struct Session {
+    backend: Backend,
+}
+
+impl Session {
+    /// Open `--db <key>` under `--dir <dir>` with the config's limits (embedded mode).
+    pub fn open_embedded(global: &Global) -> Result<Self, CliError> {
         let Some(key) = global.database() else {
             return Err(CliError::Usage(
                 "this command acts on a database and needs --db <key>".into(),
@@ -39,53 +132,1105 @@ impl<'a> Session<'a> {
             bytes: usize::try_from(network.cursor_window_bytes).unwrap_or(usize::MAX),
         };
         Ok(Self {
-            global,
-            kernel,
-            window,
+            backend: Backend::Embedded {
+                kernel: Box::new(kernel),
+                subject: global.subject().to_string(),
+                database: key.to_string(),
+                window,
+            },
         })
     }
 
-    /// Open, run, close — a one-shot command.
-    pub fn once<T>(
+    /// Connect to a serving Host over the wire (client mode, T-516).
+    pub fn open_client(target: &ClientTarget) -> Result<Self, CliError> {
+        let mut client = crate::connect::open(target)?;
+        let database = target.connection.dbname.clone().unwrap_or_default();
+        let server_version = client
+            .params()
+            .server_version
+            .clone()
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        let initial = client.schema_read(None).map_err(client_error)?;
+        let schema = SchemaState {
+            catalog: initial.catalog,
+            deprecations: initial.deprecations,
+            ops_log: Vec::new(),
+        };
+        Ok(Self {
+            backend: Backend::Client {
+                client: Some(Box::new(client)),
+                database,
+                schema: Box::new(schema),
+                opened_epoch: initial.epoch,
+                server_version,
+            },
+        })
+    }
+
+    /// Open, run, close — one-shot in embedded mode.
+    pub fn once_embedded<T>(
         global: &Global,
-        body: impl FnOnce(&mut Session<'_>) -> Result<T, CliError>,
+        body: impl FnOnce(&mut Session) -> Result<T, CliError>,
     ) -> Result<T, CliError> {
-        let mut session = Session::open(global)?;
-        let out = body(&mut session)?;
-        session.kernel.close()?;
-        Ok(out)
+        let mut session = Session::open_embedded(global)?;
+        let out = body(&mut session);
+        let closed = session.close();
+        let value = out?;
+        closed?;
+        Ok(value)
     }
 
-    /// The trusted host subject (library mode is `trust`, SPEC-02 §4);
-    /// `--subject` only names the author.
-    pub fn subject(&self) -> Subject {
-        Subject::trusted(self.global.subject())
+    /// Connect, run, BYE — one-shot in client mode.
+    pub fn once_client<T>(
+        target: &ClientTarget,
+        body: impl FnOnce(&mut Session) -> Result<T, CliError>,
+    ) -> Result<T, CliError> {
+        let mut session = Session::open_client(target)?;
+        let out = body(&mut session);
+        let closed = session.close();
+        let value = out?;
+        closed?;
+        Ok(value)
     }
 
-    pub fn execute(&mut self, command: Command) -> Result<Reply, CliError> {
-        Ok(self.kernel.execute(0, &self.subject(), &command)?)
-    }
-
-    pub fn read(&mut self, read: &Read) -> Result<ReadReply, CliError> {
-        Ok(self.kernel.read(0, read)?)
+    /// Close the kernel (embedded) or send BYE (client).
+    pub fn close(mut self) -> Result<(), CliError> {
+        match &mut self.backend {
+            Backend::Embedded { .. } => {
+                if let Backend::Embedded { kernel, .. } = self.backend {
+                    kernel.close()?;
+                }
+                Ok(())
+            }
+            Backend::Client { client, .. } => {
+                if let Some(c) = client.take() {
+                    c.bye().map_err(client_error)?;
+                }
+                Ok(())
+            }
+        }
     }
 
     pub fn catalog(&self) -> &Catalog {
-        &self.kernel.state().schema.catalog
+        match &self.backend {
+            Backend::Embedded { kernel, .. } => &kernel.state().schema.catalog,
+            Backend::Client { schema, .. } => &schema.catalog,
+        }
+    }
+
+    pub fn schema_state(&self) -> &SchemaState {
+        match &self.backend {
+            Backend::Embedded { kernel, .. } => &kernel.state().schema,
+            Backend::Client { schema, .. } => schema.as_ref(),
+        }
+    }
+
+    fn refresh_client_schema(&mut self) -> Result<(), CliError> {
+        if let Backend::Client {
+            client: Some(c),
+            schema,
+            ..
+        } = &mut self.backend
+        {
+            let fresh = c.schema_read(None).map_err(client_error)?;
+            schema.catalog = fresh.catalog;
+            schema.deprecations = fresh.deprecations;
+        }
+        Ok(())
+    }
+
+    /// Execute one write/meta/time command.
+    pub fn execute(&mut self, command: Command) -> Result<Reply, CliError> {
+        match &mut self.backend {
+            Backend::Embedded {
+                kernel, subject, ..
+            } => Ok(kernel.execute(0, &Subject::trusted(subject.as_str()), &command)?),
+            Backend::Client { client, .. } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                let mut refresh = false;
+                let reply = match command {
+                    Command::CreateNode {
+                        graph,
+                        node_type,
+                        parent,
+                        attrs,
+                    } => {
+                        let req = Request::CreateNode {
+                            graph: graph.as_str().to_string(),
+                            node_type: node_type.as_str().to_string(),
+                            parent: parent.map(|p| p.0),
+                            attrs: attrs
+                                .into_iter()
+                                .map(|(k, v)| (k.as_str().to_string(), v))
+                                .collect(),
+                        };
+                        let ack = ack_of(&req.send_with(c).map_err(client_error)?)
+                            .map_err(client_error)?;
+                        let node = ack.node.ok_or_else(|| {
+                            CliError::Internal("CREATE_NODE ACK carried no node id".into())
+                        })?;
+                        Reply::Created(NodeId(node))
+                    }
+                    Command::DeleteNode { node, cascade } => {
+                        let req = Request::DeleteNode {
+                            node: node.0,
+                            cascade,
+                        };
+                        let _ = req.send_with(c).map_err(client_error)?;
+                        Reply::Ok
+                    }
+                    Command::Link {
+                        src,
+                        dst,
+                        kind,
+                        aux,
+                        guard,
+                    } => {
+                        let req = Request::Link {
+                            src: src.0,
+                            dst: dst.0,
+                            kind,
+                            aux,
+                            guard: guard.map(|g| Guard {
+                                sigma: g.sigma.as_str().to_string(),
+                                tau: g.tau.as_str().to_string(),
+                                lag_ms: g.lag_ms,
+                                predicate: g.predicate.map(|p| p.as_str().to_string()),
+                            }),
+                        };
+                        let ack = ack_of(&req.send_with(c).map_err(client_error)?)
+                            .map_err(client_error)?;
+                        let edge = ack.edge.ok_or_else(|| {
+                            CliError::Internal("LINK ACK carried no edge id".into())
+                        })?;
+                        Reply::Edge(edge)
+                    }
+                    Command::Unlink { edge } => {
+                        let _ = Request::Unlink { edge }
+                            .send_with(c)
+                            .map_err(client_error)?;
+                        Reply::Ok
+                    }
+                    Command::AttrSet { node, attr, value } => {
+                        let req = Request::AttrSet {
+                            node: node.0,
+                            attr: attr.as_str().to_string(),
+                            value,
+                        };
+                        let _ = req.send_with(c).map_err(client_error)?;
+                        Reply::Attr { node }
+                    }
+                    Command::RowAppend { node, set, rows } => {
+                        let req = Request::RowAppend {
+                            node: node.0,
+                            table_set: set.as_str().to_string(),
+                            rows: rows
+                                .into_iter()
+                                .map(|r| ClientRow {
+                                    k_skip: r.k_skip,
+                                    cells: r
+                                        .cells
+                                        .into_iter()
+                                        .map(|(k, v)| (k.as_str().to_string(), v))
+                                        .collect(),
+                                })
+                                .collect(),
+                        };
+                        let ack = ack_of(&req.send_with(c).map_err(client_error)?)
+                            .map_err(client_error)?;
+                        let appended = ack.appended.ok_or_else(|| {
+                            CliError::Internal(
+                                "ROW_APPEND ACK carried no first_k/count (host < 1.1)".into(),
+                            )
+                        })?;
+                        Reply::Rows {
+                            node,
+                            first_k: appended.first_k,
+                            count: appended.count,
+                        }
+                    }
+                    Command::CellsAppend { node, attr, cells } => {
+                        let req = Request::CellsAppend {
+                            node: node.0,
+                            attr: attr.as_str().to_string(),
+                            cells,
+                        };
+                        let _ = req.send_with(c).map_err(client_error)?;
+                        Reply::Attr { node }
+                    }
+                    Command::Action {
+                        node,
+                        transition,
+                        actor,
+                        payload,
+                    } => {
+                        let wire_actor = match actor {
+                            ActorClass::Human => Actor::Human,
+                            ActorClass::Agent => Actor::Agent,
+                            other => {
+                                return Err(CliError::Usage(format!(
+                                    "actor `{other:?}` cannot be invoked over the wire"
+                                )));
+                            }
+                        };
+                        let req = Request::Action {
+                            node: node.0,
+                            transition: transition.as_str().to_string(),
+                            actor: wire_actor,
+                            payload,
+                        };
+                        let ack = ack_of(&req.send_with(c).map_err(client_error)?)
+                            .map_err(client_error)?;
+                        let to_text = ack.state.ok_or_else(|| {
+                            CliError::Internal("ACTION ACK carried no target state".into())
+                        })?;
+                        let acted = ack.acted.ok_or_else(|| {
+                            CliError::Internal(
+                                "ACTION ACK carried no from/spawned/cancelled (host < 1.1)".into(),
+                            )
+                        })?;
+                        let from = Key::parse(&acted.from).map_err(|e| {
+                            CliError::Internal(format!("ACTION ACK bad `from`: {e}"))
+                        })?;
+                        let to = Key::parse(&to_text)
+                            .map_err(|e| CliError::Internal(format!("ACTION ACK bad `to`: {e}")))?;
+                        Reply::Action {
+                            node,
+                            from,
+                            to,
+                            spawned: acted.spawned.into_iter().map(NodeId).collect(),
+                            cancelled: acted
+                                .cancelled
+                                .into_iter()
+                                .map(|(n, reason)| (NodeId(n), reason))
+                                .collect(),
+                        }
+                    }
+                    Command::Grant { grant } => {
+                        refresh = true;
+                        let req = Request::Grant {
+                            role: grant.role.as_str().to_string(),
+                            subject: grant.subject,
+                            target: map_target(grant.target),
+                        };
+                        let _ = req.send_with(c).map_err(client_error)?;
+                        Reply::Ok
+                    }
+                    Command::Revoke {
+                        role,
+                        subject,
+                        target,
+                    } => {
+                        refresh = true;
+                        let req = Request::Revoke {
+                            role: role.as_str().to_string(),
+                            subject,
+                            target: map_target(target),
+                        };
+                        let _ = req.send_with(c).map_err(client_error)?;
+                        Reply::Ok
+                    }
+                    Command::SchemaTxn { ops } => {
+                        refresh = true;
+                        let ack = ack_of(
+                            &Request::SchemaTxn { ops }
+                                .send_with(c)
+                                .map_err(client_error)?,
+                        )
+                        .map_err(client_error)?;
+                        let epoch = ack.schema_epoch.ok_or_else(|| {
+                            CliError::Internal("SCHEMA_TXN ACK carried no schema_epoch".into())
+                        })?;
+                        Reply::Schema { epoch }
+                    }
+                    Command::AdvanceTime { to_us } => {
+                        let advanced = c.advance_time(to_us).map_err(client_error)?;
+                        let mut fired = Vec::with_capacity(advanced.fired.len());
+                        for (n, tr) in advanced.fired {
+                            let tr = Key::parse(&tr).map_err(|e| {
+                                CliError::Internal(format!("ADVANCE_TIME bad transition: {e}"))
+                            })?;
+                            fired.push((NodeId(n), tr));
+                        }
+                        Reply::Advanced {
+                            to_us: advanced.to_us,
+                            fired,
+                        }
+                    }
+                };
+                if refresh {
+                    // Refresh cached catalog only when not inside an open txn
+                    // (a SCHEMA_TXN never joins a txn; a GRANT/REVOKE inside a
+                    // txn takes effect on commit, where commit_txn refreshes).
+                    let _ = self.refresh_client_schema();
+                }
+                Ok(reply)
+            }
+        }
+    }
+
+    /// Dry-run schema operations (`schema plan`).
+    pub fn schema_plan(&mut self, ops: &[SchemaOp]) -> Result<Vec<PlanRowInfo>, CliError> {
+        match &mut self.backend {
+            Backend::Embedded { kernel, .. } => Ok(kernel
+                .schema_plan(ops)
+                .into_iter()
+                .map(|r| PlanRowInfo {
+                    op_index: r.op_index,
+                    accepted: r.accepted,
+                    error: r.error.map(|e| e.to_string()),
+                    r13: r.r13.map(|v| v.to_string()),
+                })
+                .collect()),
+            Backend::Client { client, .. } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                let (rows, _epoch) = c.schema_plan(ops.to_vec()).map_err(client_error)?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| PlanRowInfo {
+                        op_index: r.op_index,
+                        accepted: r.accepted,
+                        error: r.error,
+                        r13: r.r13.map(|(rule, path)| format!("{rule}: {path}")),
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    pub fn begin_txn(&mut self) -> Result<(), CliError> {
+        match &mut self.backend {
+            Backend::Embedded { kernel, .. } => Ok(kernel.begin_txn(0)?),
+            Backend::Client { client, .. } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                let _ = Request::Txn(Txn::Begin)
+                    .send_with(c)
+                    .map_err(client_error)?;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn commit_txn(&mut self) -> Result<(u64, u64), CliError> {
+        match &mut self.backend {
+            Backend::Embedded { kernel, .. } => {
+                let lsns = kernel.commit_txn(0)?;
+                Ok((lsns.first, lsns.last))
+            }
+            Backend::Client { client, .. } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                let ack = ack_of(
+                    &Request::Txn(Txn::Commit)
+                        .send_with(c)
+                        .map_err(client_error)?,
+                )
+                .map_err(client_error)?;
+                let lsns = ack.lsns.ok_or_else(|| {
+                    CliError::Internal("TXN_COMMIT ACK carried no LSN range".into())
+                })?;
+                let _ = self.refresh_client_schema();
+                Ok(lsns)
+            }
+        }
+    }
+
+    pub fn rollback_txn(&mut self) -> Result<(), CliError> {
+        match &mut self.backend {
+            Backend::Embedded { kernel, .. } => Ok(kernel.rollback_txn(0)?),
+            Backend::Client { client, .. } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                let _ = Request::Txn(Txn::Rollback)
+                    .send_with(c)
+                    .map_err(client_error)?;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn checkpoint(&mut self) -> Result<CheckpointInfo, CliError> {
+        match &mut self.backend {
+            Backend::Embedded { kernel, .. } => {
+                let report = kernel.checkpoint()?;
+                Ok(CheckpointInfo {
+                    generation: report.generation,
+                    snapshot_id: report.snapshot_id,
+                    parts: report.parts as u64,
+                    cells: report.cells,
+                    created_lsn: report.created_lsn,
+                })
+            }
+            Backend::Client { client, .. } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                let report = c.checkpoint().map_err(client_error)?;
+                Ok(CheckpointInfo {
+                    generation: report.generation,
+                    snapshot_id: report.snapshot_id,
+                    parts: report.parts,
+                    cells: report.cells,
+                    created_lsn: report.created_lsn,
+                })
+            }
+        }
+    }
+
+    pub fn reindex(&mut self) -> Result<ReindexInfo, CliError> {
+        match &mut self.backend {
+            Backend::Embedded { kernel, .. } => {
+                kernel.rebuild_indices()?;
+                let indices = kernel.state().indices();
+                Ok(ReindexInfo {
+                    views: indices.views().len() as u64,
+                    rebuilds: indices.rebuilds(),
+                })
+            }
+            Backend::Client { client, .. } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                let report = c.reindex().map_err(client_error)?;
+                Ok(ReindexInfo {
+                    views: report.views,
+                    rebuilds: report.rebuilds,
+                })
+            }
+        }
+    }
+
+    pub fn status(&mut self) -> Result<StatusInfo, CliError> {
+        match &mut self.backend {
+            Backend::Embedded {
+                kernel, database, ..
+            } => {
+                let manifest = kernel.manifest();
+                let (generation, snapshot_id) = (manifest.generation, manifest.snapshot_id);
+                let schema_epoch = kernel.state().schema.catalog.schema_epoch;
+                let (auto, failed) = kernel.auto_checkpoints();
+                let stats = kernel.index_stats();
+                let cursors = kernel.open_cursors().len() as u64;
+                let in_txn = kernel.in_txn(0);
+                Ok(StatusInfo {
+                    key: database.clone(),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    database_id: kernel.database_id(),
+                    generation,
+                    snapshot_id,
+                    schema_epoch,
+                    last_lsn: kernel.last_lsn(),
+                    logical_us: kernel.logical_us(),
+                    journal_bytes_since_checkpoint: kernel.journal_bytes_since_checkpoint(),
+                    auto_checkpoints: auto,
+                    checkpoint_failures: failed,
+                    cursors_open: cursors,
+                    index_hits: stats.from_index,
+                    index_scans: stats.by_scan,
+                    in_txn,
+                })
+            }
+            Backend::Client {
+                client,
+                database,
+                server_version,
+                ..
+            } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                let s = c.status().map_err(client_error)?;
+                Ok(StatusInfo {
+                    key: database.clone(),
+                    version: server_version.clone(),
+                    database_id: s.database_id,
+                    generation: s.generation,
+                    snapshot_id: s.snapshot_id,
+                    schema_epoch: s.schema_epoch,
+                    last_lsn: s.last_lsn,
+                    logical_us: s.logical_us,
+                    journal_bytes_since_checkpoint: s.journal_bytes_since_checkpoint,
+                    auto_checkpoints: s.auto_checkpoints,
+                    checkpoint_failures: s.checkpoint_failures,
+                    cursors_open: u64::from(s.cursors_open),
+                    index_hits: s.index_hits,
+                    index_scans: s.index_scans,
+                    in_txn: s.txn == WireTxn::Open,
+                })
+            }
+        }
+    }
+
+    pub fn snapshot(
+        &mut self,
+        graph: Option<Key>,
+        subtree: Option<NodeId>,
+        at_epoch: Option<u64>,
+    ) -> Result<DecodedSnapshot, CliError> {
+        match &mut self.backend {
+            Backend::Embedded { kernel, .. } => {
+                let ReadReply::Snapshot(view) = kernel.read(
+                    0,
+                    &Read::Snapshot {
+                        graph,
+                        subtree,
+                        at_epoch,
+                    },
+                )?
+                else {
+                    return Err(CliError::Internal("SNAPSHOT answered another kind".into()));
+                };
+                let lineage = kernel.state().schema.attr_id_lineage();
+                let attr_name = |id: lattice_core::ids::AttrId| -> String {
+                    lineage
+                        .iter()
+                        .find(|(_, known)| **known == id)
+                        .map(|(k, _)| k.as_str().to_string())
+                        .unwrap_or_default()
+                };
+                let nodes = view
+                    .nodes
+                    .iter()
+                    .map(|n| SnapshotNode {
+                        node: n.node,
+                        graph: view
+                            .graphs
+                            .get(&n.graph)
+                            .map(|k| k.as_str().to_string())
+                            .unwrap_or_default(),
+                        type_key: n.type_key.as_ref().map(|k| k.as_str().to_string()),
+                        state: n.state_key.as_ref().map(|k| k.as_str().to_string()),
+                        epoch: n.epoch,
+                        parent: n.parent,
+                    })
+                    .collect();
+                let edges = view
+                    .edges
+                    .iter()
+                    .map(|e| SnapshotEdge {
+                        edge_id: e.edge_id,
+                        src: e.src,
+                        dst: e.dst,
+                        kind: String::new(),
+                        aux: e.aux,
+                        kind_id: e.kind,
+                    })
+                    .collect();
+                let scalars = view
+                    .scalars
+                    .iter()
+                    .map(|c| SnapshotCell {
+                        node: c.node,
+                        attr: attr_name(c.attr),
+                        lsn: c.lsn,
+                        value: c.value.clone(),
+                    })
+                    .collect();
+                let vectors = view
+                    .vectors
+                    .iter()
+                    .map(|((node, attr), span)| SnapshotVector {
+                        node: *node,
+                        attr: attr_name(*attr),
+                        count: span.count,
+                        first_k: span.first_k,
+                        last_k: span.last_k,
+                    })
+                    .collect();
+                Ok(DecodedSnapshot {
+                    epoch: view.epoch,
+                    nodes,
+                    edges,
+                    scalars,
+                    vectors,
+                })
+            }
+            Backend::Client { client, .. } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                let scope = match (graph, subtree) {
+                    (Some(_), Some(_)) => {
+                        return Err(CliError::Refused(lattice_tx::KernelError::new(
+                            lattice_tx::codes::INVALID_KEY,
+                            "subtree or graph, not both",
+                            "a snapshot's scope is one of them, or every node",
+                        )));
+                    }
+                    (Some(g), None) => ClientScope::Graph(g.as_str().to_string()),
+                    (None, Some(root)) => ClientScope::Subtree(root.0),
+                    (None, None) => ClientScope::All,
+                };
+                ClientRead::snapshot(c, scope, at_epoch)
+                    .and_then(|s| s.decode())
+                    .map_err(client_error)
+            }
+        }
+    }
+
+    pub fn node_read(&mut self, node: NodeId) -> Result<NodeRead, CliError> {
+        match &mut self.backend {
+            Backend::Embedded { kernel, .. } => {
+                let ReadReply::Node(view) = kernel.read(0, &Read::NodeRead { node })? else {
+                    return Err(CliError::Internal("NODE_READ answered another kind".into()));
+                };
+                Ok(NodeRead {
+                    node: view.node.node,
+                    graph: view.graph.map(|k| k.as_str().to_string()),
+                    type_key: view.node.type_key.map(|k| k.as_str().to_string()),
+                    state: view.node.state_key.map(|k| k.as_str().to_string()),
+                    parent: view.node.parent,
+                    epoch: view.node.epoch,
+                    scalars: view
+                        .scalars
+                        .into_iter()
+                        .map(|(k, v)| (k.as_str().to_string(), v))
+                        .collect(),
+                    vectors: view
+                        .vectors
+                        .into_iter()
+                        .map(|v| ClientVector {
+                            attr: v.attr.as_str().to_string(),
+                            count: v.count,
+                            first_k: v.first_k,
+                            last_k: v.last_k,
+                            head: v.head,
+                            tail: v.tail,
+                        })
+                        .collect(),
+                })
+            }
+            Backend::Client { client, .. } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                ClientRead::node(c, node.0).map_err(client_error)
+            }
+        }
+    }
+
+    pub fn blockers(&mut self, node: NodeId) -> Result<Vec<Blocker>, CliError> {
+        match &mut self.backend {
+            Backend::Embedded { kernel, .. } => {
+                let ReadReply::Blockers(entries) = kernel.read(0, &Read::Blockers { node })? else {
+                    return Err(CliError::Internal("BLOCKERS answered another kind".into()));
+                };
+                Ok(entries
+                    .into_iter()
+                    .map(|b| Blocker {
+                        kind: b.kind.to_string(),
+                        transition: b.transition.map(|t| t.as_str().to_string()),
+                        detail: b.detail,
+                    })
+                    .collect())
+            }
+            Backend::Client { client, .. } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                c.blockers(node.0).map_err(client_error)
+            }
+        }
+    }
+
+    pub fn history(
+        &mut self,
+        node: NodeId,
+        range: Option<(u64, u64)>,
+    ) -> Result<Vec<HistoryEntry>, CliError> {
+        match &mut self.backend {
+            Backend::Embedded { kernel, .. } => {
+                let ReadReply::History(events) = kernel.read(0, &Read::History { node, range })?
+                else {
+                    return Err(CliError::Internal("HISTORY answered another kind".into()));
+                };
+                Ok(events
+                    .into_iter()
+                    .map(|e| HistoryEntry {
+                        lsn: e.lsn,
+                        kind: e.kind.to_string(),
+                        detail: e.detail,
+                        author: e.author,
+                    })
+                    .collect())
+            }
+            Backend::Client { client, .. } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                c.history(node.0, range).map_err(client_error)
+            }
+        }
+    }
+
+    pub fn cursor_open(
+        &mut self,
+        attr: Key,
+        selector: Selector,
+        filter: CursorFilter,
+        kernel_fold: Option<lattice_tx::read::Kernel>,
+    ) -> Result<u64, CliError> {
+        match &mut self.backend {
+            Backend::Embedded { kernel, .. } => {
+                let ReadReply::Cursor(id) = kernel.read(
+                    0,
+                    &Read::CursorOpen {
+                        attr,
+                        selector,
+                        filter,
+                        kernel: kernel_fold,
+                    },
+                )?
+                else {
+                    return Err(CliError::Internal(
+                        "CURSOR_OPEN answered another kind".into(),
+                    ));
+                };
+                Ok(id)
+            }
+            Backend::Client { client, .. } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                let wire_selector = match selector {
+                    Selector::All => CursorSelector::All,
+                    Selector::Graph(g) => CursorSelector::Graph(g.as_str().to_string()),
+                    Selector::Subtree(root) => CursorSelector::Subtree(root.0),
+                    Selector::ByState { node_type, state } => CursorSelector::ByState {
+                        node_type: node_type.as_str().to_string(),
+                        state: state.as_str().to_string(),
+                    },
+                    Selector::AttrPresence { attr: presence } => {
+                        if presence != attr {
+                            return Err(CliError::Usage(format!(
+                                "over the wire, --attr-presence filters on the cursor's own \
+                                 --attr `{attr}`, not a different attribute `{presence}`"
+                            )));
+                        }
+                        CursorSelector::AttrPresence
+                    }
+                    Selector::TypeScan { node_type } => CursorSelector::TypeScan {
+                        node_type: node_type.as_str().to_string(),
+                    },
+                    Selector::SetPresence { set } => CursorSelector::SetPresence {
+                        set: set.as_str().to_string(),
+                    },
+                };
+                let wire_kernel = kernel_fold.map(|k| match k {
+                    lattice_tx::read::Kernel::LatestPerNode => CursorKernel::LatestPerNode,
+                    lattice_tx::read::Kernel::TopK { k, direction } => CursorKernel::TopK {
+                        k,
+                        direction: match direction {
+                            lattice_tx::read::Direction::Greatest => CursorDirection::Greatest,
+                            lattice_tx::read::Direction::Least => CursorDirection::Least,
+                        },
+                    },
+                    lattice_tx::read::Kernel::Aggregate { f } => CursorKernel::Aggregate {
+                        func: f.name().to_string(),
+                    },
+                });
+                let opened = c
+                    .cursor_open(&ColumnCursorOpen {
+                        attr: attr.as_str().to_string(),
+                        selector: wire_selector,
+                        k_range: filter.k,
+                        value_range: filter.value,
+                        kernel: wire_kernel,
+                        window: CursorSize::default(),
+                    })
+                    .map_err(client_error)?;
+                Ok(opened.cursor_id)
+            }
+        }
+    }
+
+    pub fn shared_cursor_open(
+        &mut self,
+        key_type: Key,
+        attrs: Option<Vec<Key>>,
+        scope: KeyScope,
+        filter: AlignedFilter,
+    ) -> Result<u64, CliError> {
+        match &mut self.backend {
+            Backend::Embedded { kernel, .. } => {
+                let ReadReply::Cursor(id) = kernel.read(
+                    0,
+                    &Read::SharedCursorOpen {
+                        key_type,
+                        attrs,
+                        scope,
+                        filter,
+                    },
+                )?
+                else {
+                    return Err(CliError::Internal(
+                        "CURSOR_OPEN answered another kind".into(),
+                    ));
+                };
+                Ok(id)
+            }
+            Backend::Client { client, .. } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                let wire_scope = match scope {
+                    KeyScope::KeyType => SharedCursorScope::KeyType,
+                    KeyScope::Subtree(root) => SharedCursorScope::Subtree(root.0),
+                    KeyScope::Node(node) => SharedCursorScope::Node(node.0),
+                };
+                let opened = c
+                    .shared_cursor_open(&SharedCursorOpen {
+                        key_type: key_type.as_str().to_string(),
+                        attrs: attrs
+                            .map(|list| list.into_iter().map(|k| k.as_str().to_string()).collect()),
+                        scope: wire_scope,
+                        k_range: filter.k,
+                        value_ranges: filter
+                            .values
+                            .into_iter()
+                            .map(|(k, (from, to))| (k.as_str().to_string(), from, to))
+                            .collect(),
+                        window: CursorSize::default(),
+                    })
+                    .map_err(client_error)?;
+                Ok(opened.cursor_id)
+            }
+        }
+    }
+
+    pub fn cursor_fetch(
+        &mut self,
+        cursor: u64,
+        rows: Option<u64>,
+        bytes: Option<u64>,
+    ) -> Result<CursorPage, CliError> {
+        match &mut self.backend {
+            Backend::Embedded { kernel, window, .. } => {
+                let budget = Budget {
+                    rows: match rows {
+                        Some(r) => usize::try_from(r)
+                            .map_err(|_| CliError::Usage("`rows` is too large".into()))?,
+                        None => window.rows,
+                    },
+                    bytes: match bytes {
+                        Some(b) => usize::try_from(b)
+                            .map_err(|_| CliError::Usage("`bytes` is too large".into()))?,
+                        None => window.bytes,
+                    },
+                };
+                match kernel.read(0, &Read::CursorFetch { cursor, budget })? {
+                    ReadReply::Batch(batch) => Ok(CursorPage::Column {
+                        attr: batch.schema.attr.as_str().to_string(),
+                        rows: batch
+                            .rows
+                            .into_iter()
+                            .map(|r| ColumnRow {
+                                node: r.node,
+                                k: r.k,
+                                lsn: r.lsn,
+                                value: r.value,
+                            })
+                            .collect(),
+                        remaining: batch.remaining,
+                    }),
+                    ReadReply::AlignedBatch(batch) => Ok(CursorPage::Aligned {
+                        key_type: batch.schema.key_type.as_str().to_string(),
+                        columns: batch
+                            .schema
+                            .columns
+                            .into_iter()
+                            .map(|c| c.attr.as_str().to_string())
+                            .collect(),
+                        rows: batch
+                            .rows
+                            .into_iter()
+                            .map(|r| AlignedRow {
+                                node: r.node,
+                                k: r.k,
+                                cells: r
+                                    .cells
+                                    .into_iter()
+                                    .map(|opt| {
+                                        opt.map(|c| AlignedCell {
+                                            lsn: c.lsn,
+                                            value: c.value,
+                                        })
+                                    })
+                                    .collect(),
+                            })
+                            .collect(),
+                        remaining: batch.remaining,
+                    }),
+                    _ => Err(CliError::Internal(
+                        "CURSOR_FETCH answered another kind".into(),
+                    )),
+                }
+            }
+            Backend::Client { client, .. } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                let rows_u32 = match rows {
+                    Some(r) => Some(
+                        u32::try_from(r)
+                            .map_err(|_| CliError::Usage("`rows` exceeds u32".into()))?,
+                    ),
+                    None => None,
+                };
+                c.cursor_fetch(
+                    cursor,
+                    CursorSize {
+                        rows: rows_u32,
+                        bytes,
+                    },
+                )
+                .map_err(client_error)
+            }
+        }
+    }
+
+    pub fn cursor_close(&mut self, cursor: u64) -> Result<(), CliError> {
+        match &mut self.backend {
+            Backend::Embedded { kernel, .. } => {
+                let ReadReply::Closed = kernel.read(0, &Read::CursorClose { cursor })? else {
+                    return Err(CliError::Internal(
+                        "CURSOR_CLOSE answered another kind".into(),
+                    ));
+                };
+                Ok(())
+            }
+            Backend::Client { client, .. } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                c.cursor_close(cursor).map_err(client_error)
+            }
+        }
+    }
+
+    pub fn watch(
+        &mut self,
+        since: Option<u64>,
+        kinds: &[EventKind],
+        subtree: Option<NodeId>,
+        max: Option<usize>,
+    ) -> Result<WatchDrain, CliError> {
+        match &mut self.backend {
+            Backend::Embedded { kernel, .. } => {
+                let since = since.unwrap_or(0);
+                let events = kernel.watch_events_since(since, max.unwrap_or(usize::MAX));
+                let dropped = kernel.watch_events_dropped();
+                let rows = events
+                    .iter()
+                    .filter(|e| kinds.is_empty() || kinds.contains(&e.event.kind))
+                    .filter(|e| subtree.is_none_or(|root| kernel.in_subtree(e.event.node, root)))
+                    .map(|e| WatchRow {
+                        lsn: e.lsn,
+                        kind: event_kind_name(e.event.kind),
+                        node: e.event.node.0,
+                        transition: e.event.transition.as_ref().map(|t| t.as_str().to_string()),
+                        enabled: e.event.enabled,
+                    })
+                    .collect();
+                Ok(WatchDrain {
+                    since,
+                    dropped,
+                    rows,
+                })
+            }
+            Backend::Client {
+                client,
+                opened_epoch,
+                ..
+            } => {
+                let c = client
+                    .as_mut()
+                    .ok_or_else(|| CliError::Internal("client session already closed".into()))?;
+                let mut mask = 0u64;
+                for k in kinds {
+                    mask |= 1u64 << (*k as u64);
+                }
+                let reported_since = since.unwrap_or(0);
+                // When `--since` is omitted, drain events committed since this
+                // session opened (matching embedded mode's process buffer).
+                let min_epoch = Some(since.unwrap_or(*opened_epoch).max(1));
+                // Discard any stale events queued ahead of this watch.
+                let _ = c.events();
+                let _ = c.notices();
+                let sub = c
+                    .watch_sub(mask, min_epoch, subtree.map(|n| n.0))
+                    .map_err(client_error)?;
+                // A PING round-trip forces the server to flush queued backlog
+                // events before PONG returns; if WATCH_PAUSED arrived, renew
+                // credit until WATCH_RESUMED clears it.
+                let _ = c.ping().map_err(client_error)?;
+                let mut collected = c.events();
+                loop {
+                    let notices = c.notices();
+                    let paused = notices.iter().any(|n| {
+                        n.get(notice_tags::NOTICE)
+                            == Some(&notice_tags::WATCH_PAUSED.to_le_bytes()[..])
+                            && n.get_u64(notice_tags::WATCH_ID) == Some(sub.watch_id)
+                    });
+                    let resumed = notices.iter().any(|n| {
+                        n.get(notice_tags::NOTICE)
+                            == Some(&notice_tags::WATCH_RESUMED.to_le_bytes()[..])
+                            && n.get_u64(notice_tags::WATCH_ID) == Some(sub.watch_id)
+                    });
+                    if !paused || resumed {
+                        break;
+                    }
+                    c.renew().map_err(client_error)?;
+                    let _ = c.ping().map_err(client_error)?;
+                    collected.extend(c.events());
+                }
+                c.watch_unsub(sub.watch_id).map_err(client_error)?;
+                collected.extend(c.events());
+
+                let mut rows = Vec::new();
+                for raw in &collected {
+                    let ev = decode_watch_event(raw).map_err(client_error)?;
+                    if ev.watch_id != sub.watch_id || ev.lsn > sub.current_epoch {
+                        continue;
+                    }
+                    rows.push(WatchRow {
+                        lsn: ev.lsn,
+                        kind: wire_event_kind_name(ev.kind),
+                        node: ev.node,
+                        transition: ev.transition,
+                        enabled: ev.enabled,
+                    });
+                    if max.is_some_and(|m| rows.len() >= m) {
+                        break;
+                    }
+                }
+                Ok(WatchDrain {
+                    since: reported_since,
+                    dropped: 0,
+                    rows,
+                })
+            }
+        }
     }
 
     /// The next `k` of a node's vector: one past its greatest, `0` when it
     /// holds none (SPEC-01 DEC-03: the first cell is `k = 0`).
     pub fn next_k(&mut self, node: NodeId, attr: &Key) -> Result<u64, CliError> {
-        match self.read(&Read::NodeRead { node })? {
-            ReadReply::Node(view) => Ok(view
-                .vectors
-                .iter()
-                .find(|vector| &vector.attr == attr)
-                .and_then(|vector| vector.last_k)
-                .map_or(0, |last| last + 1)),
-            other => Err(CliError::Internal(format!("NODE_READ answered {other:?}"))),
-        }
+        let view = self.node_read(node)?;
+        Ok(view
+            .vectors
+            .iter()
+            .find(|vector| vector.attr == attr.as_str())
+            .and_then(|vector| vector.last_k)
+            .map_or(0, |last| last + 1))
     }
 
     /// A declared attribute's type. An unknown key is refused with the known
@@ -103,6 +1248,35 @@ impl<'a> Session<'a> {
                     .map(|k| k.as_str().to_string()),
             )),
         }
+    }
+}
+
+fn map_target(target: GrantTarget) -> Target {
+    match target {
+        GrantTarget::Database => Target::Database,
+        GrantTarget::Graph(k) => Target::Graph(k.as_str().to_string()),
+        GrantTarget::Node(n) => Target::Node(n.0),
+    }
+}
+
+fn event_kind_name(kind: EventKind) -> &'static str {
+    match kind {
+        EventKind::State => "state",
+        EventKind::Attr => "attr",
+        EventKind::Struct => "struct",
+        EventKind::Action => "action",
+        EventKind::Enabled => "enabled",
+    }
+}
+
+fn wire_event_kind_name(kind: WireEventKind) -> &'static str {
+    match kind {
+        WireEventKind::State => "state",
+        WireEventKind::Attr => "attr",
+        WireEventKind::Struct => "struct",
+        WireEventKind::Action => "action",
+        WireEventKind::Enabled => "enabled",
+        WireEventKind::Timer => "timer",
     }
 }
 

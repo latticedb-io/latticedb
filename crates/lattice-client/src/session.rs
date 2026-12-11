@@ -198,6 +198,82 @@ impl<T: Transport> Session<T> {
         crate::operator::database_drop(self, key)
     }
 
+    /// Dry-run schema operations (`SCHEMA_PLAN`, SPEC-02 §12.33).
+    pub fn schema_plan(
+        &mut self,
+        ops: Vec<lattice_schema::txn::SchemaOp>,
+    ) -> Result<(Vec<lattice_wire::schema::PlanRow>, u64), ClientError> {
+        let reply = crate::request::Request::SchemaPlan { ops }.send_with(self)?;
+        crate::request::plan_of(&reply)
+    }
+
+    /// Read and decode the catalog (`SCHEMA_READ`, SPEC-02 §12.27, §12.32).
+    pub fn schema_read(
+        &mut self,
+        at_epoch: Option<u64>,
+    ) -> Result<crate::read::SchemaRead, ClientError> {
+        crate::read::schema_read(self, at_epoch)
+    }
+
+    /// Read a node's blockers (`BLOCKERS`, SPEC-02 §12.32 c).
+    pub fn blockers(&mut self, node: u32) -> Result<Vec<crate::read::Blocker>, ClientError> {
+        crate::read::blockers(self, node)
+    }
+
+    /// Read a node's journal-derived history (`HISTORY`, SPEC-02 §12.32 c).
+    pub fn history(
+        &mut self,
+        node: u32,
+        range: Option<(u64, u64)>,
+    ) -> Result<Vec<crate::read::HistoryEntry>, ClientError> {
+        crate::read::history(self, node, range)
+    }
+
+    /// Open a single-attribute column cursor (`CURSOR_OPEN`).
+    pub fn cursor_open(
+        &mut self,
+        open: &crate::read::ColumnCursorOpen,
+    ) -> Result<crate::read::OpenedCursor, ClientError> {
+        crate::read::cursor_open(self, open)
+    }
+
+    /// Open a key-aligned (`shared_key`) cursor (`CURSOR_OPEN`).
+    pub fn shared_cursor_open(
+        &mut self,
+        open: &crate::read::SharedCursorOpen,
+    ) -> Result<crate::read::OpenedCursor, ClientError> {
+        crate::read::shared_cursor_open(self, open)
+    }
+
+    /// Fetch one page from an open cursor (`CURSOR_FETCH`).
+    pub fn cursor_fetch(
+        &mut self,
+        cursor_id: u64,
+        budget: crate::read::CursorSize,
+    ) -> Result<crate::read::CursorPage, ClientError> {
+        crate::read::cursor_fetch(self, cursor_id, budget)
+    }
+
+    /// Close an open cursor (`CURSOR_CLOSE`).
+    pub fn cursor_close(&mut self, cursor_id: u64) -> Result<(), ClientError> {
+        crate::read::cursor_close(self, cursor_id)
+    }
+
+    /// Subscribe to mutation events (`WATCH_SUB`).
+    pub fn watch_sub(
+        &mut self,
+        kinds_mask: u64,
+        min_epoch: Option<u64>,
+        subtree: Option<u32>,
+    ) -> Result<crate::read::WatchSub, ClientError> {
+        crate::read::watch_sub(self, kinds_mask, min_epoch, subtree)
+    }
+
+    /// Unsubscribe from a watch (`WATCH_UNSUB`).
+    pub fn watch_unsub(&mut self, watch_id: u64) -> Result<(), ClientError> {
+        crate::read::watch_unsub(self, watch_id)
+    }
+
     /// The secret CANCEL proves a right with.
     pub fn secret(&self) -> &[u8] {
         &self.secret

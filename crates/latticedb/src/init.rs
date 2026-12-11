@@ -695,8 +695,21 @@ fn remove(files: &[PathBuf], data_dir: &Path) {
     let _ = std::fs::remove_file(data_dir.join(HOST_LOCK_FILE));
 }
 
-/// Run `init`: check everything, then write.
+/// Run `init`: check everything, read the password, then write.
 pub fn run(command: &InitCommand) -> Result<Initialized, InitError> {
+    if layout::running_as_root() {
+        return Err(InitError::Root);
+    }
+    let roots = Roots::of(command)?;
+    check_dir(&roots.data_dir, "the data directory")?;
+    check_dir(&roots.config_dir, "the configuration directory")?;
+    let _ = profiles::load_profile(&command.profile)?;
+    let password = password::read(command.password_stdin)?;
+    run_with_password(command, &password)
+}
+
+/// Run `init` with an already-collected password (in-process callers and tests).
+pub fn run_with_password(command: &InitCommand, password: &str) -> Result<Initialized, InitError> {
     // 1. Nothing is written — no directory is even made — before everything
     // that needs no directory is checked: the names, the profile, the
     // address, the password, the form's roots.
@@ -711,7 +724,6 @@ pub fn run(command: &InitCommand) -> Result<Initialized, InitError> {
     if let Some(addr) = tcp {
         config.network.listen_tcp = addr.to_string();
     }
-    let password = password::read(command.password_stdin)?;
     if password.is_empty() {
         return Err(InitError::Usage(
             "the first subject's password must not be empty".into(),
@@ -783,7 +795,7 @@ pub fn run(command: &InitCommand) -> Result<Initialized, InitError> {
         subject: &command.subject,
         tls: tls.as_ref().map(|(addr, pair)| (*addr, pair.clone())),
     };
-    let database_id = match write(&plan, &password, &mut files) {
+    let database_id = match write(&plan, password, &mut files) {
         Ok(id) => id,
         Err(e) => {
             drop(plan);

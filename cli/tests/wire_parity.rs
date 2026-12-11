@@ -1096,6 +1096,7 @@ fn action(session: &mut Session<Stream>, node: u32, transition: &str) -> Ack {
             node,
             transition: transition.into(),
             actor: Actor::Human,
+            payload: None,
         },
     )
 }

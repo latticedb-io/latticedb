@@ -78,6 +78,7 @@ GLOBAL:
                         in the string is refused: a prompt, LATTICEDB_PASSWORD, a password
                         file. A TCP host has its tls said — disable, require, verify_ca,
                         verify_full — or the string is refused: there is no default
+    --password-file <f> file holding the client-mode SCRAM password (or LATTICEDB_PASSWORD_FILE)
     --help              this text
 
 THE CONFIGURATION AND THE DATA. Every command that creates or opens a database —
@@ -358,10 +359,12 @@ fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
     // The client mode's door (SPEC-02 §12.43 — DEC-43): the connection
     // string is read first; a password in it never reaches a command.
     if let Some(text) = crate::connect::given(leading.flag("connect")) {
-        return match crate::connect::read(&text) {
-            Ok(connection) => Err(CliError::Usage(crate::connect::pending(&connection))),
-            Err(refusal) => Err(CliError::Usage(refusal.to_string())),
-        };
+        return client_mode(&text, &leading, format, argv, out);
+    }
+    if leading.has("password-file") {
+        return Err(CliError::Usage(
+            "--password-file is for the client mode (--connect / LATTICEDB_URL)".into(),
+        ));
     }
     let dir = leading
         .flag("dir")
@@ -408,7 +411,7 @@ fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
             crate::ops::verify(&global, &mut stream)
         }
         // Every data command: opened for the command, closed with it.
-        _ => crate::session::Session::once(&global, |session| {
+        _ => crate::session::Session::once_embedded(&global, |session| {
             crate::command::dispatch(session, crate::command::Mode::OneShot, command, &mut stream)
         }),
     };
@@ -418,9 +421,229 @@ fn dispatch(argv: &[String], out: &mut String) -> Result<(), CliError> {
     result
 }
 
+/// The client mode (SPEC-02 §12.43, R5; TASKS.md T-516): one connection, one
+/// session, the same verbs as the embedded mode — through `lattice-client`.
+/// The verbs that stay local (the server's files: `verify`, export/import,
+/// `user *`, `audit *`, `rebuild-from-snapshot`) refuse by name and say so.
+fn client_mode(
+    text: &str,
+    leading: &Args,
+    format: Format,
+    argv: &[String],
+    out: &mut String,
+) -> Result<(), CliError> {
+    let mut connection =
+        crate::connect::read(text).map_err(|refusal| CliError::Usage(refusal.to_string()))?;
+    if leading.has("dir") || leading.has("host") {
+        return Err(CliError::Usage(
+            "--dir/--host name the embedded mode's data directory; --connect is the client \
+             mode: one of them"
+                .into(),
+        ));
+    }
+    for (flag, why) in [
+        ("profile", "a host profile applies to embedded mode only"),
+        ("config", "a host config file applies to embedded mode only"),
+        (
+            "secrets",
+            "a local secrets file applies to embedded mode only",
+        ),
+        (
+            "subject",
+            "in client mode the subject comes from authentication (`user=<name>` or certificate), not --subject",
+        ),
+    ] {
+        if leading.has(flag) {
+            return Err(CliError::Usage(format!(
+                "--{flag} cannot be used with --connect: {why}"
+            )));
+        }
+    }
+    let password_file = leading.flag("password-file").map(PathBuf::from);
+    if let Some(db) = leading.flag("db") {
+        match &connection.dbname {
+            Some(existing) if existing != db => {
+                return Err(CliError::Usage(format!(
+                    "the connection string names database `{existing}` and --db names `{db}`: name it once"
+                )));
+            }
+            None => connection.dbname = Some(db.to_string()),
+            Some(_) => {}
+        }
+    }
+    if !leading.positional().is_empty() {
+        return Err(CliError::Usage(format!(
+            "unexpected argument `{}` before the command",
+            leading.positional()[0]
+        )));
+    }
+    let command = &argv[global_len(argv)..];
+    let Some((verb, rest)) = command.split_first() else {
+        return Err(CliError::Usage(format!("no command; try --help\n{USAGE}")));
+    };
+    if verb == "help" {
+        out.push_str(&usage_text());
+        return Ok(());
+    }
+    if let Some(what) = local_only(verb) {
+        return Err(CliError::Usage(format!(
+            "`{verb}` works on the server's files and is not a client-mode command: {what}"
+        )));
+    }
+    let target = crate::connect::ClientTarget {
+        connection,
+        password_file,
+    };
+    let mut stream = Out::new(format);
+    let result = match verb.as_str() {
+        "script" => crate::script::run_client(&target, rest, &mut stream),
+        "database" => {
+            if rest.first().is_some_and(|sub| {
+                matches!(sub.as_str(), "export" | "import" | "rebuild-from-snapshot")
+            }) {
+                return Err(CliError::Usage(
+                    "`database export|import|rebuild-from-snapshot` work on the server's files \
+                     and are not client-mode commands: run them on the Host"
+                        .into(),
+                ));
+            }
+            let mut client = crate::connect::open(&target)?;
+            let outcome = database_client(&mut client, rest, &mut stream);
+            let closed = client.bye().map_err(crate::connect::client_error);
+            outcome.and(closed)
+        }
+        _ => crate::session::Session::once_client(&target, |session| {
+            crate::command::dispatch(session, crate::command::Mode::OneShot, command, &mut stream)
+        }),
+    };
+    out.push_str(&stream.finish());
+    result
+}
+
+/// A verb that stays local in the client mode, and the way out.
+fn local_only(verb: &str) -> Option<&'static str> {
+    match verb {
+        "verify" => Some("it opens the database's files as no writer — run it on the Host"),
+        "user" => {
+            Some("subjects are made out of band, on the Host — `latticedb-cli --dir <dir> user …`")
+        }
+        "audit" => Some("an audit export reads the Host's log files — run it on the Host"),
+        _ => None,
+    }
+}
+
+/// `database …` over the wire: the operator block's lifecycle frames
+/// (SPEC-02 §12.54, §12.56 — DEC-44, DEC-54); the file-only subcommands
+/// refuse by name.
+fn database_client(
+    client: &mut lattice_client::Session<lattice_client::Stream>,
+    words: &[String],
+    o: &mut Out,
+) -> Result<(), CliError> {
+    const LOCAL: &str = "`database export|import|rebuild-from-snapshot` work on the server's \
+                         files and are not client-mode commands: run them on the Host";
+    let Some((sub, rest)) = words.split_first() else {
+        return Err(CliError::Usage(
+            "database takes: create <key> | list | drop <key> | status <key>".into(),
+        ));
+    };
+    let client = &mut *client;
+    match sub.as_str() {
+        "list" => {
+            Args::parse(rest, &[], &[]).map_err(|e| CliError::Usage(e.to_string()))?;
+            let listed = client
+                .database_list()
+                .map_err(crate::connect::client_error)?;
+            let rows: Vec<Vec<Dual>> = listed
+                .iter()
+                .map(|d| {
+                    vec![
+                        s(d.key.clone()).into(),
+                        n(u64::from(d.database_id)).into(),
+                        s(d.path.clone()).into(),
+                        Value::Bool(d.present).into(),
+                    ]
+                })
+                .collect();
+            o.table(&["key", "database_id", "path", "present"], &rows);
+        }
+        "status" => {
+            let args = Args::parse(rest, &[], &[]).map_err(|e| CliError::Usage(e.to_string()))?;
+            let key = args
+                .one_positional("database key")
+                .map_err(|e| CliError::Usage(e.to_string()))?;
+            let status = client
+                .database_status(key)
+                .map_err(crate::connect::client_error)?;
+            let mut fields = vec![
+                ("key", s(status.key.clone())),
+                ("database_id", n(u64::from(status.database_id))),
+                ("path", s(status.path.clone())),
+            ];
+            match status.manifest {
+                Some(m) => {
+                    fields.push(("generation", n(m.generation)));
+                    fields.push(("snapshot_id", n(m.snapshot_id)));
+                    fields.push(("schema_epoch", n(m.schema_epoch)));
+                    fields.push(("journal_offset", n(m.journal_offset)));
+                    fields.push(("parts", n(m.parts)));
+                }
+                None if !status.present() => fields.push(("present", Value::Bool(false))),
+                None => {}
+            }
+            o.record(&fields);
+        }
+        "create" => {
+            let args = Args::parse(rest, &[], &[]).map_err(|e| CliError::Usage(e.to_string()))?;
+            let key = args
+                .one_positional("database key")
+                .map_err(|e| CliError::Usage(e.to_string()))?;
+            let created = client
+                .database_create(key)
+                .map_err(crate::connect::client_error)?;
+            o.record(&[
+                ("key", s(created.key.clone())),
+                ("database_id", n(u64::from(created.database_id))),
+                ("path", s(created.path.clone())),
+                ("served", s("at once")),
+            ]);
+        }
+        "drop" => {
+            let args = Args::parse(rest, &[], &[]).map_err(|e| CliError::Usage(e.to_string()))?;
+            let key = args
+                .one_positional("database key")
+                .map_err(|e| CliError::Usage(e.to_string()))?;
+            let dropped = client
+                .database_drop(key)
+                .map_err(crate::connect::client_error)?;
+            o.record(&[
+                ("key", s(dropped.key.clone())),
+                ("database_id", n(u64::from(dropped.database_id))),
+                ("dropped", Value::Bool(true)),
+            ]);
+        }
+        "export" | "import" | "rebuild-from-snapshot" => return Err(CliError::Usage(LOCAL.into())),
+        other => {
+            return Err(CliError::Usage(format!(
+                "unknown database subcommand `{other}`; create <key> | list | drop <key> | status <key>"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The global flags that take a value.
-const GLOBAL_VALUES: [&str; 9] = [
-    "dir", "host", "db", "profile", "config", "format", "subject", "secrets", "connect",
+pub const GLOBAL_VALUES: [&str; 10] = [
+    "dir",
+    "host",
+    "db",
+    "profile",
+    "config",
+    "format",
+    "subject",
+    "secrets",
+    "connect",
+    "password-file",
 ];
 
 /// How many leading words of `argv` are global flags (with their values).

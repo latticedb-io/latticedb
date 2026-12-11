@@ -39,6 +39,11 @@ pub fn read(stdin: bool) -> Result<String, PasswordError> {
     Ok(first)
 }
 
+/// Prompt once for a password on the tty with echo off (client login).
+pub fn prompt_once(prompt: &str) -> Result<String, PasswordError> {
+    read_tty(prompt)
+}
+
 fn read_stdin() -> Result<String, PasswordError> {
     let mut line = String::new();
     let read = std::io::stdin()

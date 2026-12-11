@@ -1003,7 +1003,95 @@ fn the_catalog_crosses_table_by_table() {
             let _ = Field::new(field.name(), field.data_type().clone(), field.is_nullable());
         }
     }
+    let (decoded_catalog, decoded_deprecations) =
+        lattice_wire::arrow::decode_catalog(view.catalog.schema_epoch, &tables)
+            .expect("decode_catalog round-trips every table");
+    assert_eq!(decoded_catalog, view.catalog);
+    assert_eq!(decoded_deprecations, view.deprecations);
+
+    // Also round-trip deprecated enum values and deprecated node types.
+    let mut full_view = view;
+    full_view
+        .deprecations
+        .enum_values
+        .insert((key("status"), key("done")));
+    full_view.deprecations.node_types.insert(key("task"));
+    let full_tables = catalog_batches(&full_view).expect("full tables");
+    let (dc2, dd2) =
+        lattice_wire::arrow::decode_catalog(full_view.catalog.schema_epoch, &full_tables)
+            .expect("decode_catalog round-trips all four deprecation sets");
+    assert_eq!(dc2, full_view.catalog);
+    assert_eq!(dd2, full_view.deprecations);
     let _ = Arc::new(());
+}
+
+/// `decode_cell` reverses `value_array` for every scalar, enum and record type,
+/// including null cells and records with absent trailing fields.
+#[test]
+fn decode_cell_round_trips_every_value_kind() {
+    let record_val = RecordValue::from_pairs(&[(0, Value::I64(42))])
+        .expect("pair")
+        .with_width(2)
+        .expect("width 2 with trailing absent field");
+    let cases: Vec<(CellType, Value)> = vec![
+        (CellType::Scalar(ScalarType::Bool), Value::Bool(true)),
+        (CellType::Scalar(ScalarType::I64), Value::I64(-99)),
+        (CellType::Scalar(ScalarType::F64), Value::F64(3.25)),
+        (
+            CellType::Scalar(ScalarType::Decimal {
+                precision: 10,
+                scale: 2,
+            }),
+            Value::Decimal(Decimal::new(12345, 10, 2).expect("dec")),
+        ),
+        (
+            CellType::Scalar(ScalarType::String),
+            Value::str("hello").expect("str"),
+        ),
+        (
+            CellType::Scalar(ScalarType::Bytes),
+            Value::bytes(vec![0xde, 0xad, 0xbe, 0xef]).expect("bytes"),
+        ),
+        (
+            CellType::Scalar(ScalarType::Timestamp),
+            Value::Timestamp(1_700_000_000_000_000),
+        ),
+        (
+            CellType::Scalar(ScalarType::Duration),
+            Value::Duration(5_000_000),
+        ),
+        (
+            CellType::Scalar(ScalarType::NodeRef),
+            Value::NodeRef(NodeId(17)),
+        ),
+        (
+            CellType::Enum(vec![key("low"), key("mid"), key("high")]),
+            Value::Enum(2),
+        ),
+        (
+            CellType::Record(vec![
+                (key("a"), CellType::Scalar(ScalarType::I64)),
+                (key("b"), CellType::Scalar(ScalarType::String)),
+            ]),
+            Value::Record(record_val),
+        ),
+    ];
+    for (cell_type, val) in cases {
+        let page = Batch {
+            schema: ColumnSchema {
+                attr: key("col"),
+                value_type: String::new(),
+                vector: false,
+                cell: cell_type,
+            },
+            rows: vec![cell_row(1, 1, 0, val.clone())],
+            remaining: false,
+        };
+        let batch = column_batch(&page).expect("column batch");
+        let got =
+            lattice_wire::arrow::decode_cell(batch.column(2).as_ref(), 0).expect("decode_cell");
+        assert_eq!(got, Some(val));
+    }
 }
 
 /// The engine's edge-kind bytes are the registry's own, 1-based: byte 4 is

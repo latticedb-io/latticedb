@@ -926,8 +926,10 @@ checkpoint makes a stream seek again.
   (`<attr>.lsn`: a dot no attribute key can carry); a snapshot's frame
   carries five streams from 1.1 — the three of §12.32 (e), then `cell_lsns`
   and `vector_spans` (long, keyed by `node_id`).
-- **[O]** ACTION's `payload` is a request field the wire takes none of;
-  what the tool does about it over the wire is T-516's to say.
+- **[S]** `ACTION`'s `payload` (SPEC-02 §12.22 tag `0x0052`, inline value
+  codec) crosses the wire and is decoded by `serve.rs`, carried by
+  `lattice-client` (`Request::Action { payload }`) and sent by
+  `latticedb-cli --connect … action --payload …` (T-516).
 
 ## 8b. The client's door — the connection string (T-513) [S]
 
@@ -948,8 +950,14 @@ reported to the owner — they are not guesses left in code.
 - **[S]** Every malformed string is refused by name; a connection prints back
   canonically and reads back to itself.
 - **[S]** `--connect`, else `LATTICEDB_URL`, is read before any command; a
-  password in the string is refused and the three other places are named. The
-  client mode is T-516's.
+  password in the string is refused and the three other places are named.
+  In client mode (T-516), `latticedb-cli` connects through `lattice-client`
+  using `--password-file` / `LATTICEDB_PASSWORD_FILE` / `LATTICEDB_PASSWORD`
+  / tty prompt (SCRAM / SCRAM-PLUS), `tls_cert`+`tls_key` (`client_cert`),
+  or Unix peer credentials (`uds_peer`), refuses embedded-only flags and
+  file-only verbs (`verify`, `user *`, `audit *`, `database
+  export|import|rebuild-from-snapshot`) by name, and runs every wire verb
+  with text and JSON parity.
 
 ## 9. Words with exactly one meaning
 

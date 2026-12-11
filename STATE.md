@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-11 (T-527, T-528 and T-529 are ALL DONE and in `review`; tags `t527-ed52-mitigation`, `t528-dec55`, `t529-dec56`; **T-516** — the tool as a network client — is next and unblocked!) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-11 (**T-516** — the tool as a network client — is DONE and in `review`, tag `t516-client-cli`; **913 green ×3, 20/20 mutants killed**; next is **T-520** — scripts run as they are read — then T-519, T-518, T-522, T-523) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,9 +10,47 @@
 
 ## Where we are
 
-- **START HERE: T-527, T-528 and T-529 are DONE and in `review` (2026-12-11 —
-  tags `t527-ed52-mitigation`, `t528-dec55`, `t529-dec56`); the next task is
-  T-516 (the tool as a network client), now fully unblocked!**
+- **START HERE: T-516 is DONE and in `review` (2026-12-11 — tag
+  `t516-client-cli`); next in the client/server plan is T-520 (scripts run as
+  they are read), then T-519 (interactive shell), T-518 (Docker image), T-522,
+  T-523.**
+  What T-516 shipped:
+  - `lattice-wire::arrow`: `decode_cell` (all 11 Arrow cell types back to
+    `Value`) and `decode_catalog` (all 14 `SCHEMA_READ` Arrow tables + all 4
+    deprecation sets back to `(Catalog, Deprecations)`).
+  - `serve.rs` + `lattice-client`: `ACTION` tag `0x0052` (`PAYLOAD`) decoded
+    by the listener and carried by `Request::Action { payload }` (closing
+    MODEL §8a's `[O]`); `lattice-client` gained typed `schema_plan`,
+    `schema_read`, `blockers`, `history`, `cursor_open`, `shared_cursor_open`,
+    `cursor_fetch` (stitching `more == 1` multi-frame fetches), `cursor_close`,
+    `watch_sub`, `watch_unsub`, `decode_watch_event`, and `Snapshot::decode`.
+  - `latticedb-cli`: unified `Session` over `Backend::{Embedded, Client}` so
+    every command module (`write`, `read`, `schema`, `ops`, `command`,
+    `script`) runs identically in both modes without touching a kernel.
+    `--connect` / `LATTICEDB_URL` + `--password-file` /
+    `LATTICEDB_PASSWORD_FILE` / `LATTICEDB_PASSWORD` / single tty prompt
+    (`latticedb::password::prompt_once`) / `client_cert` / `uds_peer` / layout
+    socket (DEC-49 D8). Refuses embedded-only flags and file-only verbs
+    (`verify`, `user *`, `audit *`, `database export|import|rebuild-from-snapshot`)
+    by name (exit 2). Wire `database create` prints `served: "at once"` (T-527).
+  - Tests: `cli/tests/client_mode.rs` (3 tests: full dual-mode acceptance
+    SGT-17.1–17.3, SGT-16.3, WPT-7.1/7.3/7.4, WPT-8.2, cursors, ops, watch,
+    scripts, `action --payload` verified in journal, plus 15 read commands
+    byte-for-byte identical in text & JSON on the SAME database; lifecycle over
+    the wire with `served: "at once"`, `IN_USE`, `FORBIDDEN`; `--password-file`,
+    `LATTICEDB_PASSWORD_FILE`, `LATTICEDB_URL` + `--db`, layout socket, TCP +
+    STARTTLS `verify_full`, `AUTH_FAILED` without leaking secret), updated
+    `cli/tests/connect.rs` (5), `lattice-wire` `arrow_payload` (+1 + 4
+    deprecations), `lattice-client` lib (+1).
+  - **913 green ×3 (3/3 stress pass); fmt + clippy clean (`-D warnings`);
+    20/20 mutants killed** (`tools/mutation/mutants_t516.py`).
+  - **Note on replies to the owner:** keep replies in plain paragraphs with no
+    list markers (`-`, `1.`), as the owner's terminal renderer truncated list
+    items previously.
+
+- **Prior milestone entry (2026-12-11, T-527–T-529):** T-527, T-528 and T-529
+  are DONE and in `review` (tags `t527-ed52-mitigation`, `t528-dec55`,
+  `t529-dec56`).
   All three owner-confirmed decisions of 2026-12-11 are recorded and implemented:
   1. **T-527 (`t527-ed52-mitigation`, BACKLOG ED-52 option 1B):** embedded
      `database create` and `database import` carry `served: "when the Host next

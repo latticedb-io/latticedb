@@ -26,19 +26,24 @@
 //! cells of, with how many and on which keys.
 
 use arrow::array::{
-    ArrayRef, BinaryArray, BooleanArray, Decimal128Array, DictionaryArray,
+    Array, ArrayRef, AsArray, BinaryArray, BooleanArray, Decimal128Array, DictionaryArray,
     DurationMicrosecondArray, Float64Array, Int64Array, ListArray, StringArray, StructArray,
     TimestampMicrosecondArray, UInt8Array, UInt32Array, UInt64Array,
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
-use arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
+use arrow::datatypes::{
+    DataType, Decimal128Type, DurationMicrosecondType, Field, Fields, Float64Type, Int64Type,
+    Schema, TimeUnit, TimestampMicrosecondType, UInt8Type, UInt32Type,
+};
 use arrow::ipc::reader::StreamReader;
 use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
-use lattice_core::value::Value;
-use lattice_schema::catalog::EDGE_KINDS;
+use lattice_core::ids::NodeId;
+use lattice_core::value::{Decimal, RecordValue, Value};
+use lattice_schema::catalog::{Catalog, EDGE_KINDS};
 use lattice_schema::entities::{NamedRule, PredicateForm, ScalarType};
 use lattice_schema::key::Key;
+use lattice_schema::txn::Deprecations;
 use lattice_tx::read::{AlignedBatch, AlignedCell, Batch, CellType, GraphView, SchemaView};
 use std::collections::HashMap;
 use std::fmt;
@@ -1461,4 +1466,683 @@ fn rule_row(rule: &NamedRule) -> Result<Vec<Cell>, PayloadError> {
         }
     }
     Ok(row)
+}
+
+/// Decode one Arrow cell at `row` back into its `Value` (`None` when null),
+/// reversing [`value_array`] across every type of SPEC-02 §12.13 (c).
+pub fn decode_cell(array: &dyn Array, row: usize) -> Result<Option<Value>, PayloadError> {
+    if row >= array.len() {
+        return Err(PayloadError::Frame("arrow cell row out of range"));
+    }
+    if array.is_null(row) {
+        return Ok(None);
+    }
+    let val = match array.data_type() {
+        DataType::Boolean => Value::Bool(array.as_boolean().value(row)),
+        DataType::Int64 => Value::I64(array.as_primitive::<Int64Type>().value(row)),
+        DataType::Float64 => Value::F64(array.as_primitive::<Float64Type>().value(row)),
+        DataType::Utf8 => {
+            let s = array.as_string::<i32>().value(row);
+            Value::str(s).map_err(|_| PayloadError::Frame("arrow string cell exceeds bound"))?
+        }
+        DataType::Binary => {
+            let b = array.as_binary::<i32>().value(row);
+            Value::bytes(b).map_err(|_| PayloadError::Frame("arrow bytes cell exceeds bound"))?
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            Value::Timestamp(array.as_primitive::<TimestampMicrosecondType>().value(row))
+        }
+        DataType::Duration(TimeUnit::Microsecond) => {
+            Value::Duration(array.as_primitive::<DurationMicrosecondType>().value(row))
+        }
+        DataType::UInt32 => Value::NodeRef(NodeId(array.as_primitive::<UInt32Type>().value(row))),
+        DataType::Decimal128(precision, scale) => {
+            let scale_u8 = u8::try_from(*scale)
+                .map_err(|_| PayloadError::Frame("arrow decimal has negative scale"))?;
+            let unscaled = array.as_primitive::<Decimal128Type>().value(row);
+            let dec = Decimal::new(unscaled, *precision, scale_u8)
+                .map_err(|_| PayloadError::Frame("arrow decimal out of range"))?;
+            Value::Decimal(dec)
+        }
+        DataType::Dictionary(key_ty, value_ty)
+            if **key_ty == DataType::UInt8 && **value_ty == DataType::Utf8 =>
+        {
+            let dict = array.as_dictionary::<UInt8Type>();
+            let idx = dict.keys().value(row);
+            Value::Enum(idx)
+        }
+        DataType::Struct(_) => {
+            let s = array.as_struct();
+            let mut pairs = Vec::new();
+            for (pos, child) in s.columns().iter().enumerate() {
+                if let Some(v) = decode_cell(child.as_ref(), row)? {
+                    pairs.push((pos, v));
+                }
+            }
+            let rec = RecordValue::from_pairs(&pairs)
+                .and_then(|r| r.with_width(s.num_columns()))
+                .map_err(|_| PayloadError::Frame("arrow struct exceeds record width"))?;
+            Value::Record(rec)
+        }
+        _ => return Err(PayloadError::Frame("unsupported arrow cell column type")),
+    };
+    Ok(Some(val))
+}
+
+/// Decode `SCHEMA_READ`'s Arrow batches back into `(Catalog, Deprecations)`,
+/// reversing [`catalog_batches`]. Tables omitted because they were empty leave
+/// their catalog maps empty; `schema_epoch` comes from the frame header.
+pub fn decode_catalog(
+    schema_epoch: u64,
+    batches: &[RecordBatch],
+) -> Result<(Catalog, Deprecations), PayloadError> {
+    use lattice_schema::entities::*;
+
+    let mut catalog = Catalog::fresh();
+    catalog.schema_epoch = schema_epoch;
+    let mut deprecations = Deprecations::default();
+
+    for batch in batches {
+        let schema = batch.schema();
+        let table = schema
+            .metadata()
+            .get("latticedb.table")
+            .map(String::as_str)
+            .ok_or(PayloadError::Frame(
+                "catalog batch carries no latticedb.table metadata",
+            ))?;
+        let n = batch.num_rows();
+        match table {
+            "graphs" => {
+                let keys = col_str(batch, "key")?;
+                let names = col_str(batch, "display_name")?;
+                let created = col_i64(batch, "created_at_us")?;
+                for i in 0..n {
+                    let key = parse_key(keys.value(i))?;
+                    catalog.graphs.insert(
+                        key.clone(),
+                        GraphSchema {
+                            key,
+                            display_name: names.value(i).to_string(),
+                            created_at_us: created.value(i),
+                        },
+                    );
+                }
+            }
+            "key_types" => {
+                let keys = col_str(batch, "key")?;
+                let densities = col_str(batch, "density")?;
+                let axes = col_str(batch, "axis")?;
+                for i in 0..n {
+                    let key = parse_key(keys.value(i))?;
+                    let density = Density::parse(densities.value(i))
+                        .ok_or(PayloadError::Frame("catalog key_types: unknown density"))?;
+                    let axis = AxisKind::parse(axes.value(i))
+                        .ok_or(PayloadError::Frame("catalog key_types: unknown axis"))?;
+                    catalog
+                        .key_types
+                        .insert(key.clone(), KeyTypeDef { key, density, axis });
+                }
+            }
+            "enums" => {
+                let keys = col_str(batch, "key")?;
+                let values = col_list(batch, "values")?;
+                let deprecated = col_list(batch, "deprecated_values")?;
+                for i in 0..n {
+                    let key = parse_key(keys.value(i))?;
+                    let vals = list_keys(&values.value(i))?;
+                    for dep in list_keys(&deprecated.value(i))? {
+                        deprecations.enum_values.insert((key.clone(), dep));
+                    }
+                    catalog
+                        .enums
+                        .insert(key.clone(), EnumType { key, values: vals });
+                }
+            }
+            "records" => {
+                let keys = col_str(batch, "key")?;
+                let fields_col = col_list(batch, "fields")?;
+                for i in 0..n {
+                    let key = parse_key(keys.value(i))?;
+                    let list = fields_col.value(i);
+                    let st = list
+                        .as_any()
+                        .downcast_ref::<StructArray>()
+                        .ok_or(PayloadError::Frame("catalog records: fields not struct"))?;
+                    let f_names = struct_str(st, "name")?;
+                    let f_types = struct_str(st, "type")?;
+                    let mut fields = Vec::with_capacity(st.len());
+                    for j in 0..st.len() {
+                        let name = parse_key(f_names.value(j))?;
+                        let elem = lattice_tx::read::parse_elem_name(f_types.value(j))
+                            .ok_or(PayloadError::Frame("catalog records: unknown field type"))?;
+                        fields.push((name, elem));
+                    }
+                    catalog
+                        .records
+                        .insert(key.clone(), RecordType { key, fields });
+                }
+            }
+            "attributes" => {
+                let keys = col_str(batch, "key")?;
+                let types = col_str(batch, "type")?;
+                let required = col_bool(batch, "required")?;
+                let defaults = col_bin(batch, "default")?;
+                let mono = col_str(batch, "monotonicity")?;
+                let codecs = col_str(batch, "codec")?;
+                let write_scopes = col_str(batch, "write_scope")?;
+                let dep = col_bool(batch, "deprecated")?;
+                for i in 0..n {
+                    let key = parse_key(keys.value(i))?;
+                    let attr_type = lattice_tx::read::parse_attr_type(types.value(i))
+                        .ok_or(PayloadError::Frame("catalog attributes: unknown type"))?;
+                    let default =
+                        if defaults.is_null(i) {
+                            None
+                        } else {
+                            Some(value::decode_inline(defaults.value(i)).map_err(|_| {
+                                PayloadError::Frame("catalog attributes: bad default")
+                            })?)
+                        };
+                    let monotonicity = Monotonicity::parse(mono.value(i)).ok_or(
+                        PayloadError::Frame("catalog attributes: unknown monotonicity"),
+                    )?;
+                    let codec_override = (!codecs.is_null(i)).then(|| codecs.value(i).to_string());
+                    let write_scope =
+                        (!write_scopes.is_null(i)).then(|| write_scopes.value(i).to_string());
+                    if dep.value(i) {
+                        deprecations.attributes.insert(key.clone());
+                    }
+                    catalog.attributes.insert(
+                        key.clone(),
+                        AttributeDef {
+                            key,
+                            attr_type,
+                            required: required.value(i),
+                            default,
+                            codec_override,
+                            monotonicity,
+                            write_scope,
+                        },
+                    );
+                }
+            }
+            "sets" => {
+                let keys = col_str(batch, "key")?;
+                let kinds = col_str(batch, "kind")?;
+                let members = col_list(batch, "members")?;
+                let write_scopes = col_str(batch, "write_scope")?;
+                for i in 0..n {
+                    let key = parse_key(keys.value(i))?;
+                    let kind = SetKind::parse(kinds.value(i))
+                        .ok_or(PayloadError::Frame("catalog sets: unknown kind"))?;
+                    let members = list_keys(&members.value(i))?;
+                    let write_scope =
+                        (!write_scopes.is_null(i)).then(|| write_scopes.value(i).to_string());
+                    catalog.attr_sets.insert(
+                        key.clone(),
+                        AttributeSet {
+                            key,
+                            kind,
+                            members,
+                            write_scope,
+                        },
+                    );
+                }
+            }
+            "groups" => {
+                let keys = col_str(batch, "key")?;
+                let names = col_str(batch, "display_name")?;
+                let members = col_list(batch, "members")?;
+                for i in 0..n {
+                    let key = parse_key(keys.value(i))?;
+                    catalog.attr_groups.insert(
+                        key.clone(),
+                        AttributeGroup {
+                            key,
+                            display_name: names.value(i).to_string(),
+                            members: list_keys(&members.value(i))?,
+                        },
+                    );
+                }
+            }
+            "state_models" => {
+                let keys = col_str(batch, "key")?;
+                let classes = col_str(batch, "class")?;
+                let initials = col_str(batch, "initial")?;
+                let states_col = col_list(batch, "states")?;
+                let dep_col = col_list(batch, "deprecated_states")?;
+                for i in 0..n {
+                    let key = parse_key(keys.value(i))?;
+                    let class = ModelClass::parse(classes.value(i))
+                        .ok_or(PayloadError::Frame("catalog state_models: unknown class"))?;
+                    let initial = parse_key(initials.value(i))?;
+                    let list = states_col.value(i);
+                    let st =
+                        list.as_any()
+                            .downcast_ref::<StructArray>()
+                            .ok_or(PayloadError::Frame(
+                                "catalog state_models: states not struct",
+                            ))?;
+                    let s_keys = struct_str(st, "key")?;
+                    let s_names = struct_str(st, "name")?;
+                    let s_succ = struct_bool(st, "success_terminal")?;
+                    let s_fail = struct_bool(st, "failure_terminal")?;
+                    let mut states = Vec::with_capacity(st.len());
+                    for j in 0..st.len() {
+                        states.push(State {
+                            key: parse_key(s_keys.value(j))?,
+                            name: s_names.value(j).to_string(),
+                            success_terminal: s_succ.value(j),
+                            failure_terminal: s_fail.value(j),
+                        });
+                    }
+                    for dep in list_keys(&dep_col.value(i))? {
+                        deprecations.states.insert((key.clone(), dep));
+                    }
+                    let model = StateModel::new(key.clone(), class, states, initial)
+                        .map_err(|_| PayloadError::Frame("catalog state_models: invalid model"))?;
+                    catalog.state_models.insert(key, model);
+                }
+            }
+            "transitions" => {
+                let keys = col_str(batch, "key")?;
+                let models = col_str(batch, "model")?;
+                let froms = col_str(batch, "from")?;
+                let tos = col_str(batch, "to")?;
+                let reqs = col_list(batch, "requirements")?;
+                let actors_col = col_list(batch, "actors")?;
+                let payloads = col_str(batch, "payload_type")?;
+                let lags = col_u64(batch, "lag_ms")?;
+                let deadlines = col_u64(batch, "deadline_ms")?;
+                let on_deadlines = col_str(batch, "on_deadline")?;
+                let effects_col = col_list(batch, "effects")?;
+                for i in 0..n {
+                    let key = parse_key(keys.value(i))?;
+                    let model = parse_key(models.value(i))?;
+                    let from = parse_key(froms.value(i))?;
+                    let to = parse_key(tos.value(i))?;
+                    let requirements = list_keys(&reqs.value(i))?;
+                    let actors = list_strs(&actors_col.value(i))?
+                        .into_iter()
+                        .map(|a| {
+                            ActorClass::parse(&a)
+                                .ok_or(PayloadError::Frame("catalog transitions: unknown actor"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let payload_type = if payloads.is_null(i) {
+                        None
+                    } else {
+                        Some(parse_key(payloads.value(i))?)
+                    };
+                    let timing = TransitionTiming {
+                        lag_ms: (!lags.is_null(i)).then(|| lags.value(i)),
+                        deadline_ms: (!deadlines.is_null(i)).then(|| deadlines.value(i)),
+                        on_deadline: if on_deadlines.is_null(i) {
+                            None
+                        } else {
+                            Some(parse_key(on_deadlines.value(i))?)
+                        },
+                    };
+                    let eff_list = effects_col.value(i);
+                    let eff_st = eff_list.as_any().downcast_ref::<StructArray>().ok_or(
+                        PayloadError::Frame("catalog transitions: effects not struct"),
+                    )?;
+                    let eff_names = struct_str(eff_st, "effect")?;
+                    let eff_inst = struct_str(eff_st, "instance_of")?;
+                    let mut effects = Vec::with_capacity(eff_st.len());
+                    for j in 0..eff_st.len() {
+                        let instance_of = if eff_inst.is_null(j) {
+                            None
+                        } else {
+                            Some(parse_key(eff_inst.value(j))?)
+                        };
+                        let eff = Effect::parse(eff_names.value(j), instance_of)
+                            .ok_or(PayloadError::Frame("catalog transitions: unknown effect"))?;
+                        effects.push(eff);
+                    }
+                    let tr = Transition::new(
+                        key.clone(),
+                        model,
+                        from,
+                        to,
+                        requirements,
+                        actors,
+                        payload_type,
+                        timing,
+                        effects,
+                    )
+                    .map_err(|_| PayloadError::Frame("catalog transitions: invalid transition"))?;
+                    catalog.transitions.insert(key, tr);
+                }
+            }
+            "node_types" => {
+                let keys = col_str(batch, "key")?;
+                let names = col_str(batch, "display_name")?;
+                let parents = col_str(batch, "parent_type")?;
+                let models = col_str(batch, "state_model")?;
+                let key_types = col_str(batch, "key_type")?;
+                let sets_col = col_list(batch, "attribute_sets")?;
+                let locks_col = col_list(batch, "state_locks")?;
+                let dep = col_bool(batch, "deprecated")?;
+                for i in 0..n {
+                    let key = parse_key(keys.value(i))?;
+                    let parent_type = if parents.is_null(i) {
+                        None
+                    } else {
+                        Some(parse_key(parents.value(i))?)
+                    };
+                    let state_model = parse_key(models.value(i))?;
+                    let key_type = parse_key(key_types.value(i))?;
+                    let attribute_sets = list_keys(&sets_col.value(i))?;
+                    let lock_list = locks_col.value(i);
+                    let lock_st = lock_list.as_any().downcast_ref::<StructArray>().ok_or(
+                        PayloadError::Frame("catalog node_types: state_locks not struct"),
+                    )?;
+                    let l_states = struct_str(lock_st, "state")?;
+                    let l_sets = lock_st
+                        .column_by_name("writable_sets")
+                        .and_then(|c| c.as_any().downcast_ref::<ListArray>())
+                        .ok_or(PayloadError::Frame(
+                            "catalog node_types: writable_sets not list",
+                        ))?;
+                    let mut state_locks = Vec::with_capacity(lock_st.len());
+                    for j in 0..lock_st.len() {
+                        state_locks.push(StateLock {
+                            state: parse_key(l_states.value(j))?,
+                            writable_sets: list_keys(&l_sets.value(j))?,
+                        });
+                    }
+                    if dep.value(i) {
+                        deprecations.node_types.insert(key.clone());
+                    }
+                    catalog.node_types.insert(
+                        key.clone(),
+                        NodeType {
+                            key,
+                            display_name: names.value(i).to_string(),
+                            parent_type,
+                            state_model,
+                            key_type,
+                            attribute_sets,
+                            state_locks,
+                        },
+                    );
+                }
+            }
+            "indices" => {
+                let keys = col_str(batch, "key")?;
+                let kinds = col_str(batch, "kind")?;
+                let ons = col_str(batch, "on")?;
+                for i in 0..n {
+                    let key = parse_key(keys.value(i))?;
+                    let on = parse_key(ons.value(i))?;
+                    let kind = IndexKind::parse(kinds.value(i), on)
+                        .ok_or(PayloadError::Frame("catalog indices: unknown kind"))?;
+                    catalog.indices.insert(key.clone(), IndexDef { key, kind });
+                }
+            }
+            "rules" => {
+                let keys = col_str(batch, "key")?;
+                let forms = col_str(batch, "form")?;
+                let attrs = col_str(batch, "attr")?;
+                let ops = col_str(batch, "op")?;
+                let vals = col_bin(batch, "value")?;
+                let ks = col_u64(batch, "k")?;
+                let fields_col = col_str(batch, "field")?;
+                let mins = col_u64(batch, "min")?;
+                let ages = col_i64(batch, "age_us")?;
+                let succs = col_bool(batch, "success")?;
+                let alls = col_bool(batch, "expect_all")?;
+                let values_col = col_list(batch, "values")?;
+                for i in 0..n {
+                    let key = parse_key(keys.value(i))?;
+                    let need_attr = || -> Result<Key, PayloadError> {
+                        if attrs.is_null(i) {
+                            return Err(PayloadError::Frame("catalog rules: missing attr"));
+                        }
+                        parse_key(attrs.value(i))
+                    };
+                    let need_op = || -> Result<CmpOp, PayloadError> {
+                        if ops.is_null(i) {
+                            return Err(PayloadError::Frame("catalog rules: missing op"));
+                        }
+                        CmpOp::parse(ops.value(i))
+                            .ok_or(PayloadError::Frame("catalog rules: unknown op"))
+                    };
+                    let need_val = || -> Result<Value, PayloadError> {
+                        if vals.is_null(i) {
+                            return Err(PayloadError::Frame("catalog rules: missing value"));
+                        }
+                        value::decode_inline(vals.value(i))
+                            .map_err(|_| PayloadError::Frame("catalog rules: bad inline value"))
+                    };
+                    let need_text_val = || -> Result<String, PayloadError> {
+                        match need_val()? {
+                            Value::Str(s) => Ok(s.to_string()),
+                            _ => Err(PayloadError::Frame("catalog rules: expected string value")),
+                        }
+                    };
+                    let form = match forms.value(i) {
+                        "attr_cmp" => PredicateForm::AttrCmp {
+                            attr: need_attr()?,
+                            op: need_op()?,
+                            value: need_val()?,
+                        },
+                        "attr_present" => PredicateForm::AttrPresent { attr: need_attr()? },
+                        "cell_count_gte" => {
+                            if ks.is_null(i) {
+                                return Err(PayloadError::Frame("catalog rules: missing k"));
+                            }
+                            PredicateForm::CellCountGte {
+                                attr: need_attr()?,
+                                k: ks.value(i),
+                            }
+                        }
+                        "cell_field_count_gte" => {
+                            if fields_col.is_null(i) || mins.is_null(i) {
+                                return Err(PayloadError::Frame(
+                                    "catalog rules: missing field or min",
+                                ));
+                            }
+                            PredicateForm::CellFieldCountGte {
+                                attr: need_attr()?,
+                                field: parse_key(fields_col.value(i))?,
+                                value: need_val()?,
+                                min: mins.value(i),
+                            }
+                        }
+                        "latest_cmp" => PredicateForm::LatestCmp {
+                            attr: need_attr()?,
+                            op: need_op()?,
+                            value: need_val()?,
+                        },
+                        "epoch_gte" => {
+                            if ages.is_null(i) {
+                                return Err(PayloadError::Frame("catalog rules: missing age_us"));
+                            }
+                            PredicateForm::EpochGte {
+                                attr: need_attr()?,
+                                age_us: ages.value(i),
+                            }
+                        }
+                        "children_state" => {
+                            if succs.is_null(i) || alls.is_null(i) {
+                                return Err(PayloadError::Frame(
+                                    "catalog rules: missing success or expect_all",
+                                ));
+                            }
+                            PredicateForm::ChildrenState {
+                                success: succs.value(i),
+                                expect_all: alls.value(i),
+                            }
+                        }
+                        "set_member" => {
+                            if values_col.is_null(i) {
+                                return Err(PayloadError::Frame("catalog rules: missing values"));
+                            }
+                            let list = values_col.value(i);
+                            let bin = list.as_any().downcast_ref::<BinaryArray>().ok_or(
+                                PayloadError::Frame("catalog rules: values not binary list"),
+                            )?;
+                            let mut set_vals = Vec::with_capacity(bin.len());
+                            for j in 0..bin.len() {
+                                if bin.is_null(j) {
+                                    return Err(PayloadError::Frame(
+                                        "catalog rules: null in set_member values",
+                                    ));
+                                }
+                                set_vals.push(value::decode_inline(bin.value(j)).map_err(
+                                    |_| PayloadError::Frame("catalog rules: bad set_member value"),
+                                )?);
+                            }
+                            PredicateForm::SetMember {
+                                attr: need_attr()?,
+                                values: set_vals,
+                            }
+                        }
+                        "str_eq" => PredicateForm::StrEq {
+                            attr: need_attr()?,
+                            value: need_text_val()?,
+                        },
+                        "str_prefix" => PredicateForm::StrPrefix {
+                            attr: need_attr()?,
+                            value: need_text_val()?,
+                        },
+                        _ => return Err(PayloadError::Frame("catalog rules: unknown form")),
+                    };
+                    catalog.rules.insert(key.clone(), NamedRule { key, form });
+                }
+            }
+            "roles" => {
+                let keys = col_str(batch, "key")?;
+                let scopes_col = col_list(batch, "scopes")?;
+                for i in 0..n {
+                    let key = parse_key(keys.value(i))?;
+                    let scopes = list_strs(&scopes_col.value(i))?
+                        .into_iter()
+                        .map(|s| {
+                            Scope::parse(&s)
+                                .ok_or(PayloadError::Frame("catalog roles: unknown scope"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    catalog.roles.insert(key.clone(), Role { key, scopes });
+                }
+            }
+            "grants" => {
+                let roles = col_str(batch, "role")?;
+                let subjects = col_str(batch, "subject")?;
+                let targets = col_str(batch, "target")?;
+                for i in 0..n {
+                    let role = parse_key(roles.value(i))?;
+                    let subject = subjects.value(i).to_string();
+                    let target = match targets.value(i) {
+                        "database" => GrantTarget::Database,
+                        other => match other.split_once(':') {
+                            Some(("graph", k)) => GrantTarget::Graph(parse_key(k)?),
+                            Some(("node", id)) => {
+                                GrantTarget::Node(NodeId(id.parse::<u32>().map_err(|_| {
+                                    PayloadError::Frame("catalog grants: invalid node id")
+                                })?))
+                            }
+                            _ => {
+                                return Err(PayloadError::Frame("catalog grants: unknown target"));
+                            }
+                        },
+                    };
+                    catalog.grants.push(Grant {
+                        role,
+                        subject,
+                        target,
+                    });
+                }
+            }
+            _ => return Err(PayloadError::Frame("catalog: unknown table name")),
+        }
+    }
+    Ok((catalog, deprecations))
+}
+
+fn parse_key(text: &str) -> Result<Key, PayloadError> {
+    Key::parse(text).map_err(|_| PayloadError::Frame("catalog: invalid key"))
+}
+
+fn col_str<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a StringArray, PayloadError> {
+    batch
+        .column_by_name(name)
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+        .ok_or(PayloadError::Frame("catalog: missing or non-utf8 column"))
+}
+
+fn col_bool<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a BooleanArray, PayloadError> {
+    batch
+        .column_by_name(name)
+        .and_then(|c| c.as_any().downcast_ref::<BooleanArray>())
+        .ok_or(PayloadError::Frame("catalog: missing or non-bool column"))
+}
+
+fn col_i64<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Int64Array, PayloadError> {
+    batch
+        .column_by_name(name)
+        .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+        .ok_or(PayloadError::Frame("catalog: missing or non-i64 column"))
+}
+
+fn col_u64<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a UInt64Array, PayloadError> {
+    batch
+        .column_by_name(name)
+        .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+        .ok_or(PayloadError::Frame("catalog: missing or non-u64 column"))
+}
+
+fn col_bin<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a BinaryArray, PayloadError> {
+    batch
+        .column_by_name(name)
+        .and_then(|c| c.as_any().downcast_ref::<BinaryArray>())
+        .ok_or(PayloadError::Frame("catalog: missing or non-binary column"))
+}
+
+fn col_list<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a ListArray, PayloadError> {
+    batch
+        .column_by_name(name)
+        .and_then(|c| c.as_any().downcast_ref::<ListArray>())
+        .ok_or(PayloadError::Frame("catalog: missing or non-list column"))
+}
+
+fn struct_str<'a>(st: &'a StructArray, name: &str) -> Result<&'a StringArray, PayloadError> {
+    st.column_by_name(name)
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+        .ok_or(PayloadError::Frame(
+            "catalog struct: missing or non-utf8 field",
+        ))
+}
+
+fn struct_bool<'a>(st: &'a StructArray, name: &str) -> Result<&'a BooleanArray, PayloadError> {
+    st.column_by_name(name)
+        .and_then(|c| c.as_any().downcast_ref::<BooleanArray>())
+        .ok_or(PayloadError::Frame(
+            "catalog struct: missing or non-bool field",
+        ))
+}
+
+fn list_strs(list: &ArrayRef) -> Result<Vec<String>, PayloadError> {
+    let arr = list
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or(PayloadError::Frame("catalog list: items are not utf8"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for i in 0..arr.len() {
+        if arr.is_null(i) {
+            return Err(PayloadError::Frame("catalog list: unexpected null"));
+        }
+        out.push(arr.value(i).to_string());
+    }
+    Ok(out)
+}
+
+fn list_keys(list: &ArrayRef) -> Result<Vec<Key>, PayloadError> {
+    list_strs(list)?
+        .into_iter()
+        .map(|s| parse_key(&s))
+        .collect()
 }

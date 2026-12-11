@@ -159,6 +159,7 @@ fn action(session: &mut lattice_client::Session<Stream>, node: u32, transition: 
         node,
         transition: transition.into(),
         actor: Actor::Human,
+        payload: None,
     }
     .send_with(session)
     .unwrap_or_else(|e| panic!("ACTION `{transition}` on {node}: {e}"));
@@ -331,6 +332,7 @@ fn status_answers_the_standing_and_the_session_s_own_facts() {
         node: task,
         transition: "complete".into(),
         actor: Actor::Human,
+        payload: None,
     }
     .send_with(&mut session)
     .expect_err("`complete` needs an amount");

@@ -19,7 +19,7 @@ fn usage(message: impl Into<String>) -> CliError {
 }
 
 pub fn dispatch(
-    session: &mut Session<'_>,
+    session: &mut Session,
     verb: &str,
     words: &[String],
     out: &mut Out,
@@ -30,7 +30,7 @@ pub fn dispatch(
                 .map_err(arg)?
                 .no_positionals()
                 .map_err(arg)?;
-            let report = session.kernel.checkpoint()?;
+            let report = session.checkpoint()?;
             out.record(&[
                 ("generation", Json::from(report.generation)),
                 ("snapshot_id", Json::from(report.snapshot_id)),
@@ -45,11 +45,10 @@ pub fn dispatch(
                 .map_err(arg)?
                 .no_positionals()
                 .map_err(arg)?;
-            session.kernel.rebuild_indices()?;
-            let indices = session.kernel.state().indices();
+            let report = session.reindex()?;
             out.record(&[
-                ("views", Json::from(indices.views().len())),
-                ("rebuilds", Json::from(indices.rebuilds())),
+                ("views", Json::from(report.views)),
+                ("rebuilds", Json::from(report.rebuilds)),
             ]);
             Ok(())
         }
@@ -64,44 +63,28 @@ pub fn dispatch(
     }
 }
 
-fn status(session: &mut Session<'_>, out: &mut Out) -> Result<(), CliError> {
-    let kernel = &mut session.kernel;
-    let manifest = kernel.manifest();
-    let (generation, snapshot_id) = (manifest.generation, manifest.snapshot_id);
-    // The LIVE epoch: the MANIFEST's is the one at the last checkpoint.
-    let schema_epoch = kernel.state().schema.catalog.schema_epoch;
-    let (auto, failed) = kernel.auto_checkpoints();
-    let stats = kernel.index_stats();
-    let cursors = kernel.open_cursors().len();
-    // No cursor is open in a one-shot; the session's explicit txn state is
-    // the script's, and `status` reports it as it is.
-    let in_txn = kernel.in_txn(0);
+fn status(session: &mut Session, out: &mut Out) -> Result<(), CliError> {
+    let s = session.status()?;
     out.record(&[
-        (
-            "key",
-            Json::String(session.global.database().unwrap_or("").to_string()),
-        ),
-        (
-            "version",
-            Json::String(env!("CARGO_PKG_VERSION").to_string()),
-        ),
-        ("database_id", Json::from(kernel.database_id())),
-        ("generation", Json::from(generation)),
-        ("snapshot_id", Json::from(snapshot_id)),
-        ("schema_epoch", Json::from(schema_epoch)),
-        ("last_lsn", Json::from(kernel.last_lsn())),
+        ("key", Json::String(s.key)),
+        ("version", Json::String(s.version)),
+        ("database_id", Json::from(s.database_id)),
+        ("generation", Json::from(s.generation)),
+        ("snapshot_id", Json::from(s.snapshot_id)),
+        ("schema_epoch", Json::from(s.schema_epoch)),
+        ("last_lsn", Json::from(s.last_lsn)),
         // Journal time (SPEC-03 §9.12): 0 until the first ADVANCE_TIME.
-        ("logical_us", Json::from(kernel.logical_us())),
+        ("logical_us", Json::from(s.logical_us)),
         (
             "journal_bytes_since_checkpoint",
-            Json::from(kernel.journal_bytes_since_checkpoint()),
+            Json::from(s.journal_bytes_since_checkpoint),
         ),
-        ("auto_checkpoints", Json::from(auto)),
-        ("checkpoint_failures", Json::from(failed)),
-        ("cursors_open", Json::from(cursors)),
-        ("index_hits", Json::from(stats.from_index)),
-        ("index_scans", Json::from(stats.by_scan)),
-        ("in_txn", Json::Bool(in_txn)),
+        ("auto_checkpoints", Json::from(s.auto_checkpoints)),
+        ("checkpoint_failures", Json::from(s.checkpoint_failures)),
+        ("cursors_open", Json::from(s.cursors_open)),
+        ("index_hits", Json::from(s.index_hits)),
+        ("index_scans", Json::from(s.index_scans)),
+        ("in_txn", Json::Bool(s.in_txn)),
     ]);
     Ok(())
 }

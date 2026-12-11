@@ -61,7 +61,8 @@ Global flags come **before** the command.
 | `--format text\|json` | `text` (default) or `json` — JSON Lines, one object per record |
 | `--subject <name>` | the author named in `ACTION` records (default `host`) — a label, not a login (below); a subject's name is a key (SPEC-01 §2) |
 | `--secrets <file>` | the secrets file (default: the config's `auth.verifier_path`) |
-| `--connect "<string>"` | the client mode's door (SPEC-02 §12.43 — DEC-43): a connection string — `latticedb://[user@][host][:port][/database][?key=value…]` or `key=value` words; `LATTICEDB_URL` when the flag is absent. **A password in the string is refused** (below) |
+| `--connect "<string>"` | the client mode (SPEC-02 §12.43 — DEC-43; T-516): a connection string — `latticedb://[user@][host][:port][/database][?key=value…]` or `key=value` words; `LATTICEDB_URL` when the flag is absent. **A password in the string is refused** (below) |
+| `--password-file <file>` | file holding the client-mode SCRAM password (or `LATTICEDB_PASSWORD_FILE`) |
 | `--help` | the usage text |
 
 Global flags come **before** the command.
@@ -133,9 +134,19 @@ The string is read before any command. Its keys are `host`, `port`, `dbname`,
   when the server offers none; `disable` asks for plaintext.
 - **A malformed string is refused by name** — the key, the value, the escape.
 
-**The client mode itself arrives with T-516.** Until then a well-formed string
-is answered with what it names and exit 2; the parser is the product's
-(`lattice-client`), so what is refused and what is read is already final.
+**Client mode (T-516).** With `--connect` or `LATTICEDB_URL`, the tool
+connects to a running `latticedb serve` through `lattice-client` and runs
+every data, schema, cursor, watch, operator and lifecycle verb over the wire
+with the same text and JSON shapes (`database create` reports `served: "at
+once"`, where embedded mode reports `"when the Host next starts"`, T-527).
+Credentials resolve from `user` + `--password-file` /
+`LATTICEDB_PASSWORD_FILE` / `LATTICEDB_PASSWORD` / a single tty prompt
+(SCRAM-SHA-256 or SCRAM-SHA-256-PLUS under TLS), `tls_cert` + `tls_key`
+(`client_cert`), or UDS peer credentials (`uds_peer` when no `user` is named
+on a Unix socket). Embedded-only flags (`--dir`, `--host`, `--profile`,
+`--config`, `--secrets`, `--subject`) and file-only verbs (`verify`,
+`user *`, `audit *`, `database export|import|rebuild-from-snapshot`) are
+refused with exit 2 naming the reason.
 
 ## Commands
 
