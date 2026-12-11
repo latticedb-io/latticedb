@@ -15,10 +15,10 @@ use lattice_schema::entities::*;
 use lattice_schema::key::Key;
 use lattice_schema::txn::SchemaOp;
 use lattice_storage::journal::{self, RecordKind};
-use lattice_tx::read::Selector;
+use lattice_tx::read::{AlignedFilter, KeyScope, Selector};
 use lattice_tx::{
-    Budget, Command, CursorFilter, Kernel, KernelError, Read, ReadReply, Record, RecordData, Reply,
-    Row, Subject, codes,
+    Budget, Command, CursorFilter, Kernel, KernelError, OpKind, Read, ReadReply, Record,
+    RecordData, Reply, Row, Subject, codes,
 };
 use lattice_validate::RequiredScope as S;
 use std::collections::BTreeSet;
@@ -1162,4 +1162,410 @@ fn a_sessions_open_cursors_are_counted_for_its_status() {
     assert_eq!(kernel.cursors_of(7), 0);
     assert_eq!(kernel.cursors_of(9), 1, "the other session's cursor stays");
     assert_eq!(kernel.open_cursors(), vec![c]);
+}
+
+/// DEC-55 (SPEC-02 §12.57, SPEC-03 §9.12a; T-528): own refused reads inside
+/// an explicit txn journal their `AUTHZ` deny units (P9, D6 unchanged) but do
+/// not advance the conflict clock (`write_seq`), so COMMIT succeeds.
+#[test]
+fn dec_55_refused_reads_inside_own_txn_do_not_conflict_and_commit_succeeds() {
+    let (dir, mut kernel) = open("dec55-own-reads");
+    let [p, t, q, u] = two_subtrees(&mut kernel);
+    grant(&mut kernel, "writer", "w", GrantTarget::Node(p)).expect("grant writer on p");
+    let w = scoped("w", &ALL);
+
+    let lsn_before = kernel.last_lsn();
+    let seq_before = kernel.state().write_seq;
+    kernel.begin_txn(1).expect("begin");
+    kernel
+        .execute(1, &w, &set_title(t, "committed-after-refused-reads"))
+        .expect("staged write");
+
+    let denied_reads = [
+        Read::NodeRead { node: u },
+        Read::Blockers { node: u },
+        Read::History {
+            node: u,
+            range: None,
+        },
+        Read::Snapshot {
+            graph: None,
+            subtree: Some(q),
+            at_epoch: None,
+        },
+        Read::CursorOpen {
+            attr: key_of("title"),
+            selector: Selector::Subtree(q),
+            filter: CursorFilter::default(),
+            kernel: None,
+        },
+        Read::SharedCursorOpen {
+            key_type: key_of("ordinal"),
+            attrs: None,
+            scope: KeyScope::KeyType,
+            filter: AlignedFilter::default(),
+        },
+    ];
+    for read in &denied_reads {
+        let err = kernel
+            .read_as(1, &w, read)
+            .expect_err("uncovered read is refused");
+        assert_eq!(err.code, codes::FORBIDDEN, "{read:?}: {err}");
+    }
+    let watch_err = kernel
+        .authorize_watch(&w, q)
+        .expect_err("uncovered watch is refused");
+    assert_eq!(watch_err.code, codes::FORBIDDEN, "{watch_err}");
+
+    assert!(
+        kernel.last_lsn() > lsn_before,
+        "each denial was journaled (P9, §9.12a)"
+    );
+    assert_eq!(
+        kernel.state().write_seq,
+        seq_before,
+        "decision-only units never advance the conflict clock"
+    );
+    assert!(kernel.in_txn(1), "reads never end the open txn");
+
+    kernel
+        .commit_txn(1)
+        .expect("COMMIT succeeds after own refused reads");
+    assert_eq!(
+        kernel.state().write_seq,
+        seq_before + 1,
+        "the committed txn advances the conflict clock once"
+    );
+    let ReadReply::Node(view) = kernel
+        .read_as(1, &w, &Read::NodeRead { node: t })
+        .expect("read back")
+    else {
+        panic!("expected Node");
+    };
+    assert!(
+        view.scalars.iter().any(|(a, v)| *a == key_of("title")
+            && *v == Value::str("committed-after-refused-reads").expect("str")),
+        "staged write landed: {:?}",
+        view.scalars
+    );
+
+    let denies: usize = journal_units(&dir)
+        .into_iter()
+        .filter(|u| {
+            u.len() == 1 && matches!(u.first(), Some(RecordData::Authz { allow: false, .. }))
+        })
+        .count();
+    assert_eq!(
+        denies,
+        denied_reads.len() + 1,
+        "every refusal landed as a unit of one AUTHZ"
+    );
+}
+
+/// DEC-55 + ED-95 (P1 and P2 regression; T-528): another session's refused
+/// read OR refused command while session 1 holds an explicit txn journals the
+/// denial, leaves session 1's txn intact (never dropped, no auto-commit), and
+/// leaves the conflict clock unmoved so session 1's COMMIT succeeds. By
+/// contrast, session 1's OWN refused command inside its own txn still ends it
+/// (DEC-53) and counts its staged op as rolled back.
+#[test]
+fn dec_55_and_ed_95_another_sessions_refusal_leaves_open_txn_intact_and_commits() {
+    let (dir, mut kernel) = open("dec55-ed95-other-session");
+    let [p, t, _q, u] = two_subtrees(&mut kernel);
+    grant(&mut kernel, "writer", "w", GrantTarget::Node(p)).expect("grant w on p");
+    let w = scoped("w", &ALL);
+    let stranger = scoped("stranger", &ALL);
+
+    let seq_before = kernel.state().write_seq;
+    kernel.begin_txn(1).expect("session 1 begins");
+    kernel
+        .execute(1, &w, &set_title(t, "staged-1"))
+        .expect("session 1 stages first write");
+
+    // P1: another session's refused READ.
+    let err = kernel
+        .read_as(2, &stranger, &Read::NodeRead { node: t })
+        .expect_err("stranger cannot read t");
+    assert_eq!(err.code, codes::FORBIDDEN);
+    assert!(kernel.in_txn(1), "P1: session 1 still holds its txn");
+    assert_eq!(kernel.state().write_seq, seq_before);
+
+    // P2 (ED-95): another session's refused COMMAND.
+    let err = kernel
+        .execute(2, &stranger, &set_title(t, "intruder"))
+        .expect_err("stranger cannot write t");
+    assert_eq!(err.code, codes::FORBIDDEN);
+    assert!(
+        kernel.in_txn(1),
+        "ED-95: another session's refused command must NOT drop session 1's txn"
+    );
+    assert_eq!(
+        kernel.txn_ended(1),
+        None,
+        "ED-95: session 1's txn is still open, not ended"
+    );
+    assert_eq!(kernel.txn_ended(2), None, "session 2 had no open txn");
+    assert_eq!(kernel.state().write_seq, seq_before);
+
+    // Session 1's next write MUST still join the txn — NOT auto-commit.
+    let lsn_before_second_write = kernel.last_lsn();
+    kernel
+        .execute(1, &w, &set_title(t, "staged-2"))
+        .expect("session 1 stages second write inside same txn");
+    assert_eq!(
+        kernel.last_lsn(),
+        lsn_before_second_write,
+        "ED-95: second write joined the txn and did NOT auto-commit"
+    );
+    let ReadReply::Node(scratch_before_commit) = kernel
+        .read_as(1, &w, &Read::NodeRead { node: t })
+        .expect("session 1 reads its own scratch")
+    else {
+        panic!("expected Node");
+    };
+    assert!(
+        scratch_before_commit
+            .scalars
+            .iter()
+            .any(|(a, v)| *a == key_of("title") && *v == Value::str("staged-2").expect("str")),
+        "session 1 reads its own staged write: {:?}",
+        scratch_before_commit.scalars
+    );
+    let ReadReply::Node(live_before_commit) = kernel
+        .read(0, &Read::NodeRead { node: t })
+        .expect("read live committed state before commit")
+    else {
+        panic!("expected Node");
+    };
+    assert!(
+        live_before_commit
+            .scalars
+            .iter()
+            .any(|(a, v)| *a == key_of("title") && *v == Value::str("t").expect("str")),
+        "nothing staged is live before COMMIT (still initial title `t`): {:?}",
+        live_before_commit.scalars
+    );
+
+    kernel
+        .commit_txn(1)
+        .expect("COMMIT succeeds after another session's refused read and command");
+    assert_eq!(kernel.state().write_seq, seq_before + 1);
+    let ReadReply::Node(after) = kernel
+        .read_as(1, &w, &Read::NodeRead { node: t })
+        .expect("read after commit")
+    else {
+        panic!("expected Node");
+    };
+    assert!(
+        after
+            .scalars
+            .iter()
+            .any(|(a, v)| *a == key_of("title") && *v == Value::str("staged-2").expect("str")),
+        "committed value landed: {:?}",
+        after.scalars
+    );
+
+    // Both denials from session 2 landed in the journal.
+    let stranger_denies: usize = journal_units(&dir)
+        .into_iter()
+        .filter(|unit| {
+            unit.len() == 1
+                && matches!(
+                    unit.first(),
+                    Some(RecordData::Authz {
+                        subject,
+                        allow: false,
+                        ..
+                    }) if subject == "stranger"
+                )
+        })
+        .count();
+    assert_eq!(stranger_denies, 2, "stranger's read and command denials");
+
+    // DEC-53 still holds for the owning session's OWN refused command, and its
+    // staged op is counted as rolled back.
+    let rolled_before = kernel
+        .metrics()
+        .ops
+        .iter()
+        .find(|(k, _)| *k == OpKind::AttrSet)
+        .expect("AttrSet metric")
+        .1
+        .rolled_back;
+    kernel.begin_txn(1).expect("begin");
+    kernel
+        .execute(1, &w, &set_title(t, "will-roll-back"))
+        .expect("staged");
+    let own_deny = kernel
+        .execute(1, &w, &set_title(u, "outside"))
+        .expect_err("own denied command");
+    assert_eq!(own_deny.code, codes::FORBIDDEN);
+    assert!(
+        !kernel.in_txn(1),
+        "DEC-53: own refusal ended session 1's txn"
+    );
+    assert_eq!(kernel.txn_ended(1), Some("a failed attr_set"));
+    let rolled_after = kernel
+        .metrics()
+        .ops
+        .iter()
+        .find(|(k, _)| *k == OpKind::AttrSet)
+        .expect("AttrSet metric")
+        .1
+        .rolled_back;
+    assert_eq!(
+        rolled_after,
+        rolled_before + 1,
+        "staged op counted as rolled back when own deny ended the txn"
+    );
+    kernel.rollback_txn(1).expect("clear ended txn");
+}
+
+/// DEC-55 (P3, P4, and SGT-14.3 unchanged; T-528): refused operator verbs
+/// (`authorize_admin`, `schema_plan_as`) inside a txn do not conflict; a
+/// refused read followed by ROLLBACK leaves a clean new txn; a REVOKE from
+/// another session changes state and still causes ORDER_CONFLICT.
+#[test]
+fn dec_55_refused_operator_verbs_commit_rollback_is_clean_and_revoke_still_conflicts() {
+    let (_dir, mut kernel) = open("dec55-p3-p4-sgt143");
+    let [p, t, _q, u] = two_subtrees(&mut kernel);
+    grant(&mut kernel, "writer", "w", GrantTarget::Node(p)).expect("grant w");
+    grant(&mut kernel, "admin", "boss", GrantTarget::Database).expect("grant boss");
+    let w = scoped("w", &ALL);
+    let boss = scoped("boss", &ALL);
+
+    // P3: own refused operator verbs inside an open txn -> COMMIT succeeds.
+    let seq_before = kernel.state().write_seq;
+    kernel.begin_txn(1).expect("begin");
+    kernel
+        .execute(1, &w, &set_title(t, "after-operator-denies"))
+        .expect("staged");
+    for verb in ["CHECKPOINT", "REINDEX", "DATABASE_CREATE", "DATABASE_DROP"] {
+        let err = kernel
+            .authorize_admin(&w, verb)
+            .expect_err("writer lacks administer");
+        assert_eq!(err.code, codes::FORBIDDEN, "{verb}: {err}");
+    }
+    let plan_err = kernel
+        .schema_plan_as(&w, &[])
+        .expect_err("writer lacks administer for schema_plan");
+    assert_eq!(plan_err.code, codes::FORBIDDEN);
+    assert_eq!(kernel.state().write_seq, seq_before);
+    kernel
+        .commit_txn(1)
+        .expect("COMMIT succeeds after refused operator verbs");
+    assert_eq!(kernel.state().write_seq, seq_before + 1);
+
+    // P4: refused read inside a txn -> ROLLBACK -> new txn commits cleanly.
+    kernel.begin_txn(1).expect("begin");
+    kernel
+        .execute(1, &w, &set_title(t, "rolled-back"))
+        .expect("staged");
+    let err = kernel
+        .read_as(1, &w, &Read::NodeRead { node: u })
+        .expect_err("refused read");
+    assert_eq!(err.code, codes::FORBIDDEN);
+    kernel.rollback_txn(1).expect("rollback after refused read");
+    kernel.begin_txn(1).expect("clean new txn");
+    kernel
+        .execute(1, &w, &set_title(t, "fresh-commit"))
+        .expect("staged");
+    kernel.commit_txn(1).expect("fresh txn commits");
+
+    // SGT-14.3 unchanged: REVOKE changes state and still conflicts.
+    kernel.begin_txn(1).expect("begin");
+    kernel
+        .execute(1, &w, &set_title(t, "raced-by-revoke"))
+        .expect("staged");
+    let seq_before_revoke = kernel.state().write_seq;
+    kernel
+        .execute(
+            2,
+            &boss,
+            &Command::Revoke {
+                role: key_of("writer"),
+                subject: String::from("w"),
+                target: GrantTarget::Node(p),
+            },
+        )
+        .expect("boss revokes w");
+    assert_eq!(
+        kernel.state().write_seq,
+        seq_before_revoke + 1,
+        "REVOKE changes state and advances the conflict clock"
+    );
+    let conflict = kernel
+        .commit_txn(1)
+        .expect_err("REVOKE during open txn conflicts");
+    assert_eq!(conflict.code, codes::ORDER_CONFLICT, "{conflict}");
+}
+
+/// DEC-55 replay identity (SPEC-03 D2; T-528): live execution and replay apply
+/// the exact same conflict-clock rule on a journal carrying denials inside
+/// explicit transactions — state digest, `last_lsn` and `write_seq` all match
+/// on reopen.
+#[test]
+fn dec_55_replay_identity_with_denials_inside_txns() {
+    let (dir, mut kernel) = open("dec55-replay");
+    let [p, t, _q, u] = two_subtrees(&mut kernel);
+    grant(&mut kernel, "writer", "w", GrantTarget::Node(p)).expect("grant w");
+    let w = scoped("w", &ALL);
+    let stranger = scoped("stranger", &ALL);
+
+    // Interleave denials (own read, other session read & command, operator
+    // verb) inside explicit txns, then commit and roll back.
+    kernel.begin_txn(1).expect("begin 1");
+    kernel.execute(1, &w, &set_title(t, "v1")).expect("stage 1");
+    assert!(kernel.read_as(1, &w, &Read::NodeRead { node: u }).is_err());
+    assert!(
+        kernel
+            .execute(2, &stranger, &set_title(t, "denied"))
+            .is_err()
+    );
+    assert!(kernel.authorize_admin(&w, "CHECKPOINT").is_err());
+    kernel.commit_txn(1).expect("commit 1");
+
+    kernel.begin_txn(1).expect("begin 2");
+    kernel.execute(1, &w, &set_title(t, "v2")).expect("stage 2");
+    assert!(
+        kernel
+            .read_as(2, &stranger, &Read::NodeRead { node: t })
+            .is_err()
+    );
+    kernel.rollback_txn(1).expect("rollback 2");
+
+    kernel.begin_txn(1).expect("begin 3");
+    kernel.execute(1, &w, &set_title(t, "v3")).expect("stage 3");
+    assert!(kernel.schema_plan_as(&stranger, &[]).is_err());
+    kernel.commit_txn(1).expect("commit 3");
+
+    let live_digest = digest(kernel.state());
+    let live_lsn = kernel.last_lsn();
+    let live_seq = kernel.state().write_seq;
+    kernel.close().expect("close");
+
+    let (mut reopened, _) = Kernel::open(&dir, options()).expect("reopen");
+    assert_eq!(digest(reopened.state()), live_digest, "D2 digest identity");
+    assert_eq!(reopened.last_lsn(), live_lsn, "LSN identity");
+    assert_eq!(
+        reopened.state().write_seq,
+        live_seq,
+        "live and replay compute the exact same conflict clock"
+    );
+
+    // Post-reopen: a new txn interleaved with denials still commits cleanly.
+    reopened.begin_txn(1).expect("post-reopen begin");
+    reopened
+        .execute(1, &w, &set_title(t, "v4"))
+        .expect("post-reopen stage");
+    assert!(
+        reopened
+            .execute(2, &stranger, &set_title(t, "denied-after-reopen"))
+            .is_err()
+    );
+    reopened
+        .commit_txn(1)
+        .expect("post-reopen commit after denial");
+    assert_eq!(reopened.state().write_seq, live_seq + 1);
+    reopened.close().expect("close reopened");
 }

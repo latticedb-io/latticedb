@@ -27,7 +27,7 @@ MUTANTS = [
     ("K06", KS, "            return Err(ended_refusal(&failed, NOTHING_WAS_COMMITTED));", "            return Err(ended_refusal(&failed, ENDS_BEFORE_ANOTHER_COMMAND));", KE),
     ("K07", KS, "        if self.txns_ended.remove(&session).is_some() {", "        if self.txns_ended.get(&session).is_some() {", KE),
     ("K08", KS, "        if self.in_txn(session) {\n            self.end_failed_txn(session, what.to_string());", "        if false && self.in_txn(session) {\n            self.end_failed_txn(session, what.to_string());", KE),
-    ("K09", KS, "        if let Some(open) = self.txn.take().filter(|open| open.session == session) {\n            for kind in open.joined {", "        if let Some(open) = None::<OpenTxn>.filter(|open: &OpenTxn| open.session == session) {\n            for kind in open.joined {", KE),
+    ("K09", KS, "        if self.in_txn(session)\n            && let Some(open) = self.txn.take()\n        {\n            for kind in open.joined {", "        if false && self.in_txn(session)\n            && let Some(open) = self.txn.take()\n        {\n            for kind in open.joined {", KE),
     ("K10", KS, "    KernelError::new(codes::NO_OPEN_TXN, TXN_ABORTED, format!(\"{what} {then}\"))", "    KernelError::new(codes::TXN_NESTED, TXN_ABORTED, format!(\"{what} {then}\"))", KE),
     ("K11", KS, "            self.end_failed_txn(session, format!(\"a failed {}\", kind.name()));", "            self.end_failed_txn(session, \"a failed something\".to_string());", KE),
     ("K12", KS, "pub const TXN_ABORTED: &str = \"txn aborted\";", "pub const TXN_ABORTED: &str = \"txn was aborted\";", WS),

@@ -478,6 +478,18 @@ fn apply_unit(state: &mut EngineState, records: &[Record], lsns: &[u64]) -> Resu
     state.end_unit()
 }
 
+/// Does a committed unit change database state for the conflict clock
+/// (`write_seq`, compared at `TXN_COMMIT`)?
+///
+/// DEC-55 (SPEC-02 §12.57, SPEC-03 §9.12a): a unit made of `AUTHZ` decision
+/// records alone changes no state and does not advance the conflict clock —
+/// live execution and replay apply the exact same rule.
+fn unit_changes_state<'a>(records: impl IntoIterator<Item = &'a Record>) -> bool {
+    records
+        .into_iter()
+        .any(|rec| !matches!(rec.data, RecordData::Authz { .. }))
+}
+
 /// What [`load`] rebuilt from a database directory.
 struct Loaded {
     state: EngineState,
@@ -1535,14 +1547,14 @@ impl Kernel {
             }
         }
         // Authorization comes first (SPEC-02 §12.18): a trusted subject is
-        // never checked; a deny is journaled as a unit of its own and
-        // aborts the txn like any failing command; an allow rides with the
-        // command's records.
+        // never checked; a deny is journaled as a unit of its own (DEC-55:
+        // it does not advance the conflict clock) and `execute` ends only
+        // the refusing session's own txn (DEC-53, ED-95); an allow rides
+        // with the command's records.
         let allow = match self.state.authorize(subject, cmd) {
             Verdict::Trusted | Verdict::Unchecked => None,
             Verdict::Allow(record) => Some(record),
             Verdict::Deny(err, record) => {
-                self.txn = None;
                 self.commit_unit(vec![record])
                     .map_err(|e| KernelError::new(codes::INTERNAL, "", e.to_string()))?;
                 return Err(err);
@@ -1752,7 +1764,9 @@ impl Kernel {
     /// that scratch goes here, counted as rolled back; every other refusal
     /// dropped it already.
     fn end_failed_txn(&mut self, session: u64, what: String) {
-        if let Some(open) = self.txn.take().filter(|open| open.session == session) {
+        if self.in_txn(session)
+            && let Some(open) = self.txn.take()
+        {
             for kind in open.joined {
                 self.metrics.count(kind, Outcome::RolledBack);
             }
@@ -1825,7 +1839,9 @@ impl Kernel {
         if let Err(e) = self.publish(lsns.last) {
             return Err(self.poison(e));
         }
-        self.state.write_seq += 1;
+        if unit_changes_state(&records) {
+            self.state.write_seq += 1;
+        }
         self.checkpoint_if_due();
         Ok(lsns)
     }
@@ -3063,6 +3079,7 @@ impl Recovery {
         if txn.last_lsn <= self.created_lsn || upto_lsn.is_some_and(|upto| txn.last_lsn > upto) {
             return Ok(());
         }
+        let changes_state = unit_changes_state(decoded.iter().map(|(rec, _)| rec));
         for (rec, lsn) in decoded {
             state.apply(&rec, lsn)?;
         }
@@ -3071,7 +3088,9 @@ impl Recovery {
         state.end_unit()?;
         // Recovery recomputes what live execution already published.
         let _ = state.take_events();
-        state.write_seq += 1;
+        if changes_state {
+            state.write_seq += 1;
+        }
         self.txns_replayed += 1;
         Ok(())
     }

@@ -25,7 +25,8 @@ use lattice_engine::dispatch::kinds;
 use lattice_schema::entities::*;
 use lattice_schema::key::Key;
 use lattice_schema::txn::SchemaOp;
-use lattice_tx::{Command, Kernel, KernelError, Reply, Row, Subject};
+use lattice_tx::{Command, Kernel, KernelError, Read, Reply, Row, Subject, codes};
+use lattice_validate::RequiredScope;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -34,9 +35,12 @@ use std::time::Duration;
 const LOGS: usize = 1000;
 /// Commands per log.
 const COMMANDS: usize = 40;
-/// The session that holds the explicit txn, and the one that races it.
+/// The session that holds the explicit txn, the one that races it, and a
+/// grant-less second subject whose refused reads and commands interleave
+/// with open transactions (DEC-55, ED-95).
 const TXN_SESSION: u64 = 0;
 const RACER: u64 = 7;
+const STRANGER: u64 = 8;
 
 fn logs() -> usize {
     std::env::var("LATTICEDB_ORACLE_LOGS")
@@ -296,6 +300,17 @@ fn run_log(dir: &Path, seed: u64, commands: usize) -> LogOutcome {
         )
         .expect("schema");
     let subject = Subject::trusted("oracle");
+    let stranger = Subject::scoped(
+        "stranger",
+        vec![
+            RequiredScope::ReadSubtree,
+            RequiredScope::WriteStructure,
+            RequiredScope::WriteAttribute,
+            RequiredScope::InvokeAction,
+            RequiredScope::Administer,
+        ],
+    );
+    let mut stranger_rng = Rng::new(seed ^ 0x5EED_D311);
     let mut transcript = Vec::new();
     let mut world = World {
         nodes: Vec::new(),
@@ -331,6 +346,50 @@ fn run_log(dir: &Path, seed: u64, commands: usize) -> LogOutcome {
             world.txn_left = 1 + rng.below(3) as usize;
         }
         let in_txn = kernel.in_txn(TXN_SESSION);
+        // DEC-55 / ED-95: a second subject holding no grant sends refused
+        // reads and refused commands — inside open txns and outside them.
+        // Its denials land in the journal, must never drop TXN_SESSION's open
+        // txn, and must never advance the conflict clock.
+        if (in_txn && stranger_rng.chance(45)) || (!in_txn && stranger_rng.chance(10)) {
+            if stranger_rng.chance(50) {
+                let read = match world.node(&mut stranger_rng) {
+                    Some(node) => Read::NodeRead { node },
+                    None => Read::Snapshot {
+                        graph: Some(key_of("pm")),
+                        subtree: None,
+                        at_epoch: None,
+                    },
+                };
+                let denied = kernel.read_as(STRANGER, &stranger, &read);
+                let err = denied.expect_err("stranger holds no read grant");
+                assert_eq!(err.code, codes::FORBIDDEN, "{err}");
+                transcript.push(format!("STRANGER read => err {} {}", err.code, err.detail));
+            } else {
+                let cmd = match world.node(&mut stranger_rng) {
+                    Some(node) => Command::AttrSet {
+                        node,
+                        attr: key_of("title"),
+                        value: a_title(&mut stranger_rng),
+                    },
+                    None => Command::CreateNode {
+                        graph: key_of("pm"),
+                        node_type: key_of("project"),
+                        parent: None,
+                        attrs: Vec::new(),
+                    },
+                };
+                let denied = kernel.execute(STRANGER, &stranger, &cmd);
+                let err = denied.expect_err("stranger holds no write grant");
+                assert_eq!(err.code, codes::FORBIDDEN, "{err}");
+                transcript.push(format!("STRANGER cmd => err {} {}", err.code, err.detail));
+            }
+            if in_txn {
+                assert!(
+                    kernel.in_txn(TXN_SESSION),
+                    "ED-95: stranger's denial must not drop TXN_SESSION's open txn"
+                );
+            }
+        }
         // The racing session moves time while the txn is open: its commit is
         // then ORDER_CONFLICT — or not, when nothing raced.
         let racing = in_txn && rng.chance(40);
@@ -798,6 +857,9 @@ struct Coverage {
     /// refusal ends the txn, which then stays ended until the rollback
     /// (DEC-53).
     ended_by_advance: usize,
+    /// Refused reads and commands from the grant-less second subject (DEC-55).
+    stranger_denied_reads: usize,
+    stranger_denied_commands: usize,
     refusals: std::collections::BTreeSet<u16>,
     logs: usize,
 }
@@ -827,6 +889,12 @@ impl Coverage {
             }
             if line.starts_with("ADVANCE_TIME inside the txn, on purpose") {
                 self.ended_by_advance += 1;
+            }
+            if line.starts_with("STRANGER read => err ") {
+                self.stranger_denied_reads += 1;
+            }
+            if line.starts_with("STRANGER cmd => err ") {
+                self.stranger_denied_commands += 1;
             }
             if let Some(code) = line
                 .split("=> err ")
@@ -875,6 +943,21 @@ impl Coverage {
             self.ended_by_advance >= scale(5),
             "ADVANCE_TIME inside the client's own txn, ended and rolled back: {}",
             self.ended_by_advance
+        );
+        assert!(
+            self.stranger_denied_reads >= scale(500),
+            "stranger denied reads: {}",
+            self.stranger_denied_reads
+        );
+        assert!(
+            self.stranger_denied_commands >= scale(500),
+            "stranger denied commands: {}",
+            self.stranger_denied_commands
+        );
+        assert!(
+            self.refusals.contains(&codes::FORBIDDEN),
+            "FORBIDDEN refusal exercised: {:?}",
+            self.refusals
         );
         assert!(
             self.refusals.len() >= 8,

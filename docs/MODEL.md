@@ -697,6 +697,14 @@ checkpoint makes a stream seek again.
   number to the hint, and a frame the kernel never reads ends the txn
   through `Kernel::fail_txn`. Nothing of the refused commands reaches the
   journal.
+- **[S] A decision is not a writer** (SPEC-02 §12.57, DEC-55; SPEC-03 §9.12a):
+  a denial stays journaled as a unit of one `AUTHZ` (P9, D6, WPT-7.5 and
+  SGT-14.1 unchanged), keeping the LSN gap-free, while the **conflict clock**
+  (`write_seq`) counts only units that change state — a unit made of `AUTHZ`
+  records alone does not advance it, live and replay alike, with no
+  per-session logic in the check. A refusal ends only the refusing session's
+  own txn (ED-95 / DEC-53); `REVOKE` changes state and still conflicts
+  (SGT-14.3).
 - **[S] The hot-reloadable class** (§10, WPT-10.6) — keepalive interval and
   misses, the credit a new session's READY grants — applies at once through
   `ServeHandle::reload`; `max_frame` and the rest wait for a restart. The
@@ -1069,3 +1077,4 @@ Concepts implemented or described from their NAME instead of from the contract:
 | T-515 wire | "a database's path on the Host" read as the embedded tool's joined path | that path is wherever the tool was started from (`--dir` may be relative); the registry's is one value | the registry's path, relative to the Host directory; §12.56 (2) |
 | T-322 host | `database drop` of a registered database with no directory — never read | `LOCK` was opened with `create` in a directory that is not there: an I/O error, and the entry went away by hand only | unregisters and answers dropped; ED-94; §12.56 (7) |
 | T-515 listener | a connection opening on a database being dropped: the reply's ABSENCE was answered by name (`NOT_FOUND`), and read as the only way the thread is gone | one fact has two failure paths: the `send` fails once the kernel thread has dropped its receiver, the `recv` before — the send's failure closed the stream without a word, and three whole suites passed while 32 of 60 isolated runs failed | both paths through `unheard`; `serve::a_database_joins_a_running_listener_and_leaves_it`, looped alone |
+| T-322/T-526 kernel | `execute_inner`'s `Verdict::Deny` arm cleared `self.txn = None` unconditionally — written assuming only the txn's owner could deny | another session's refused command silently dropped the victim's open explicit txn without entering `txns_ended` (breaking DEC-53 and WPT-5.2), causing the victim's next write to auto-commit; and `commit_unit` + replay bumped `write_seq` on `AUTHZ`-only deny units, turning any refused read or operator verb into `ORDER_CONFLICT` | removed `self.txn = None` in `Verdict::Deny`, guarded `end_failed_txn` by `self.in_txn(session)`, and skipped `write_seq` on `AUTHZ`-only units live and at replay (ED-95, SQ-83, DEC-55, T-528) |

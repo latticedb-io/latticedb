@@ -448,6 +448,17 @@ and, where a contract decision is involved, its DEC.
 
 ### Changed
 
+- **A decision is not a writer — DEC-55 (SPEC-02 §12.57, SPEC-03 §9.12a;
+  BACKLOG SQ-83; T-528).** Authorization denials remain journaled as units
+  of one `AUTHZ` record (P9, D6, WPT-7.5 and SGT-14.1 unchanged), keeping
+  the LSN gap-free, while the conflict clock (`write_seq`, compared at
+  `TXN_COMMIT`) now counts only units that change state — live execution and
+  replay apply the same rule. A refused read, a refused operator verb
+  (`authorize_admin`, `schema_plan_as`), or another session's refused read or
+  command no longer causes an open explicit transaction's `COMMIT` to fail
+  `ORDER_CONFLICT`. `REVOKE` still advances the conflict clock (SGT-14.3
+  unchanged).
+
 - **Embedded `database create` / `database import` report `served`, and the
   Host names registered-but-unserved databases on HELLO (T-527; BACKLOG
   ED-52).** The embedded tool's `database create` and `database import`
@@ -546,6 +557,15 @@ and, where a contract decision is involved, its DEC.
   profile, its log at `/var/log/latticedb/latticedb.log`.
 
 ### Fixed
+
+- **Another session's refused command no longer drops an open explicit
+  transaction (ED-95; T-528, DEC-55).** `Kernel::execute_inner`'s deny arm
+  cleared `self.txn = None` unconditionally, whichever session held the
+  transaction, without entering `txns_ended` (breaking DEC-53 and WPT-5.2)
+  and causing the owning session's subsequent writes to auto-commit. A
+  refusal now ends only the refusing session's own transaction, and
+  `end_failed_txn` counts staged ops as rolled back for the owning session
+  only.
 
 - **`database drop` removes a registered database whose directory is gone
   (ED-94).** It opened the database's `LOCK` in a directory that is not
