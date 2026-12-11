@@ -14,6 +14,22 @@
   `t516-client-cli`); next in the client/server plan is T-520 (scripts run as
   they are read), then T-519 (interactive shell), T-518 (Docker image), T-522,
   T-523.**
+  - **Owner's restart instruction (2026-12-11, standing):** after restart,
+    begin the remaining tasks right away (**T-520 → T-519 → T-518 → T-522 →
+    T-523**), auto-approving minor and obvious decisions under AGENTS rule 14
+    (recording reasoning in DEC / BACKLOG and reporting them), while stopping
+    to decide any major architectural change together with the owner. Update
+    the TODO list (`todowrite`) as you work.
+  - **Context note for T-520:** `cli/src/script.rs` currently reads the whole
+    file/stdin (`read_to_string`) before executing line 1; T-520 streams
+    line-by-line (printing each command's output and flushing stdout before
+    reading the next line, in BOTH embedded and client modes), keeping what
+    ran before a failing line, and supporting transactions spanning lines.
+    Note `cli/src/app.rs` currently buffers all stdout in `out: String` until
+    `dispatch` returns — T-520 needs streaming output straight to stdout (or a
+    writer) for `script`. Also check `T-519`'s shell (interactive session over
+    `--connect` or `--dir`, live `watch`, paged cursors, multi-line txns,
+    `.help`, line editing decision under rule 14).
   What T-516 shipped:
   - `lattice-wire::arrow`: `decode_cell` (all 11 Arrow cell types back to
     `Value`) and `decode_catalog` (all 14 `SCHEMA_READ` Arrow tables + all 4
