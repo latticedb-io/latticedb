@@ -108,25 +108,27 @@ process the test drains itself: `evidence::start(&argv, |command| command
 ## The external audit kit
 
 A report is internal: its gap notes name tasks and decisions. An external,
-black-box audit gets a kit instead — the tool, and nothing of the inside:
+black-box audit gets a kit instead — both release binaries (`latticedb` and
+`latticedb-cli`), the Docker server + client stack, and nothing of the inside:
 
 ```
-cargo build --release -p latticedb-cli
-python3 tools/test-evidence/audit-kit.py
+cargo build --release -p latticedb -p latticedb-cli
+python3 tools/test-evidence/run.py --release --name release-full
+python3 tools/test-evidence/audit-kit.py --name second-audit-kit --verify-docker
 ```
 
-It writes `~/dev/isolated/latticedb-reports/<NNN>-<date>-external-audit-kit/`:
-the tool as a release binary, `docker/` (the database on a volume), the guide
-(`kit/README.md`, rendered), the guide's examples with the output they gave on
-the build (the builder runs the whole sequence and keeps it), `SHA256SUMS`,
-and `tests/` — only the sets that drove `latticedb-cli` with the commands the
-guide describes (`SETS` in the builder), without their internal READMEs.
+It writes `~/dev/isolated/latticedb-reports/<NNN>-<date>-<name>/`:
+both release binaries (`latticedb` and `latticedb-cli`), `docker/` (the server
+on persistent volumes + separate client container), the guide (`kit/README.md`,
+rendered), the guide's examples with the output they gave on the build (the
+builder runs `examples/quickstart.sh` against the kit binaries and keeps
+`quickstart.out`), `SHA256SUMS`, and `tests/` — all 14 client-facing release
+test sets (`SETS` in the builder), without internal gap notes.
 
-Rules of the kit, checked before it is handed over: every example in the guide
-was run on the build; its documents are scanned for the internal vocabulary;
-the Docker path is run from the kit alone. What the kit cannot cover at this
-stage is recorded as TASKS.md T-512 (the tool cannot connect to a running
-server; the server does not start out of the box).
+Rules of the kit, enforced by `audit-kit.py`: the source report must be a
+`release` build; every example in the guide runs on the build; all kit docs and
+`latticedb-cli --help` are scanned for internal vocabulary; and `--verify-docker`
+builds and runs the Docker Compose stack from the kit alone.
 
 ## What a report does not claim
 

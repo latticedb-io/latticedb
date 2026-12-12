@@ -1,7 +1,6 @@
-# LatticeDB server and client image, {{VERSION}} (ARCHITECTURE §2; DEC-49;
-# docs/INSTALLATION.md §5.5).
+# LatticeDB server and client image, {{VERSION}}.
 #
-# Layout inside the container (FHS / DEC-49):
+# Layout inside the container:
 #   /usr/bin/latticedb       the Host server binary
 #   /usr/bin/latticedb-cli   the client and embedded CLI tool
 #   /etc/latticedb           host configuration (config.toml, policies.toml, identity.toml)

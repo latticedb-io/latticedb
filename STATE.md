@@ -1,6 +1,6 @@
 # STATE — session handoff (volatile; durable rules live in AGENTS.md)
 
-> Updated: 2026-12-11 (**T-522** — release test evidence & four-profile/client-server e2e — is DONE and in `review`, tag `t522-release-evidence`; report `004-2026-12-11-release-full-3eaf1a2`: **929/929 green in release, 879 pairs, 0 unpaired, 0 unmet, 0 secret hits**; next is **T-523** — the second audit kit) · Read this first after any restart: the first entry is where to start.
+> Updated: 2026-12-12 (**ALL client/server plan tasks T-521..T-523 are DONE and in `review`!** T-520 `t520-streaming-script` → T-519 `t519-interactive-shell` → T-518 `t518-docker-image` → T-522 `t522-release-evidence` → **T-523** `t523-second-audit-kit`; second audit kit ready and verified at `~/dev/isolated/latticedb-reports/006-2026-12-12-second-audit-kit`; awaiting the owner's second external audit / M5 direction) · Read this first after any restart: the first entry is where to start.
 
 > **READ FIRST — ENGLISH ONLY (AGENTS.md rule 8, owner-mandated, strict, whole project).**
 > Every reply to the owner is in English, ALWAYS — even when the owner writes in Russian.
@@ -10,13 +10,51 @@
 
 ## Where we are
 
-- **START HERE: T-522 is DONE and in `review` (2026-12-11 — tag
-  `t522-release-evidence`); next — and LAST of the client/server plan — is
-  T-523 (the second audit kit — launch and connect).**
-  - **Owner's restart instruction (2026-12-11, standing):** finish the plan
-    (**T-520 ✓ → T-519 ✓ → T-518 ✓ → T-522 ✓ → T-523**), auto-approving minor
-    and obvious decisions under AGENTS rule 14.
-  - What T-522 shipped:
+- **START HERE: The entire client/server plan (T-521 → … → T-523) is COMPLETE
+  and in `review` (2026-12-12 — tag `t523-second-audit-kit`). Ready for the
+  second external audit and the owner's direction on M5 / next stage.**
+  - What T-523 shipped:
+    - Cleaned all internal document citations (`SPEC-0*`, `ARCHITECTURE`,
+      `DEC-*`) from `latticedb-cli --help` (`cli/src/app.rs`) and interactive
+      `SHELL_HELP` (`cli/src/shell.rs`), pinned by `cli/tests/connect.rs`
+      (closes T-512 (3)–(4)).
+    - Updated `tools/test-evidence/kit/{README.md,examples/quickstart.sh,examples/tour.txt,docker/*}`
+      and `tools/test-evidence/audit-kit.py` to package BOTH release binaries
+      (`latticedb` + `latticedb-cli`), require a `release` evidence report,
+      bundle all 14 client-facing release test sets (97 tests, 859 launches),
+      capture `examples/quickstart.out` against the kit binaries, enforce zero
+      internal vocabulary across all kit docs and `--help`, write `SHA256SUMS`,
+      and run `--verify-docker` directly against the assembled kit.
+    - Fresh release evidence report:
+      `~/dev/isolated/latticedb-reports/005-2026-12-11-release-full-00a6ddf`
+      — **929/929 tests passed in 124 sets, 879 pairs (0 unpaired, 0 unmet,
+      0 mismatched, 0 secret hits), all 4 CI gates exit 0, whole**.
+    - Second external audit kit:
+      `~/dev/isolated/latticedb-reports/006-2026-12-12-second-audit-kit`
+      — verified **from the kit alone**: 1,925 files checked by
+      `sha256sum -c SHA256SUMS`, `examples/quickstart.out` green, zero internal
+      vocabulary, and all 8 live Docker Compose stages (launch, non-root PID 1,
+      separate client container over TCP+STARTTLS `require` & `verify_full`,
+      guide sequence, streaming `script -`, interactive `shell`, wire `database
+      create`, and volume persistence across `down && up`) green!
+  - **Decisions made under AGENTS rule 14 to report to the owner:**
+    1. **T-520:** `script -` streams line-by-line and flushes stdout after each
+       command in both modes, while `script <file>` retains whole-file
+       tokenization so a malformed file never half-applies.
+    2. **T-519:** Zero external line-editing crate dependency (MANIFEST P11):
+       OS canonical editing with stderr prompts on ttys, zero prompts on pipes,
+       and a stdin-reader thread + 25 ms client `poll_live` loop so pushed
+       watches and keepalives work over UDS, TCP, and TCP+TLS. Fixed **ED-97**
+       (`lattice_client::frame::read_frame_if_ready`, client half of ED-50).
+    3. **T-518:** Switched Docker base image from `debian:bookworm-slim`
+       (glibc 2.36) to `debian:trixie-slim` (glibc 2.41) because release
+       `latticedb` references weak `GLIBC_2.39` symbols; entrypoint refuses an
+       empty volume without `LATTICEDB_INIT_PASSWORD` / `_FILE` (no default
+       password), binds `0.0.0.0:<port>` after `init --tcp` for restart IP
+       stability while keeping `hostname: latticedb` in the cert SAN, and
+       unsets the password before `exec latticedb serve`.
+
+- **Prior milestone entry (2026-12-11, T-522 — tag `t522-release-evidence`):**
     - `tools/test-evidence/run.py`: `--release` mode, updated `E2E_FILES` (17
       sets), accurate `expected_events` for client mode / `init` / `warn`
       profiles (`server`, `analytics`) / `--config`, immutable-id checking on

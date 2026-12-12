@@ -1,108 +1,134 @@
-# LatticeDB — the command-line tool
+# LatticeDB — server and command-line client
 
 Version {{VERSION}} · package built {{DATE}}
 
-This package is for using LatticeDB the way a client does. It holds the
-command-line tool, the same tool as a Docker image, this guide, and the logs
-of the tests we ran against this build. Nothing here needs the source code.
+This package is for evaluating LatticeDB the way a client uses a database:
+start the server, connect to it over the network or a Unix socket, or run the
+same tool directly against a local data directory. Nothing here needs the
+source code.
 
 ## What is in the package
 
 | Path | What it is |
 |---|---|
-| `latticedb-cli` | The tool, for Linux x86-64. It is the whole product in one file: a database is a directory, and the tool works on that directory directly — like `sqlite3`, not like `psql`. Nothing to install and no server to start. |
-| `docker/` | The same tool as an image, with the database kept on a Docker volume. |
-| `examples/` | The schema file, an example configuration, the command sequences used below, and `quickstart.out`: every command of this guide with the output it gave on this build. |
-| `tests/` | The logs of the tests we ran against this build. |
-| `SHA256SUMS` | Check the tool before you use it: `sha256sum -c SHA256SUMS`. |
+| `latticedb` | The server binary for Linux x86-64: initializes a Host (`init`), serves databases over UDS and TCP with STARTTLS (`serve`), and inspects or validates host configurations (`config show\|validate\|autodetect`). |
+| `latticedb-cli` | The command-line client and local tool for Linux x86-64: connects to a running server via `--connect` or `LATTICEDB_URL`, opens an interactive session (`shell`), streams piped scripts (`script -`), or drives a local data directory directly (`--dir` / `--config`). |
+| `docker/` | Server + client Docker image (`Dockerfile`, `entrypoint.sh`, `docker-compose.yml`): starts the server on persistent volumes and connects from a separate client container over TCP + STARTTLS. |
+| `examples/` | `schema.txt`, `tour.txt`, `audit-log.toml`, `quickstart.sh`, and `quickstart.out` — every command of this guide with the exact output it gave on this build. |
+| `tests/` | Logs and per-process evidence pairs from the release-binary test suite run against this build. |
+| `SHA256SUMS` | Verify every file before use: `sha256sum -c SHA256SUMS`. |
 
-## Run it in Docker
+## Launch and connect in Docker
 
-```
+```sh
 cd docker
-docker compose build                                   # once
-docker compose run --rm latticedb database create demo
-docker compose run --rm latticedb database list
-docker compose run --rm latticedb --db demo schema apply /work/schema.txt
-docker compose run --rm latticedb --db demo script /work/tour.txt
-docker compose run --rm latticedb --db demo read-node 0
+export LATTICEDB_INIT_PASSWORD=change-me
+docker compose up -d --wait
+
+# Connect from a SEPARATE container over TCP + STARTTLS:
+docker compose run --rm client status
+docker compose run --rm client database list
+docker compose run --rm client schema plan /work/schema.txt
+docker compose run --rm client schema apply /work/schema.txt
+docker compose run --rm client script /work/tour.txt
+docker compose run --rm client read-node 1
 ```
 
-- Every command sees what the previous ones wrote: the database lives in
-  the Docker volume `latticedb-data`. `docker compose down -v` deletes it.
-- `/work` inside the container is this package's `examples/` directory, read-only.
-- A shell, when you want one:
+- On an empty volume, the container entrypoint runs `latticedb init --system`
+  as the non-root `latticedb` service user using `LATTICEDB_INIT_PASSWORD` (or
+  `LATTICEDB_INIT_PASSWORD_FILE` — there is no default password), clears the
+  secret from the environment, and runs `latticedb serve` as PID 1.
+- The `client` container has no access to the server's data, config, or socket
+  volumes; it connects strictly over TCP + STARTTLS (`SCRAM-SHA-256-PLUS`) to
+  `latticedb:7432`.
+- Data and configuration persist across `docker compose down` and
+  `docker compose up -d --wait` in the named volumes `latticedb-data` and
+  `latticedb-config`. `docker compose down -v` deletes them.
+- Start an interactive session from the client container:
 
+  ```sh
+  docker compose run --rm client shell
   ```
-  docker compose run --rm --entrypoint bash latticedb
-  latticedb-cli --host /data --profile dev --db demo read-node 0
+
+- Verify the server certificate strictly (`tls=verify_full`) from another
+  container using the generated certificate:
+
+  ```sh
+  docker compose cp latticedb:/var/lib/latticedb/tls/server-cert.pem /tmp/latticedb-ca.pem
+  docker compose run --rm \
+    -v /tmp/latticedb-ca.pem:/tmp/ca.pem:ro \
+    -e "LATTICEDB_URL=latticedb://admin@latticedb:7432/demo?tls=verify_full&tls_ca=/tmp/ca.pem" \
+    client status
   ```
 
-- Without compose:
+## Launch and connect directly on Linux
 
-  ```
-  docker build -f docker/Dockerfile -t latticedb-cli:{{VERSION}} .
-  docker run --rm -v latticedb-data:/data latticedb-cli:{{VERSION}} database list
-  ```
+Needs Linux x86-64 with glibc 2.39 or newer (Debian 13, Ubuntu 24.04, or
+equivalent).
 
-## Run it directly
-
-```
-chmod +x latticedb-cli
+```sh
+chmod +x latticedb latticedb-cli
+./latticedb --version
 ./latticedb-cli --version
-./latticedb-cli --help
 ```
 
-Needs Linux x86-64 with glibc 2.34 or newer (Debian 12, Ubuntu 22.04 or
-later releases).
+### 1. Initialize and start a server
 
-## How every command is written
+One command writes everything a Host needs — configuration (`config.toml`),
+policy table (`policies.toml`), identity map (`identity.toml`), database
+registry (`databases.toml`), initial database `demo`, owner subject `admin`,
+SCRAM verifier (`secrets.toml`, mode 0600), and with `--tcp`, a self-signed
+development TLS certificate under `tls/`:
 
-> **Since SPEC-02 §12.49 (DEC-49) the tool also finds its configuration by a search
-> order** — `--config <file>`, `LATTICEDB_CONFIG`, `/etc/latticedb/config.toml`,
-> `~/.config/latticedb/config.toml` — and the data through it (`host.data_dir`);
-> `latticedb init --dir <dir>` writes a portable layout whose `--dir <dir>` then needs
-> no `--profile`. The commands below show the older `--host <data> --profile dev` pair,
-> which still works; the next kit is rewritten the new way.
+```sh
+export LATTICEDB_PASSWORD="change-me"
+printf '%s\n' "$LATTICEDB_PASSWORD" | ./latticedb init \
+    --dir ./my-host \
+    --profile dev \
+    --tcp 127.0.0.1:7432 \
+    --password-stdin
 
+./latticedb serve --dir ./my-host
 ```
-latticedb-cli --host <data directory> --profile <name> [--db <key>] [--format text|json] <command> …
+
+`latticedb init` also supports the system layout (`latticedb init`, writing
+`/etc/latticedb`, `/var/lib/latticedb`, `/run/latticedb` as a non-root service
+user) and a user layout (`latticedb init --user`, using XDG directories).
+Neither `init` nor `serve` runs as root.
+
+### 2. Connect over the network or Unix socket
+
+The connection string takes URL form or `key=value` form, via `--connect` or
+`LATTICEDB_URL`:
+
+```sh
+# TCP with STARTTLS and full certificate verification:
+export LATTICEDB_URL="latticedb://admin@127.0.0.1:7432/demo?tls=verify_full&tls_ca=./my-host/tls/server-cert.pem"
+export LATTICEDB_PASSWORD="change-me"
+
+./latticedb-cli status
+./latticedb-cli database list
 ```
 
-- `--host <dir>` — the data directory. It holds one or more databases.
-- `--profile <name>` — a built-in set of size limits: `dev`, `laptop`,
-  `server`, `analytics`. `dev` is right for a first look. One must be named;
-  there is no default.
-- `--config <file.toml>` — the same settings from a file of your own,
-  instead of a profile (below, *Your own configuration*).
-- `--db <key>` — the database a command works on. A key is lowercase
-  letters, digits and `_`, starting with a letter, up to 64 characters.
-- `--format json` — JSON Lines instead of aligned text (one object per record).
-- Global flags come **before** the command.
-
-The examples below write `--host <data>` for the data directory.
+- **A password is never accepted on the command line.** Passing `password=...`
+  in the connection string is refused with exit status 2. Supply the password
+  via `--password-file <file>`, `LATTICEDB_PASSWORD_FILE`,
+  `LATTICEDB_PASSWORD`, or the interactive tty prompt.
+- **TCP requires an explicit `tls` mode** (`disable`, `require`, `verify_ca`,
+  or `verify_full`) — there is no silent default or fallback.
+- **Unix socket:** `latticedb://admin@/demo?host=/path/to/latticedb.sock` (or
+  omit `host` to use the standard layout socket).
 
 ## First ten minutes
 
-### 1. A database
+All examples below work identically over `--connect` / `LATTICEDB_URL` (against
+a running server) and in embedded mode (`--dir <data> --profile dev --db demo`).
 
-```
-$ latticedb-cli --host <data> --profile dev database create demo
-key          demo
-database_id  1
-path         /data/demo
+### 1. Apply a schema
 
-$ latticedb-cli --host <data> --profile dev database list
-key   database_id  path  present
-demo  1            demo  true
-```
+A schema file is one operation per line (`examples/schema.txt`):
 
-### 2. A schema
-
-The schema is a text file, one operation per line. Save this as
-`examples/schema.txt` (it is in the package):
-
-```
+```text
 graph create pm "Project management"
 key-type create ordinal dense ordinal
 attr create title string
@@ -115,336 +141,186 @@ transition add fail --model task_flow --from running --to failed --actor human
 node-type create project "Project" --model task_flow --key-type ordinal --set task_meta
 ```
 
-`schema plan` checks a file and changes nothing; `schema apply` applies it as
-one step — if any line is rejected, nothing is applied.
+`schema plan` checks every operation without changing the database;
+`schema apply` commits atomically or applies nothing:
 
-```
-$ latticedb-cli --host <data> --profile dev --db demo schema plan examples/schema.txt | head -3
-op  accepted  error  r13
-0   true
-1   true
-
-$ latticedb-cli --host <data> --profile dev --db demo schema apply examples/schema.txt
-ops           10
-schema_epoch  1
+```sh
+./latticedb-cli schema plan examples/schema.txt
+./latticedb-cli schema apply examples/schema.txt
 ```
 
-What it says: a graph named `pm`; two attributes, `title` (text) and
-`amount` (a whole number that may only grow); a set of attributes
-`task_meta` that a node carries; a life cycle `task_flow` with the states
-`open`, `running`, `done` (a successful end) and `failed` (an unsuccessful
-end), starting in `open`; three moves between them; and a node type
-`project` that has the life cycle and the attributes.
+### 2. Write and drive state transitions
 
-### 3. Write
+State is always derived by transitions — there is no direct state write:
 
-```
-$ latticedb-cli --host <data> --profile dev --db demo create-node --graph pm --type project title="First project"
-node  0
-$ latticedb-cli --host <data> --profile dev --db demo create-node --graph pm --type project title="Second project"
-node  1
+```sh
+./latticedb-cli create-node --graph pm --type project title="First project"
+./latticedb-cli create-node --graph pm --type project title="Second project"
+./latticedb-cli set-attr 1 amount 10
+./latticedb-cli action 1 start
 ```
 
-Node ids start at 0. `set-attr` changes an attribute; `action` moves a node
-along its life cycle:
+### 3. Read, time-travel, and cursors
 
-```
-$ latticedb-cli --host <data> --profile dev --db demo set-attr 1 amount 10
-node  1
-set   true
-
-$ latticedb-cli --host <data> --profile dev --db demo action 1 start
-node       1
-from       open
-to         running
-spawned    []
-cancelled  0
+```sh
+./latticedb-cli read-node 1
+./latticedb-cli snapshot --graph pm
+./latticedb-cli history 1
+./latticedb-cli blockers 1
+./latticedb-cli cursor --attr title
 ```
 
-### 4. Read
+- `snapshot` shows every node, edge, and cell at `k = 0`. For a vector
+  attribute, text output states how many cells the vector holds and its key
+  range; JSON rows carry `kind: "vector"`, `count`, `first_k`, and `last_k`.
+- `snapshot --at-epoch <lsn>` reads the state as of a past LSN; it goes
+  back only to the last checkpoint (`checkpoint` or automatic journal-size
+  checkpoint) — older epochs are refused and name the oldest readable epoch.
+- `cursor --attr <a>` supports `--kernel latest`,
+  `--kernel top:<k>:<greatest|least>`, and
+  `--kernel agg:<sum|avg|min|max|count|first|latest>`.
 
-```
-$ latticedb-cli --host <data> --profile dev --db demo read-node 1
-node    1
-graph   0
-type    project
-state   running
-epoch   4
-parent
-scalars:
-attr    value
-amount  10
-title   "Second project"
+### 4. Streaming scripts (`script -`) and interactive shell (`shell`)
 
-$ latticedb-cli --host <data> --profile dev --db demo history 1
-lsn  kind        detail                            author
-…   (one line per change to this node, oldest first)
-```
+`script <file>` executes a file in one session (whole-tokenized before line 1
+runs). `script -` reads standard input **line by line as input arrives**,
+flushing each command's output before reading the next line, spanning
+transactions across lines, and stopping immediately on failure while keeping
+everything committed before it:
 
-- `snapshot` — every node of a graph, or of one branch (`--subtree <id>`), with its attributes. A list (an attribute with several values) shows its first value and says how many it holds: `read-node` shows the first and the last, `cursor --attr` shows all of them. `--at-epoch <n>` shows the database as it was at that point. It goes back only to the last checkpoint (the automatic one after enough writes counts): an older epoch is refused, and the message names the oldest readable epoch.
-- `read-node <id>` — one node: its type, its state, its attributes.
-- `cursor --attr <name>` — every value of one attribute, across nodes.
-- `history <id>` — what changed for a node, in order.
-- `blockers <id>` — what keeps a node from moving right now (empty when nothing does).
-- `watch [--since <lsn>]` — the changes of the current session, in order. In a one-shot command there are none; inside a script it reports what the lines above it did.
-
-`epoch` and `lsn` are counters that grow with every change; they let two
-people talk about the same moment of the database.
-
-### 5. Several commands in one go
-
-A script is a text file with one command per line; `#` starts a comment.
-All its lines run in one session and stop at the first failure. This is
-`examples/tour.txt` — a first database in one go, on a database that has the
-schema above and nothing else:
-
-```
-$ latticedb-cli --host <data> --profile dev --db demo script tour.txt
-node  0
-node  1
-node  1
-set   true
-node       1
-from       open
-to         running
-spawned    []
-cancelled  0
-node    1
-graph   0
-type    project
-state   running
-epoch   4
-parent
-scalars:
-attr    value
-amount  10
-title   "Second project"
-lsn  kind        detail                            author
-…
+```sh
+printf 'txn begin\ncreate-node --graph pm --type project title="Atomic"\ntxn commit\n' \
+  | ./latticedb-cli script -
 ```
 
-Inside a script only: `txn begin`, `txn commit`, `txn rollback` — a group of
-commands that lands together or not at all; and `cursor open`, `cursor
-fetch <id>`, `cursor close <id>` for reading an attribute one page at a time.
+`shell` holds one session open interactively (over `--connect` or `--dir`):
 
-### 6. Machine-readable output
-
-Add `--format text|json`: every command prints one JSON object per record
-and nothing else on standard output.
-
-```
-$ latticedb-cli --host <data> --profile dev --db demo --format json read-node 1
-{"epoch":4,"graph":0,"node":1,"parent":null,"scalars":{"amount":10,"title":"Second project"},"state":"running","type":"project","vectors":[]}
-
-$ latticedb-cli --host <data> --profile dev --format json database list
-{"database_id":1,"key":"demo","path":"demo","present":true}
+```sh
+./latticedb-cli shell
 ```
 
-### 7. Your own configuration: `--config`
+Inside the shell:
 
-Every command takes a host configuration. A built-in `--profile` is one way;
-a file of your own with `--config <file.toml>` is the other. A file holds
-every setting — nothing is defaulted inside a file, and a missing or
-misspelled one is refused by name.
+- `.help` lists every shell command and session verb; `.format [text|json]`
+  switches output format live; `.watches` lists active subscriptions;
+  `.quit` / `.exit` closes cleanly.
+- `watch sub [--since lsn] [--kinds state,attr,struct,action,enabled,timer]
+  [--subtree id]` subscribes live: in client mode, events committed by other
+  sessions print asynchronously as they happen while the shell is idle
+  (and server keepalives are answered automatically). `watch unsub <id>` stops
+  delivery.
+- `txn begin` / `txn commit` / `txn rollback` span arbitrary lines; a refused
+  command prints on stderr and returns to the prompt without closing the shell.
+- `cursor open <flags>` / `cursor fetch <id> [--rows n] [--bytes n]` /
+  `cursor close <id>` pages results step by step.
 
-`examples/audit-log.toml` is a complete file: the `dev` profile with its log
-written, as JSON, to a file — the form `audit export` reads. Its `log_dest`
-is the one line to adapt to a place this user may write (in the Docker image,
-`/data` is the volume, and the file is right as it is):
+### 5. Machine-readable output (`--format json`)
 
-```
-$ latticedb-cli --host <data> --config examples/audit-log.toml --db demo status
-key                             demo
-version                         0.1.0-alpha.2
-database_id                     1
-…
-```
+Add `--format json` before the command for JSON Lines (one JSON object per
+record on stdout, diagnostics and logs on stderr):
 
-Each day starts a new log file, named `<log_dest>.<date>`.
-
-To start from another profile, print it as a file with the `latticedb`
-binary of the same version, change what you need, and check it:
-
-```
-latticedb config show server > host.toml
-latticedb config validate host.toml
+```sh
+./latticedb-cli --format json read-node 1
+./latticedb-cli --format json database list
 ```
 
-### 8. Keep a copy, and restore it
+### 6. Multiple databases over the wire
 
-```
-$ latticedb-cli --host <data> --profile dev database export demo --to backup
-key          demo
-database_id  1
-generation   2
-snapshot_id  2
-created_lsn  21
-files        6
-bytes        2929
-list_crc     28bb030f
-path         backup
+A session holding `administer` can manage databases live:
+
+```sh
+./latticedb-cli database create analytics_db     # born owned by the creator, served at once
+./latticedb-cli database list
+./latticedb-cli database status analytics_db
+./latticedb-cli database drop analytics_db       # refused while any session is open on it
 ```
 
-`database export` takes a consistent copy of one database into a directory
-that does not exist or is empty. `database import` checks such a copy and
-restores it under its key — into **another** data directory at any time, or
-into the same one only after the original database is gone:
+### 7. Custom configurations (`--config`) and all four profiles
 
-```
-$ latticedb-cli --host restore --profile dev database import demo --from backup
-key          demo
-database_id  1
-generation   2
-snapshot_id  2
-created_lsn  21
-files        6
-bytes        2929
-last_lsn     21
-state        5a0959df48aaad95
-path         restore/demo
-verified     true
+Four profiles ship built in: `dev`, `laptop`, `server`, `analytics`. To build
+a configuration file of your own, materialize a profile, edit it, and validate
+it strictly (every key is required; unknown or missing keys are refused by name):
+
+```sh
+./latticedb config show server > host.toml
+./latticedb config validate host.toml
 ```
 
-`state` is a short fingerprint of the database's content: the same content
-always gives the same fingerprint. `verify` prints the fingerprint of a
-database on its own.
+`examples/audit-log.toml` is a ready-to-adapt `dev` configuration that writes
+structured JSON logs to a file for `audit export`.
 
-### 9. A refused command
+### 8. Local administration: subjects, backups, verification, and audit export
 
-A command that cannot be done changes nothing, prints one line on standard
-error and exits with status 1:
+File-level administrative commands run on the Host directly (not over the wire):
 
+```sh
+# Subjects (SCRAM verifiers in secrets.toml, mode 0600):
+./latticedb-cli --config host.toml user create alice
+./latticedb-cli --config host.toml user list
+
+# Consistent backup, replay-identity check, and restore:
+./latticedb-cli --config host.toml database export demo --to ./backup
+./latticedb-cli --config host.toml --db demo verify
+./latticedb-cli --dir ./restore --profile dev database import demo --from ./backup
+
+# Security audit log export and verification:
+./latticedb-cli audit export --log /path/to/server.log.YYYY-MM-DD --to audit.jsonl
+./latticedb-cli audit verify audit.jsonl
 ```
-$ latticedb-cli --host <data> --profile dev --db demo action 1 start
-latticedb-cli: ORDER_CONFLICT: transition fires from `open`, node is in `running`
 
-$ latticedb-cli --host <data> --profile dev --db demo read-node 99
-latticedb-cli: NOT_FOUND: node must exist — node 99 not found
+### 9. Embedded mode trust model
 
-$ latticedb-cli --host <data> --profile dev --db demo create-node --graph pm --type nosuch title="No such type"
-latticedb-cli: NOT_FOUND: known types: project — node type `nosuch` is not declared
+When `latticedb-cli` is invoked with `--dir` / `--config` (without `--connect`),
+it works directly on the database files with the rights of the user running it:
+it asks for no password and checks no grants. `--subject` only labels the author
+of `ACTION` records. Authentication and grant enforcement act on network
+sessions served by `latticedb serve`.
 
-$ latticedb-cli --host <data> --profile dev --db demo link 0 1 --kind guard
-latticedb-cli: CYCLE: offending path: 1 → 0 — `link 0 1 --kind guard`: edge 0→1 closes a dependency cycle
-```
+## Schema file reference
 
-The word in capitals is the reason, named once; the text after the colon
-says what was found instead. The last example needs a link from 1 to 0 first
-(`link 1 0 --kind mirror`).
-
-## Commands
-
-| Area | Commands |
-|---|---|
-| Databases | `database create <key>` · `database list` · `database status <key>` · `database drop <key>` · `database export <key> --to <dir>` · `database import <key> --from <dir>` |
-| Schema | `schema plan <file>` · `schema apply <file>` · `schema dump` · `schema bundle list` · `schema bundle install <name>` |
-| Create, change, remove | `create-node --graph <g> --type <t> [--parent <id>] [attr=value …]` · `set-attr <id> <attr> <value>` · `delete-node <id> [--cascade]` · `link <src> <dst> --kind <k>` · `unlink <edge>` · `append-rows <id> --set <s> --rows "…"` · `append-cells <id> <attr> [k=]value …` · `action <id> <transition> [--actor human\|agent]` |
-| Read | `snapshot [--graph <g>] [--subtree <id>] [--at-epoch <n>]` · `read-node <id>` · `cursor --attr <a> [selection] [filter]` · `blockers <id>` · `history <id> [--from <lsn>] [--to <lsn>]` · `watch [--since <lsn>]` |
-| Maintenance | `status` · `checkpoint` · `reindex` · `verify` · `advance-time <to_us>` |
-| Script only | `txn begin` · `txn commit` · `txn rollback` · `cursor open` · `cursor fetch <id>` · `cursor close <id>` |
-
-`--help` prints every command with its flags. A selection narrows a read:
-`--all` (default), `--subtree <id>`, `--graph <g>`, `--type <t>`,
-`--state <type>,<state>`; a filter is a key or value range (`--k-min`,
-`--k-max`, `--v-min <a>=<min> --v-max <a>=<max>`). `--max-rows <n>` bounds a
-one-shot `cursor`.
-
-A node carries the attributes of its type's sets. An attribute with one
-value is set with `set-attr`; an attribute that is a **list** grows with
-`append-cells` (one values line) or `append-rows` (one row of several
-attributes at once) — `set-attr` on a list is refused.
-
-### The schema file
-
-One operation per line, `#` starts a comment, no control flow. Names are
-lowercase letters, digits and `_`. Text in quotes.
+One operation per line, `#` starts a comment, no control flow. Keys match
+`^[a-z][a-z0-9_]{0,63}$`.
 
 | Operation | Line |
 |---|---|
 | Graph | `graph create <key> "<title>"` |
-| Key type | `key-type create <key> dense\|sparse ordinal` |
+| Key type | `key-type create <key> dense\|sparse ordinal\|temporal` |
 | Enum | `enum create <key> <value> …` |
 | Attribute | `attr create <key> <type> [--required] [--default <value>] [--monotonicity increasing\|decreasing]` |
 | Set of attributes | `set create <key> scalar <attr> …` or `set create <key> table <attr> …` |
-| Life cycle | `model create <key> finalizing --initial <state> <state> … [<end>@success\|failure …]` |
-| Move | `transition add <key> --model <m> --from <state> --to <state> [--require <rule>] … [--actor human\|agent] [--lag <ms>] [--on-deadline <transition>]` |
+| State model | `model create <key> finalizing\|endless --initial <state> <state> … [<end>@success\|failure …]` |
+| Transition | `transition add <key> --model <m> --from <state> --to <state> [--require <rule>] … [--actor human\|agent] [--lag <ms>] [--deadline <ms> --on-deadline <transition>]` |
 | Node type | `node-type create <key> "<title>" --model <m> --key-type <k> [--parent <type>] [--set <set>] … [--lock <state>=<set>]` |
 | Rule | `rule create <key> <predicate>` |
 | Role | `role create <key> <right> …` |
-| Index | `index create <key> by-state --type <type>` |
+| Index | `index create <key> by-state --type <type>` (also `attr-presence`, `set-presence`) |
 
-A rule's predicate is written as a call, for example
-`attr_present(title)` or `attr_cmp(amount,gte,10)` (`eq ne gt gte lt lte`).
-A rule is declared once, here — a guard then names it by its key:
-`link <src> <dst> --kind guard --guard <state>,<transition>[,lag=<ms>][,predicate=<key>]`.
-A predicate cannot be written on the command line.
-A `--lag <ms>` move happens by itself once the node has waited that long in
-`--from`, unless it moves first; `--on-deadline` names the move that fires
-then. Every state must be reachable from the first one — a state no move
-enters is rejected, and with it the whole file.
+A guard edge's predicate names a **declared rule key**, never an inline
+predicate call:
+
+```sh
+./latticedb-cli link 0 1 --kind guard --guard running,complete,predicate=amount_gte_10,lag=5000
+```
 
 Attribute types: `bool`, `i64`, `f64`, `string`, `bytes`, `timestamp`,
-`duration`, `node_ref`, `decimal(<p>,<s>)`, `enum:<key>`, and
-`vector<…>` for a list of values.
+`duration`, `node_ref`, `decimal(<p>,<s>)`, `enum:<key>`, and `vector<…>`.
+Record literals (`{ f0 = 1, f1 = "x" }`) are used for `action --payload`.
+Three built-in schema bundles ship: `process-mgmt`, `state-driver`, `analytics`
+(`schema bundle list` / `schema bundle install <name>`).
 
-**Not available in this version:** an attribute whose type is a record.
-(`record create` is accepted, but no attribute can be declared with it.)
+## Exit status
 
-Three ready-made schemas ship with the tool — `schema bundle list` names
-them (`process-mgmt`, `state-driver`, `analytics`); `schema bundle install
-<name>` adds one, `schema dump` shows what is defined.
-
-## Values
-
-| Type | How it is written |
+| Code | Meaning |
 |---|---|
-| bool | `true` · `false` |
-| i64 | `42` |
-| f64 | `1.5` |
-| decimal(p, s) | `12.34` — at most `s` fractional digits |
-| string | the word as written; `"…"` when it has spaces (`\"` `\\` `\n` `\t` `\r` are the escapes) |
-| bytes | `0x` + hex |
-| timestamp | RFC 3339: `2026-12-24T00:00:00Z` |
-| duration | `1h30m` · `300ms` · `5s`; a bare integer is microseconds |
-| node_ref | `node:<id>` |
-| enum | one of the value names declared for it |
-
-In text output a value is printed the way it is written. In JSON output a
-timestamp or a duration is a number of microseconds, and a decimal is a
-string.
-
-## Output, errors, exit status
-
-- Data goes to standard output; diagnostics and the tool's own log go to
-  standard error. The log lines start with a timestamp.
-- Exit status: `0` done · `1` refused (one `CODE: reason` line on standard
-  error) · `2` the command line is wrong · `3` an I/O error.
-
-## Rules to know before you test
-
-- **One process per data directory at a time.** A second process is refused
-  with a message; run commands one after another.
-- **A refused command changes nothing.** A script stops at its first failure;
-  what ran before it is kept.
-- **Nothing is overwritten or dropped in passing.** `database drop` is
-  refused while the database is in use; an export never overwrites its
-  destination; an import never replaces an existing database.
-- **There is no default profile and no default data directory.** Both are
-  named on every command line.
-- **The tool does not ask who you are.** It works on the data directory's
-  files directly, with the rights of the user running it — as any program
-  does that opens a file you own. No password is asked and no grant is
-  checked: what that user may do to the directory, the tool does.
-  `--subject <name>` only labels the author of an action. `user create` and
-  `grant` define subjects and rights that act on the sessions of the server
-  (`latticedb serve`), not on this tool.
-- **Node ids start at 0.**
+| `0` | Success |
+| `1` | Refused by the server or database (`CODE: hint — detail` on stderr), rejected schema plan, or failed verification |
+| `2` | Usage, grammar, connection string, or configuration error |
+| `3` | I/O, transport, or internal error |
 
 ## The test logs
 
-`tests/` holds what we ran against this exact build: {{TESTS}} tests that
-drove `latticedb-cli` as separate processes, with the commands this guide
-describes — all passed. Start with `tests/SUMMARY.md`. Each folder there has
-`tests/` with every test's own log, and `evidence/` with, for every process a
-test launched, the command line it used (`test.jsonl`) beside that process's
-own output (`app/`).
+`tests/` holds what we ran against this **release** build: {{TESTS}} tests
+across {{SETS}} client-facing test sets — {{LAUNCHES}} real binary launches,
+each paired with its exact command line (`test.jsonl`) and application log
+(`app/`), all passing with 0 unpaired launches and 0 secret hits. Start with
+`tests/SUMMARY.md`.

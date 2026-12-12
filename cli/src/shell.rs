@@ -35,13 +35,13 @@ SHELL COMMANDS
     .watches                                list active live watch subscriptions
     .quit | .exit                           close the session and leave
 
-LIVE WATCHES (SPEC-02 §9)
+LIVE WATCHES
     watch sub [--since lsn] [--kinds state,attr,struct,action,enabled,timer] [--subtree id]
     watch unsub <watch_id>
     watch list
     watch [--since lsn] [--kinds …] [--subtree id] [--max n]   one-shot drain
 
-TRANSACTIONS & CURSORS (SPEC-02 §5, §8)
+TRANSACTIONS & CURSORS
     txn begin | txn commit | txn rollback
     cursor open <flags> · cursor fetch <id> [--rows n] [--bytes n] · cursor close <id>
 

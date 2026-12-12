@@ -10,6 +10,18 @@ and, where a contract decision is involved, its DEC.
 
 ### Added
 
+- **Second external audit kit — launch and connect (T-523, T-512).** Removed
+  internal spec/decision citations from `latticedb-cli --help` and interactive
+  `.help` (pinned by `cli/tests/connect.rs`). Updated
+  `tools/test-evidence/audit-kit.py` and `tools/test-evidence/kit/` to bundle
+  both release binaries (`latticedb` and `latticedb-cli`), the client/server
+  Docker image and Compose stack, a full launch-and-connect guide and
+  `quickstart.sh` transcript, and 14 client-facing release test sets (97 tests,
+  859 paired launches), with automatic internal-vocabulary scanning and
+  `--verify-docker` verification from the kit alone. Assembled and verified
+  `006-2026-12-12-second-audit-kit` (1,925 files verified by `SHA256SUMS`, 8/8
+  live Docker Compose stages green).
+
 - **Release-binary test evidence and full client/server + four-profile
   acceptance (T-522; BACKLOG ED-80).** `tools/test-evidence/run.py` now
   supports `--release` (running every test set and CI gate against the release

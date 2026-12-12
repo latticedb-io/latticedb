@@ -326,4 +326,11 @@ fn the_help_text_states_the_string_and_the_rule() {
         out.contains("A password\n                        in the string is refused"),
         "{out}"
     );
+    // T-512 (3): end-user `--help` cites no internal document numbers.
+    for internal in ["SPEC-0", "ARCHITECTURE", "DEC-", "TASKS.md", "BACKLOG"] {
+        assert!(
+            !out.contains(internal),
+            "`--help` must not cite internal reference `{internal}`:\n{out}"
+        );
+    }
 }

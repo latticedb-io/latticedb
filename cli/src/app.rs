@@ -17,14 +17,14 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "\
-latticedb-cli — drives a LatticeDB database in library mode (SPEC-02 §12.16)
+latticedb-cli — drives a LatticeDB database (network client or embedded)
 
 USAGE:
     latticedb-cli [GLOBAL] <command> [flags] [args]        one command, one process
     latticedb-cli [GLOBAL] script <file> | script -        many commands, one session
     latticedb-cli [GLOBAL] shell                           interactive session
 
-DATABASES (ARCHITECTURE §4)          SUBJECTS (SPEC-02 §12.15)
+DATABASES                            SUBJECTS
     database create <key>                 user create <name> [--password-stdin]
     database list                         user passwd <name> [--password-stdin]
     database status <key>                 user drop <name> --db <key>
@@ -32,11 +32,11 @@ DATABASES (ARCHITECTURE §4)          SUBJECTS (SPEC-02 §12.15)
     database export <key> --to <dir>
     database import <key> --from <dir>
 
-BACKUP AND AUDIT (SPEC-02 §12.28, §12.42)
+BACKUP AND AUDIT
     audit export --log <file>… --to <file>   the security channel's events of a JSON log
     audit verify <file>                       an audit export: count and digest
 
-WRITES (SPEC-02 §7)                 READS (SPEC-02 §8)
+WRITES                               READS
     create-node --graph g --type t         snapshot [--graph g] [--subtree id]
              [--parent id] [attr=v …]               [--at-epoch lsn]
     delete-node <id> [--cascade]           read-node <id>
@@ -52,7 +52,7 @@ WRITES (SPEC-02 §7)                 READS (SPEC-02 §8)
             [--payload <record>]
     grant | revoke --role r --subject s --target graph:<key>|node:<id>
 
-SCHEMA (SPEC-01 §16–§17)           OPS
+SCHEMA                               OPS
     schema plan <file>                     checkpoint
     schema apply <file>                    reindex
     schema bundle install <name>           advance-time <to_us>
@@ -75,7 +75,7 @@ GLOBAL:
     --format <f>        text (default) | json — JSON Lines, one object per record
     --subject <name>    the author named in ACTION records (default: host): a label, not a login
     --secrets <file>    the secrets file (default: the config's auth.verifier_path)
-    --connect \"<s>\"     the client mode (SPEC-02 §12.43 — DEC-43): the connection string
+    --connect \"<s>\"     the client mode: the connection string
                         latticedb://[user@][host][:port][/database][?key=value…] or
                         key=value words; LATTICEDB_URL when the flag is absent. A password
                         in the string is refused: a prompt, LATTICEDB_PASSWORD, a password
@@ -94,10 +94,10 @@ to the directory of that file. `latticedb init` writes a config and everything
 a Host needs: `latticedb init` (system: /etc/latticedb, /var/lib/latticedb,
 /run/latticedb), `--user` (under ~/.config, ~/.local/share), or `--dir <dir>`
 (a portable one, configuration beside data). A file of your own starts from
-`latticedb config show <profile>`; an annotated example ships with the source:
+`latticedb config show <profile>`; an annotated example ships with the package:
 examples/audit-log.toml.
 
-This mode trusts the operating-system user. The tool works on the database's
+Embedded mode trusts the operating-system user. The tool works on the database's
 files directly, with the rights of the user running it: it asks for no password
 and checks no grant — what that user may do to the directory, the tool does.
 `--subject` only names the author of an action. `user` and `grant` define
@@ -116,7 +116,7 @@ from an argument. Exit status: 0 ok · 1 refused · 2 usage · 3 i/o or internal
 Values are parsed against the attribute's declared type: `true` · `42` ·
 `1.5` · `12.34` (decimal, at its scale) · text as written · `0x…` (bytes) ·
 an RFC 3339 timestamp · `1h30m` / `300ms` (a duration) · `node:<id>` · an
-enum value key · `{ f0 = 1, f1 = \"x\" }` (a record, quoted as one word).";
+enum value key · `{ f0 = 1, f1 = \"x\" }` (a record for `action --payload`, quoted as one word).";
 
 /// One failure of a verb; reported on stderr with its exit status.
 #[derive(Debug)]

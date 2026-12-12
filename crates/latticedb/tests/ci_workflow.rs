@@ -155,6 +155,7 @@ fn the_docker_kit_files_are_valid_and_follow_fhs_layout() {
     // Every shipped container/verification script parses cleanly under its shell.
     for (shell, rel) in [
         ("sh", "tools/test-evidence/kit/docker/entrypoint.sh"),
+        ("bash", "tools/test-evidence/kit/examples/quickstart.sh"),
         ("bash", "tools/test-evidence/verify-docker.sh"),
     ] {
         let path = root.join(rel);

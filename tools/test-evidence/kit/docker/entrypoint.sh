@@ -1,5 +1,5 @@
 #!/bin/sh
-# LatticeDB container entrypoint (DEC-49; docs/INSTALLATION.md §5.5; T-518).
+# LatticeDB container entrypoint.
 #
 # Runs as the non-root `latticedb` service user. On an empty data + config
 # volume, runs `latticedb init --system` with the password supplied via
